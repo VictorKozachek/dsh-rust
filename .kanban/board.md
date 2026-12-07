@@ -61,4 +61,5 @@ WIP-лимит: **3** карточки в `in-progress`. Сводку обнов
 1. Сервис — локальный демон + LAN, токен, без аккаунтов и мультиарендности (ADR-0002).
 2. Протокол — HTTP/REST + SSE, версия в пути `/v1` (ADR-0002).
 3. Мобильный клиент — нативный UI (Swift/Kotlin) + общее Rust-ядро через uniffi (roadmap M7).
-4. Merge в `main` — только с явного разрешения человека (AGENTS.md правило 5).
+4. Слияние в `main` — только через PR на GitHub, мерж через `gh pr merge --squash` (решение 2026-12-07);
+   remote: `https://github.com/VictorKozachek/dsh-rust`.
