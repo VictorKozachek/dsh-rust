@@ -1,8 +1,8 @@
 ---
 id: K-002
 title: Конфиг: TOML + env + пути, `dsh config show`
-status: ready
-owner: -
+status: in-progress
+owner: worker-config
 depends: [K-001]
 touches: [crates/dsh-config, crates/dsh-cli]
 ---
