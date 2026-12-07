@@ -1,0 +1,10 @@
+/target
+**/target
+.dsh-rust/
+*.db
+*.db-journal
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
