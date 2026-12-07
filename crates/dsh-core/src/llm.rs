@@ -302,6 +302,27 @@ mod tests {
     }
 
     #[test]
+    fn minimal_llm_request_skips_optional_fields() {
+        let req = LlmRequest::new("deepseek-chat", vec![Message::user("привет")]);
+        let json = serde_json::to_value(&req).expect("сериализация");
+        assert!(json.get("tools").is_none(), "пустые tools не сериализуются");
+        assert!(
+            json.get("temperature").is_none(),
+            "None temperature не сериализуется"
+        );
+        assert!(
+            json.get("max_tokens").is_none(),
+            "None max_tokens не сериализуется"
+        );
+        assert_eq!(json["model"], "deepseek-chat");
+
+        let restored: LlmRequest = serde_json::from_value(json).expect("десериализация");
+        assert_eq!(restored, req);
+        assert!(restored.tools.is_empty());
+        assert_eq!(restored.temperature, None);
+    }
+
+    #[test]
     fn llm_request_round_trip() {
         let req = LlmRequest::new(
             "deepseek-chat",

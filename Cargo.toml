@@ -26,4 +26,5 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
+# `CancellationToken` живёт в `tokio_util::sync` без фич: `rt` тянул бы tokio/rt и futures-util.
+tokio-util = "0.7"

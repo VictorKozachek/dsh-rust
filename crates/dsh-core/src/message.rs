@@ -191,6 +191,25 @@ mod tests {
     }
 
     #[test]
+    fn role_system_and_user_round_trip() {
+        for (role, tag) in [(Role::System, "system"), (Role::User, "user")] {
+            let json = serde_json::to_value(role).expect("сериализация");
+            assert_eq!(json, tag);
+            let restored: Role = serde_json::from_value(json).expect("десериализация");
+            assert_eq!(restored, role);
+        }
+
+        // Минимальное сообщение: все опциональные поля отсутствуют в JSON.
+        for role in [Role::System, Role::User] {
+            let msg = Message::new(role);
+            let json = serde_json::to_value(&msg).expect("сериализация");
+            assert_eq!(json, serde_json::json!({ "role": json["role"] }));
+            let restored: Message = serde_json::from_value(json).expect("десериализация");
+            assert_eq!(restored, msg);
+        }
+    }
+
+    #[test]
     fn role_uses_snake_case() {
         assert_eq!(serde_json::to_value(Role::Assistant).unwrap(), "assistant");
         assert_eq!(

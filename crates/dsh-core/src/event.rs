@@ -25,6 +25,8 @@ pub enum TurnEndReason {
     Completed,
     /// Ход прерван отменой (`CancellationToken`, Ctrl-C).
     Cancelled,
+    /// Ход заблокирован политикой: ожидает подтверждения человека (approval, M3).
+    Blocked,
     /// Достигнут лимит шагов агентского цикла.
     MaxSteps,
     /// Ход завершён из-за ошибки.
@@ -96,16 +98,68 @@ pub enum SessionEvent {
         turn_id: String,
         /// Почему ход закончился.
         reason: TurnEndReason,
+        /// Суммарный расход токенов за ход (сумма по шагам).
+        usage: LlmUsage,
     },
     /// В сессии произошла ошибка.
+    ///
+    /// Инвариант: `step` без `turn_id` бессмыслен — допустимы только пары
+    /// `None/None` (ошибка уровня сессии) и `Some/Some|None` (ошибка внутри хода).
+    /// Гарантируется конструкторами [`SessionEvent::error`],
+    /// [`SessionEvent::error_in_turn`] и [`SessionEvent::validate`].
     Error {
         /// Идентификатор хода, если ошибка к нему относится.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<String>,
         /// Номер шага, если ошибка к нему относится.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         step: Option<u32>,
         /// Описание ошибки для журнала (без секретов).
         message: String,
     },
+}
+
+impl SessionEvent {
+    /// Ошибка уровня сессии (вне хода).
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::Error {
+            turn_id: None,
+            step: None,
+            message: message.into(),
+        }
+    }
+
+    /// Ошибка внутри хода; `step` указывается только вместе с ходом.
+    pub fn error_in_turn(
+        turn_id: impl Into<String>,
+        step: Option<u32>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Error {
+            turn_id: Some(turn_id.into()),
+            step,
+            message: message.into(),
+        }
+    }
+
+    /// Проверить инварианты события.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`crate::CoreError::InvalidArgument`], если событие бессмысленно:
+    /// сейчас это единственный случай — `step` без `turn_id`.
+    pub fn validate(&self) -> Result<(), crate::CoreError> {
+        match self {
+            Self::Error {
+                turn_id: None,
+                step: Some(_),
+                ..
+            } => Err(crate::CoreError::InvalidArgument(
+                "SessionEvent::Error: step без turn_id недопустим".to_owned(),
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Конверт записи журнала сессии.
@@ -210,14 +264,61 @@ pub enum AgentEvent {
         usage: LlmUsage,
     },
     /// Сессия или ход упали с ошибкой.
+    ///
+    /// Инвариант тот же, что у [`SessionEvent::Error`]: `step` без `turn_id` недопустим.
     Failed {
         /// Идентификатор хода, если ошибка к нему относится.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<String>,
         /// Номер шага, если ошибка к нему относится.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         step: Option<u32>,
         /// Описание ошибки для отображения.
         error: String,
     },
+}
+
+impl AgentEvent {
+    /// Ошибка уровня сессии (вне хода).
+    pub fn failed(error: impl Into<String>) -> Self {
+        Self::Failed {
+            turn_id: None,
+            step: None,
+            error: error.into(),
+        }
+    }
+
+    /// Ошибка внутри хода; `step` указывается только вместе с ходом.
+    pub fn failed_in_turn(
+        turn_id: impl Into<String>,
+        step: Option<u32>,
+        error: impl Into<String>,
+    ) -> Self {
+        Self::Failed {
+            turn_id: Some(turn_id.into()),
+            step,
+            error: error.into(),
+        }
+    }
+
+    /// Проверить инварианты события.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает [`crate::CoreError::InvalidArgument`], если событие бессмысленно:
+    /// сейчас это единственный случай — `step` без `turn_id`.
+    pub fn validate(&self) -> Result<(), crate::CoreError> {
+        match self {
+            Self::Failed {
+                turn_id: None,
+                step: Some(_),
+                ..
+            } => Err(crate::CoreError::InvalidArgument(
+                "AgentEvent::Failed: step без turn_id недопустим".to_owned(),
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +467,15 @@ mod tests {
             &SessionEvent::TurnFinished {
                 turn_id: "t-1".into(),
                 reason: TurnEndReason::Completed,
+                usage: LlmUsage::new(10, 20, 30),
+            },
+            "turn_finished",
+        );
+        round_trip(
+            &SessionEvent::TurnFinished {
+                turn_id: "t-2".into(),
+                reason: TurnEndReason::Blocked,
+                usage: LlmUsage::default(),
             },
             "turn_finished",
         );
@@ -396,6 +506,7 @@ mod tests {
         for (reason, tag) in [
             (TurnEndReason::Completed, "completed"),
             (TurnEndReason::Cancelled, "cancelled"),
+            (TurnEndReason::Blocked, "blocked"),
             (TurnEndReason::MaxSteps, "max_steps"),
             (TurnEndReason::Error, "error"),
             (TurnEndReason::Interrupted, "interrupted"),
@@ -498,6 +609,161 @@ mod tests {
                 error: "таймаут".into(),
             },
             "failed",
+        );
+    }
+
+    #[test]
+    fn golden_json_turn_started_envelope() {
+        // Формат журнала заморожен литералом: любое изменение тегов/порядка полей
+        // сломает этот тест — это и есть защита от дрейфа.
+        let json = r#"{"seq":7,"time":"2026-12-07T19:15:00Z","event":{"type":"turn_started","turn_id":"t-1"}}"#;
+        let expected = SessionEventEnvelope::new(
+            7,
+            "2026-12-07T19:15:00Z",
+            SessionEvent::TurnStarted {
+                turn_id: "t-1".into(),
+            },
+        );
+
+        // сериализация побайтно
+        assert_eq!(
+            serde_json::to_string(&expected).expect("сериализация"),
+            json
+        );
+        // десериализация
+        let parsed: SessionEventEnvelope = serde_json::from_str(json).expect("десериализация");
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn golden_json_turn_finished_with_usage() {
+        let json = r#"{"seq":8,"time":"2026-12-07T19:20:11.412Z","event":{"type":"turn_finished","turn_id":"t-1","reason":"completed","usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}}"#;
+        let expected = SessionEventEnvelope::new(
+            8,
+            "2026-12-07T19:20:11.412Z",
+            SessionEvent::TurnFinished {
+                turn_id: "t-1".into(),
+                reason: TurnEndReason::Completed,
+                usage: LlmUsage::new(10, 20, 30),
+            },
+        );
+
+        assert_eq!(
+            serde_json::to_string(&expected).expect("сериализация"),
+            json
+        );
+        let parsed: SessionEventEnvelope = serde_json::from_str(json).expect("десериализация");
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn golden_json_blocked_turn_finished() {
+        let json = r#"{"seq":9,"time":"2026-12-07T19:21:00Z","event":{"type":"turn_finished","turn_id":"t-2","reason":"blocked","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}}"#;
+        let parsed: SessionEventEnvelope = serde_json::from_str(json).expect("десериализация");
+        assert_eq!(
+            parsed.event,
+            SessionEvent::TurnFinished {
+                turn_id: "t-2".into(),
+                reason: TurnEndReason::Blocked,
+                usage: LlmUsage::default(),
+            }
+        );
+        assert_eq!(serde_json::to_string(&parsed).expect("сериализация"), json);
+    }
+
+    #[test]
+    fn session_error_omits_absent_turn_and_step() {
+        let event = SessionEvent::error("сессия не найдена");
+        let json = serde_json::to_string(&event).expect("сериализация");
+        assert_eq!(json, r#"{"type":"error","message":"сессия не найдена"}"#);
+        let restored: SessionEvent = serde_json::from_str(&json).expect("десериализация");
+        assert_eq!(restored, event);
+        assert!(event.validate().is_ok());
+    }
+
+    #[test]
+    fn session_error_in_turn_serializes_present_fields() {
+        let event = SessionEvent::error_in_turn("t-3", Some(2), "провайдер недоступен");
+        let json = serde_json::to_string(&event).expect("сериализация");
+        assert_eq!(
+            json,
+            r#"{"type":"error","turn_id":"t-3","step":2,"message":"провайдер недоступен"}"#
+        );
+
+        // step опционален и внутри хода
+        let without_step = SessionEvent::error_in_turn("t-3", None, "boom");
+        assert_eq!(
+            serde_json::to_string(&without_step).expect("сериализация"),
+            r#"{"type":"error","turn_id":"t-3","message":"boom"}"#
+        );
+    }
+
+    #[test]
+    fn agent_failed_omits_absent_turn_and_step() {
+        let event = AgentEvent::failed("провайдер недоступен");
+        let json = serde_json::to_string(&event).expect("сериализация");
+        assert_eq!(json, r#"{"type":"failed","error":"провайдер недоступен"}"#);
+        let restored: AgentEvent = serde_json::from_str(&json).expect("десериализация");
+        assert_eq!(restored, event);
+        assert!(event.validate().is_ok());
+    }
+
+    #[test]
+    fn failed_with_none_turn_and_none_step_round_trip() {
+        round_trip(
+            &AgentEvent::Failed {
+                turn_id: None,
+                step: None,
+                error: "сессия закрыта".into(),
+            },
+            "failed",
+        );
+    }
+
+    #[test]
+    fn step_without_turn_is_rejected() {
+        let session = SessionEvent::Error {
+            turn_id: None,
+            step: Some(3),
+            message: "бессмыслица".into(),
+        };
+        let err = session.validate().expect_err("step без turn_id недопустим");
+        assert!(matches!(err, crate::CoreError::InvalidArgument(_)));
+
+        let agent = AgentEvent::Failed {
+            turn_id: None,
+            step: Some(1),
+            error: "бессмыслица".into(),
+        };
+        assert!(agent.validate().is_err());
+    }
+
+    #[test]
+    fn valid_error_shapes_pass_validation() {
+        assert!(SessionEvent::error("x").validate().is_ok());
+        assert!(
+            SessionEvent::error_in_turn("t-1", None, "x")
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            SessionEvent::error_in_turn("t-1", Some(0), "x")
+                .validate()
+                .is_ok()
+        );
+        assert!(AgentEvent::failed("x").validate().is_ok());
+        assert!(
+            AgentEvent::failed_in_turn("t-1", Some(0), "x")
+                .validate()
+                .is_ok()
+        );
+        // Прочие события валидны по умолчанию.
+        assert!(
+            SessionEvent::TurnStarted {
+                turn_id: "t-1".into()
+            }
+            .validate()
+            .is_ok()
         );
     }
 

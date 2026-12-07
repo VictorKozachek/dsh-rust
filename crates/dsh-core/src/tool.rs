@@ -30,7 +30,13 @@ pub struct ToolCall {
 }
 
 impl ToolCall {
-    /// Собрать вызов с разобранными аргументами; `raw_arguments` заполняется их сериализацией.
+    /// Собрать вызов с разобранными аргументами; `raw_arguments` заполняется
+    /// **ре-сериализацией** `arguments`.
+    ///
+    /// Внимание: порядок ключей и пробелы при этом нормализуются, поэтому побайтовое
+    /// совпадение с тем, что прислал провайдер, гарантируют только [`ToolCall::from_raw`] и
+    /// [`ToolCall::with_raw_arguments`]. Провайдер (K-003) обязан собирать вызов через
+    /// `from_raw`, если сырая строка должна сохраниться как есть.
     pub fn new(
         id: impl Into<String>,
         name: impl Into<String>,
@@ -183,9 +189,10 @@ pub enum ToolError {
     #[error("некорректные аргументы: {0}")]
     InvalidArgs(String),
 
-    /// Ошибка ввода-вывода (описание, исходный `io::Error` не сохраняется).
+    /// Ошибка ввода-вывода; исходный [`std::io::Error`] сохранён (доступен через
+    /// [`std::error::Error::source`], вид — через [`ToolError::io_kind`]).
     #[error("ошибка ввода-вывода: {0}")]
-    Io(String),
+    Io(#[from] std::io::Error),
 
     /// Инструмент превысил свой дедлайн.
     #[error("таймаут инструмента: {0}")]
@@ -198,6 +205,16 @@ pub enum ToolError {
     /// Прочая ошибка инструмента.
     #[error("ошибка инструмента: {0}")]
     Other(String),
+}
+
+impl ToolError {
+    /// Вид I/O-ошибки, если ошибка пришла из [`std::io`].
+    pub fn io_kind(&self) -> Option<std::io::ErrorKind> {
+        match self {
+            Self::Io(err) => Some(err.kind()),
+            _ => None,
+        }
+    }
 }
 
 /// Инструмент, доступный агенту.
@@ -319,6 +336,32 @@ mod tests {
     }
 
     #[test]
+    fn tool_error_from_io_preserves_kind_and_source() {
+        let io: ToolError = std::io::Error::new(std::io::ErrorKind::NotFound, "нет файла").into();
+        assert_eq!(io.io_kind(), Some(std::io::ErrorKind::NotFound));
+        let source = std::error::Error::source(&io).expect("source сохранён");
+        assert_eq!(source.to_string(), "нет файла");
+        assert_eq!(io.to_string(), "ошибка ввода-вывода: нет файла");
+        assert_eq!(ToolError::Other("x".into()).io_kind(), None);
+    }
+
+    #[test]
+    fn tool_error_converts_into_core_error_through_question_mark() {
+        fn run() -> Result<(), crate::CoreError> {
+            Err(ToolError::Io(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )))?
+        }
+        let err = run().expect_err("Io(sub) должен подняться в CoreError");
+        match err {
+            crate::CoreError::Tool(ToolError::Io(io)) => {
+                assert_eq!(io.kind(), std::io::ErrorKind::PermissionDenied);
+            }
+            other => panic!("ожидали CoreError::Tool(Io), получили {other}"),
+        }
+    }
+
+    #[test]
     fn tool_error_display_covers_variants() {
         assert_eq!(
             ToolError::NotFound("a.txt".into()).to_string(),
@@ -333,7 +376,11 @@ mod tests {
             "некорректные аргументы: нет поля path"
         );
         assert_eq!(
-            ToolError::Io("EACCES".into()).to_string(),
+            ToolError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "EACCES"
+            ))
+            .to_string(),
             "ошибка ввода-вывода: EACCES"
         );
         assert_eq!(
