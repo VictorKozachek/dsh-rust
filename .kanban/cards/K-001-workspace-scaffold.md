@@ -1,8 +1,8 @@
 ---
 id: K-001
 title: Каркас workspace: крейты, доменные типы, CI
-status: ready
-owner: -
+status: in-progress
+owner: worker-scaffold
 depends: []
 touches: [Cargo.toml, crates/, .github/, rustfmt.toml, clippy.toml]
 ---
