@@ -6,6 +6,8 @@ WIP-лимит: **3** карточки в `in-progress`. Сводку обнов
 
 | ID | Карточка | Веха |
 |---|---|---|
+| K-002 | Конфиг: TOML + env + пути, `dsh config show` — WIP в `task/K-002-config` | M0 |
+| K-003 | LLM-провайдер (SSE) + MockProvider — не начато | M1 |
 | K-004 | Инструменты read_file / write_file / list_dir + path-policy | M1 |
 | K-005 | Агентский цикл с tool-calling + `dsh run` | M1 |
 | K-006 | Журнал: сегменты, потоковое чтение, чекпоинты, бюджеты памяти (ADR-0006) | M2 |
@@ -36,8 +38,7 @@ WIP-лимит: **3** карточки в `in-progress`. Сводку обнов
 
 | ID | Карточка | Owner | С какого дня |
 |---|---|---|---|
-| K-002 | Конфиг: TOML + env + пути, `dsh config show` | worker-config | 2026-12-07 |
-| K-003 | LLM-провайдер OpenAI-совместимый (SSE) + MockProvider | worker-llm | 2026-12-07 |
+| — | пауза проекта 2026-12-07 | — | — |
 
 ## Review
 
