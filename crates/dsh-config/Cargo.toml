@@ -1,0 +1,13 @@
+[package]
+name = "dsh-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Конфигурация dsh-rust: TOML + env + пути (скелет, реализация в K-002)"
+
+[dependencies]
+
+[lints]
+workspace = true
