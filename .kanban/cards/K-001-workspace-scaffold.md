@@ -1,7 +1,7 @@
 ---
 id: K-001
 title: Каркас workspace: крейты, доменные типы, CI
-status: in-progress
+status: review
 owner: worker-scaffold
 depends: []
 touches: [Cargo.toml, crates/, .github/, rustfmt.toml, clippy.toml]
@@ -33,3 +33,10 @@ touches: [Cargo.toml, crates/, .github/, rustfmt.toml, clippy.toml]
 - Никаких `unwrap`/`expect` вне тестов; `unsafe_code = "forbid"` на уровне workspace lints.
 - `dsh-core` не должен зависеть от `tokio`/`reqwest`/`clap` — только `serde`, `serde_json`, `thiserror`, `async-trait`, `tokio-util` (для CancellationToken допускается вынести в отдельный трейт-модуль, если зависимость мешает).
 - ADR: `docs/adr/0001-architecture.md` — контракты обязательны, отступления фиксировать в PR-описании.
+
+## K-001b — корректировка контракта (2026-12-07, выполнено)
+- `SessionEventEnvelope { seq, time, event }`, `TurnEndReason`, `turn_id/step` в шаговых событиях.
+- `ToolCall.raw_arguments`, `ToolContext { call_id, cwd, cancel }` в трейте `Tool`, отдельный `ToolError`.
+- `LlmEvent::Done { reason, usage }`.
+- Открытые вопросы к review: `usage` в `TurnFinished` (журнал не хранит расход за ход),
+  явные `StepStarted/StepFinished` не введены (границы шага восстанавливаются по `(turn_id, step)`).
