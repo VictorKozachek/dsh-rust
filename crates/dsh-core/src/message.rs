@@ -212,16 +212,16 @@ mod tests {
     #[test]
     fn message_with_tool_calls_round_trip() {
         let msg = Message::assistant_tool_calls(vec![
-            ToolCall {
-                id: "call_1".into(),
-                name: "read_file".into(),
-                arguments: serde_json::json!({ "path": "README.md" }),
-            },
-            ToolCall {
-                id: "call_2".into(),
-                name: "shell".into(),
-                arguments: serde_json::json!({ "cmd": "ls -la", "timeout_ms": 1000 }),
-            },
+            ToolCall::new(
+                "call_1",
+                "read_file",
+                serde_json::json!({ "path": "README.md" }),
+            ),
+            ToolCall::new(
+                "call_2",
+                "shell",
+                serde_json::json!({ "cmd": "ls -la", "timeout_ms": 1000 }),
+            ),
         ])
         .with_text("сейчас посмотрю");
 

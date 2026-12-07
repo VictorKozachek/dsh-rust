@@ -110,7 +110,7 @@ impl LlmRequest {
 /// Событие потока от провайдера LLM.
 ///
 /// Сериализуется с тегом `type` и полем `data`, чтобы unit- и newtype-варианты
-/// (`Usage`, `Done`) укладывались в один формат.
+/// укладывались в один формат.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum LlmEvent {
@@ -129,10 +129,19 @@ pub enum LlmEvent {
         /// Очередной фрагмент JSON-аргументов.
         args_delta: String,
     },
-    /// Расход токенов по шагу.
+    /// Расход токенов по шагу — необязательный дубль для стриминговых клиентов: провайдер
+    /// может прислать его раньше [`LlmEvent::Done`], а может не присылать вовсе.
     Usage(LlmUsage),
-    /// Поток завершён, причина — [`FinishReason`].
-    Done(FinishReason),
+    /// Поток завершён: причина остановки и итоговый расход токенов за шаг.
+    ///
+    /// `usage` здесь всегда присутствует (даже если провайдер уже прислал [`LlmEvent::Usage`]),
+    /// поэтому агентскому циклу достаточно брать расход отсюда.
+    Done {
+        /// Причина завершения шага.
+        reason: FinishReason,
+        /// Итоговый расход токенов за шаг.
+        usage: LlmUsage,
+    },
 }
 
 /// Приёмник событий потока от провайдера.
@@ -267,8 +276,29 @@ mod tests {
 
     #[test]
     fn llm_event_done_round_trip() {
-        round_trip(&LlmEvent::Done(FinishReason::ToolCalls), "done");
-        round_trip(&LlmEvent::Done(FinishReason::Other("weird".into())), "done");
+        let done = LlmEvent::Done {
+            reason: FinishReason::ToolCalls,
+            usage: LlmUsage::new(10, 20, 30),
+        };
+        round_trip(&done, "done");
+
+        // `usage` всегда едет внутри `Done`, поэтому циклу достаточно читать его оттуда.
+        let json = serde_json::to_value(&done).expect("сериализация");
+        assert_eq!(json["data"]["reason"], "tool_calls");
+        assert_eq!(
+            json["data"]["usage"]["total_tokens"], 30,
+            "Done несёт usage: {json}"
+        );
+        let restored: LlmEvent = serde_json::from_value(json).expect("десериализация");
+        assert_eq!(restored, done);
+
+        round_trip(
+            &LlmEvent::Done {
+                reason: FinishReason::Other("weird".into()),
+                usage: LlmUsage::default(),
+            },
+            "done",
+        );
     }
 
     #[test]

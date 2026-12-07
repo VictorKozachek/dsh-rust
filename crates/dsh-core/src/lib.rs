@@ -7,10 +7,12 @@
 //! ## Состав
 //!
 //! - [`message`] — [`Role`], [`ContentPart`], [`Message`];
-//! - [`tool`] — [`ToolCall`], [`ToolSpec`], [`ToolOutput`], трейт [`Tool`];
+//! - [`tool`] — [`ToolCall`], [`ToolSpec`], [`ToolOutput`], [`ToolContext`], [`ToolError`],
+//!   трейт [`Tool`];
 //! - [`llm`] — [`LlmRequest`], [`LlmEvent`], [`LlmUsage`], [`FinishReason`], трейты
 //!   [`LlmProvider`]/[`LlmSink`];
-//! - [`event`] — [`SessionEvent`] (журнал сессии) и [`AgentEvent`] (поток для потребителей);
+//! - [`event`] — [`SessionEvent`] и [`SessionEventEnvelope`] (журнал сессии),
+//!   [`TurnEndReason`], [`AgentEvent`] (поток для потребителей);
 //! - [`error`] — [`CoreError`].
 //!
 //! Единственная не-доменная зависимость — [`CancellationToken`] из `tokio-util` (feature `rt`):
@@ -22,13 +24,21 @@
 //! ```
 //! use dsh_core::prelude::*;
 //!
-//! let msg = Message::assistant_tool_calls(vec![ToolCall {
-//!     id: "call_1".into(),
-//!     name: "read_file".into(),
-//!     arguments: serde_json::json!({ "path": "README.md" }),
-//! }]);
+//! let call = ToolCall::new("call_1", "read_file", serde_json::json!({ "path": "README.md" }));
+//! assert_eq!(call.raw_arguments, r#"{"path":"README.md"}"#);
+//!
+//! let msg = Message::assistant_tool_calls(vec![call]);
 //! assert_eq!(msg.role, Role::Assistant);
 //! assert_eq!(msg.tool_calls.len(), 1);
+//!
+//! let envelope = SessionEventEnvelope::new(
+//!     0,
+//!     "2026-12-07T19:15:00Z",
+//!     SessionEvent::TurnStarted {
+//!         turn_id: "t-1".to_owned(),
+//!     },
+//! );
+//! assert_eq!(envelope.next_seq(), 1);
 //! ```
 
 #![forbid(unsafe_code)]
@@ -41,10 +51,10 @@ pub mod message;
 pub mod tool;
 
 pub use error::CoreError;
-pub use event::{AgentEvent, SessionEvent};
+pub use event::{AgentEvent, SessionEvent, SessionEventEnvelope, TurnEndReason};
 pub use llm::{FinishReason, LlmEvent, LlmProvider, LlmRequest, LlmSink, LlmUsage};
 pub use message::{ContentPart, Message, Role};
-pub use tool::{Tool, ToolCall, ToolOutput, ToolSpec};
+pub use tool::{Tool, ToolCall, ToolContext, ToolError, ToolOutput, ToolSpec};
 
 /// Токен отмены операции — сквозной примитив отмены (ADR-0001, п. 5).
 ///
@@ -56,10 +66,10 @@ pub use tokio_util::sync::CancellationToken;
 pub mod prelude {
     pub use crate::CancellationToken;
     pub use crate::error::CoreError;
-    pub use crate::event::{AgentEvent, SessionEvent};
+    pub use crate::event::{AgentEvent, SessionEvent, SessionEventEnvelope, TurnEndReason};
     pub use crate::llm::{FinishReason, LlmEvent, LlmProvider, LlmRequest, LlmSink, LlmUsage};
     pub use crate::message::{ContentPart, Message, Role};
-    pub use crate::tool::{Tool, ToolCall, ToolOutput, ToolSpec};
+    pub use crate::tool::{Tool, ToolCall, ToolContext, ToolError, ToolOutput, ToolSpec};
 }
 
 #[cfg(test)]
@@ -78,9 +88,13 @@ mod tests {
             _req: LlmRequest,
             sink: &mut dyn LlmSink,
         ) -> Result<LlmUsage, CoreError> {
+            let usage = LlmUsage::new(1, 1, 2);
             sink.on_event(LlmEvent::TextDelta("эхо".into()))?;
-            sink.on_event(LlmEvent::Done(FinishReason::Stop))?;
-            Ok(LlmUsage::new(1, 1, 2))
+            sink.on_event(LlmEvent::Done {
+                reason: FinishReason::Stop,
+                usage,
+            })?;
+            Ok(usage)
         }
     }
 
@@ -93,7 +107,14 @@ mod tests {
             ToolSpec::new("echo", "Возвращает аргументы как есть")
         }
 
-        async fn call(&self, args: serde_json::Value) -> Result<ToolOutput, CoreError> {
+        async fn call(
+            &self,
+            args: serde_json::Value,
+            cx: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            if cx.is_cancelled() {
+                return Err(ToolError::Cancelled(cx.call_id.clone()));
+            }
             Ok(ToolOutput::text(args.to_string()))
         }
     }
@@ -105,20 +126,36 @@ mod tests {
         assert_eq!(providers.len(), 1);
     }
 
-    // Компиляционный тест: трейт инструмента пригоден для хранения за `dyn`.
+    // Компиляционный тест: трейт инструмента пригоден для хранения за `dyn`
+    // и вызывается с контекстом вызова.
     #[test]
     fn tool_is_object_safe() {
         let tools: Vec<Box<dyn Tool>> = vec![Box::new(EchoTool)];
         assert_eq!(tools[0].spec().name, "echo");
+
+        let cx = ToolContext::new("call_7", "/tmp");
+        assert_eq!(cx.call_id, "call_7");
+        assert!(!cx.is_cancelled());
+    }
+
+    #[test]
+    fn tool_error_converts_into_core_error() {
+        let err: CoreError = ToolError::NotFound("README.md".into()).into();
+        assert!(matches!(err, CoreError::Tool(ToolError::NotFound(_))));
+        assert_eq!(err.to_string(), "ошибка инструмента: не найдено: README.md");
     }
 
     #[test]
     fn vec_is_llm_sink() {
         let mut events: Vec<LlmEvent> = Vec::new();
+        let done = LlmEvent::Done {
+            reason: FinishReason::Stop,
+            usage: LlmUsage::new(1, 2, 3),
+        };
         let sink: &mut dyn LlmSink = &mut events;
-        sink.on_event(LlmEvent::Done(FinishReason::Stop))
+        sink.on_event(done.clone())
             .expect("Vec<LlmEvent> принимает события");
-        assert_eq!(events, vec![LlmEvent::Done(FinishReason::Stop)]);
+        assert_eq!(events, vec![done]);
     }
 
     #[test]
