@@ -38,17 +38,21 @@ apps/            (позже) dsh-web — HTTP API
 ```rust
 #[async_trait]
 pub trait LlmProvider: Send + Sync {
-    async fn stream(&self, req: LlmRequest, sink: &mut dyn LlmSink) -> Result<LlmUsage, LlmError>;
+    async fn stream(&self, req: LlmRequest, sink: &mut dyn LlmSink) -> Result<LlmUsage, CoreError>;
 }
 
 pub enum LlmEvent {                 // sink получает поток
     TextDelta(String),
     ReasoningDelta(String),
     ToolCallDelta { index: usize, id: Option<String>, name: Option<String>, args_delta: String },
-    Usage(LlmUsage),
-    Done(FinishReason),
+    Usage(LlmUsage),                                              // может прийти до Done
+    Done { reason: FinishReason, usage: LlmUsage },               // терминальное событие, всегда с usage
 }
 ```
+
+Правка 2026-12-07 (по итогам `reference-mapping` §2 и ревью K-001): `Done` несёт `usage` — иначе расход
+теряется при рестарте, а `Usage` остаётся опциональным дублем для стриминговых клиентов.
+Отдельного `LlmError` нет: провайдер возвращает `CoreError`, варианты которого различают источник.
 
 Цикл агента ничего не знает про HTTP и SSE: он собирает `Vec<Message>`, получает события, аккумулирует
 tool-calls и продолжает шаг, пока модель их возвращает.
@@ -58,6 +62,14 @@ tool-calls и продолжает шаг, пока модель их возвр
 Каждый факт — запись в `events.jsonl` (`SessionEvent`), состояние — проекция журнала. Это даёт бесплатный
 replay, устойчивость к падению (недописанная строка отбрасывается), и будущий `/session` API без миграций.
 SQLite/индекс — следующий шаг (M4), когда появится запрос «найти сессии по…».
+
+Формат записи (правка 2026-12-07, ревью K-001): конверт `SessionEventEnvelope { seq, time, event }` —
+`seq` монотонный и без дыр, `time` в RFC3339; внутри — плоский `SessionEvent` с тегом `type` (snake_case).
+Шаговые события несут `turn_id` и `step`; `TurnFinished { turn_id, reason: TurnEndReason, usage }` —
+причина (`completed|cancelled|blocked|max_steps|error|interrupted`) и расход токенов за ход живут в журнале,
+а не только в памяти процесса. Явных `StepStarted/StepFinished` нет: границы шага восстанавливаются
+по паре `(turn_id, step)`, а незакрытый шаг при replay достраивается синтетикой (`Interrupted`).
+Формат закрепляется golden-JSON тестом с литеральной строкой — иначе дрейф тегов не заметен.
 
 ### 4. Инструменты как объекты с JSON-схемой и политикой
 
@@ -80,7 +92,15 @@ pub trait Tool: Send + Sync {
 ### 6. Ошибки
 
 Библиотеки: `thiserror`-enum на крейт, без `anyhow` в публичных API. Бинарь: `anyhow` для контекста.
-Никаких `unwrap`/`expect` вне тестов.
+Никаких `unwrap`/`expect` вне тестов. Практика K-001: один `CoreError` на `dsh-core` (варианты `Provider`,
+`Tool(#[from] ToolError)`, `InvalidArgument`, `Serde`, `Cancelled`, `Sink`, `NotImplemented`) плюс отдельный
+`ToolError` для инструментов — обёртка `#[from]` не теряет контекст.
+
+Ретраи модели — не в провайдере и не в цикле, а политикой на границе шага: ошибка стрима возвращается
+событием `agent/request-error`, решатель отвечает `retry` (тот же шаг, тот же turn) или `fail`.
+Ключ ретрая — стабильный код ошибки (`EMPTY_RESPONSE|RATE_LIMIT|SERVER|TIMEOUT|TRANSPORT`), `Retry-After`
+приоритетнее backoff. Встроенного лимита шагов нет (как в DSH): лимит приходит из конфига и фиксируется
+`TurnEndReason::MaxSteps`.
 
 ## Зависимости (зафиксировано)
 

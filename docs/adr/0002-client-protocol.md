@@ -64,13 +64,17 @@ SSE-поток не «живой канал», а **проекция журна�
 
 ```text
 id: 41
-event: text.delta
+event: text_delta
 data: {"seq":41,"turn_id":"t-7","type":"text.delta","delta":"Привет","ts":"2026-12-07T19:20:11.412Z"}
 ```
 
-Типы событий v1: `session.created`, `turn.started`, `message.user`, `message.assistant`, `text.delta`,
-`reasoning.delta`, `tool.call.started`, `tool.call.finished`, `turn.finished`, `session.updated`,
-`memory.written`, `card.updated`, `error`.
+Типы событий v1 (единый словарь с журналом, snake_case): `session_created`, `turn_started`, `user_message`,
+`assistant_message`, `text_delta`, `reasoning_delta`, `tool_call_requested`, `tool_call_finished`,
+`turn_finished`, `session_updated`, `memory_written`, `card_updated`, `error`.
+
+Правило §4.1 (решение 2026-12-07): **имена событий потока совпадают с `type` в журнале один в один**,
+алиасов и второго словаря нет. Дополнительные доменные события (`memory_written`, `card_updated`)
+публикуются в поток воркспейса/доски с тем же конвертом.
 
 Правила:
 - `seq` — монотонный uint64 на сессию, без дыр; одинаков для журнала и потока.
