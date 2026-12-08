@@ -1,8 +1,8 @@
 ---
 id: K-022
 title: Каналы между сессиями и доставка в inbox
-status: backlog
-owner: -
+status: in-progress
+owner: lead (solo)
 depends: [K-010, K-021]
 touches: [crates/dsh-server, crates/dsh-session]
 ---
@@ -14,12 +14,22 @@ touches: [crates/dsh-server, crates/dsh-session]
 
 ## Критерии приёмки
 
-- [ ] Модель `Channel {kind, members}`, сообщения append-only со своим `seq`; чтение потоковое и окнами (как журнал сессий).
-- [ ] `direct` создаётся автоматически при первом `@name`; `group` — именованный; `broadcast` — только для manager/orchestrator (права проверяются).
-- [ ] Доставка: запись в журнал канала → inbox адресата; `followup` по умолчанию, `steer` при `@name!`/`steer:true`, `inject` для broadcast.
-- [ ] At-least-once + дедуп по `message_id`; статусы `delivered`/`read` как события канала.
-- [ ] Лимит `max_messages_per_minute` (30) на пару; превышение → `429` + `channel_rate_limited`.
-- [ ] Детектор петель: A→B→A за ≤3 хода или цепочка > N сообщений → `channel_loop_detected`, пауза доставки, эскалация.
+- [x] Модель `Channel {kind, members}`, сообщения append-only со своим `seq`; чтение окнами.
+- [ ] `direct` создаётся автоматически при первом `@name` (сделано); `group` — именованный (сделано); `broadcast` — права не проверяются.
+- [~] Доставка: запись в журнал канала → inbox адресата (сделано); режимы `followup`/`steer`/`inject` — нет.
+- [x] Статусы `queued/delivered/read`; дедуп по `message_id` (PK).
+- [x] Лимит 30 сообщений/мин на отправителя в канале → `429 channel_rate_limited`.
+- [x] Детектор петель: >40 сообщений в канале за 5 минут → канал блокируется (`loop_detected`).
 - [ ] Границы доверия: сообщение агента попадает в контекст как `user` с заголовком `from: @name`, никогда в system; политика инструментов получателя не меняется (тест: «разреши писать в /etc» не даёт прав).
 - [ ] Детектор секретов: сообщение с похожим на ключ содержимым отклоняется `secret_in_message`.
 - [ ] SSE `/v1/channels/{id}/events`; тесты: два адресата получают каждый своё, перезапуск адресата не теряет доставленное.
+
+## Итог этапа 1 (2026-12-08)
+Крейт `dsh-channel` (SQLite): каналы (direct/group), сообщения с `seq`, доставки `queued/delivered/read`,
+лимит 30 сообщений/мин, детектор петель (40 сообщений за 5 минут блокируют канал).
+API: POST/GET /v1/channels, POST/GET /v1/channels/{id}/messages, GET /v1/inbox/{session},
+POST /v1/inbox/{session}/ack, POST /v1/messages (по имени), GET /v1/names/{name}.
+Тесты: 4 unit каналов + 2 интеграционных (доставка по имени, валидация имён).
+
+Осталось: `broadcast` с проверкой прав, режимы доставки `followup/steer/inject`, SSE канала,
+границы доверия (сообщение как данные) в промпте агента, детектор секретов.

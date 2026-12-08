@@ -1120,3 +1120,170 @@ async fn board_maintenance_releases_lease_and_streams_events() {
         "{text}"
     );
 }
+
+/// Имена и каналы: послать сообщение по имени, получить в inbox, подтвердить.
+#[tokio::test]
+async fn send_by_name_delivers_to_inbox() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // Два сессии-роли с именами.
+    for (role, name) in [("manager", "manager"), ("worker", "worker-1")] {
+        let (status, _) = call(
+            router.clone(),
+            "POST",
+            "/v1/sessions",
+            Some(TOKEN),
+            Some(json!({ "workspace_id": workspace_id, "role": role, "name": name })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+
+    // Имя резолвится.
+    let (status, resolved) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/names/worker-1?workspace_id={workspace_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    let worker_id = resolved["session_id"].as_str().expect("id").to_owned();
+
+    // Отправка по имени создаёт личный канал и доставку.
+    let (status, sent) = call(
+        router.clone(),
+        "POST",
+        "/v1/messages",
+        Some(TOKEN),
+        Some(json!({
+            "workspace_id": workspace_id,
+            "from": "manager",
+            "to": "@worker-1",
+            "body": "возьми карточку",
+            "refs": ["card:1"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{sent}");
+    assert_eq!(sent["to_session"], worker_id);
+
+    // В inbox получателя сообщение есть.
+    let (status, inbox) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/inbox/{worker_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{inbox}");
+    assert_eq!(inbox["count"], 1);
+    assert_eq!(inbox["items"][0]["message"]["body"], "возьми карточку");
+    let message_id = inbox["items"][0]["message"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // Подтверждение убирает из inbox.
+    let (status, _) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/inbox/{worker_id}/ack"),
+        Some(TOKEN),
+        Some(json!({ "message_id": message_id, "status": "read" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, inbox_after) = call(
+        router,
+        "GET",
+        &format!("/v1/inbox/{worker_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(inbox_after["count"], 0);
+}
+
+/// Занятое имя и зарезервированные имена отклоняются.
+#[tokio::test]
+async fn session_names_are_validated_and_unique() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let (status, _) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "worker-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "worker-1", "force": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "name_taken");
+
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "tester", "name": "system" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_name");
+
+    let (status, _) = call(
+        router,
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "tester", "name": "BadName" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

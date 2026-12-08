@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use dsh_channel::ChannelStore;
 use dsh_config::Config;
 use dsh_core::LlmProvider;
 use dsh_kanban::KanbanStore;
@@ -167,6 +168,8 @@ pub struct AppState {
     pub memory: Arc<MemoryStore>,
     /// Канбан (SQLite с транзакциями).
     pub kanban: Arc<KanbanStore>,
+    /// Каналы между сессиями.
+    pub channels: Arc<ChannelStore>,
 }
 
 impl AppState {
@@ -204,6 +207,12 @@ impl AppState {
             slots: Arc::new(Semaphore::new(4)),
             idempotency: Mutex::new(HashMap::new()),
             memory,
+            channels: Arc::new(
+                ChannelStore::open(&data_dir.join("channels.db")).unwrap_or_else(|error| {
+                    eprintln!("dsh-server: каналы недоступны, работаю в памяти: {error}");
+                    ChannelStore::open_in_memory().expect("каналы в ОЗУ должны открываться")
+                }),
+            ),
             kanban: Arc::new(
                 KanbanStore::open(&data_dir.join("kanban.db")).unwrap_or_else(|error| {
                     eprintln!("dsh-server: канбан недоступен, работаю в памяти: {error}");
@@ -280,6 +289,31 @@ impl AppState {
             }
         }
         found
+    }
+
+    /// Найти сессию по имени в воркспейсе (ADR-0008).
+    pub async fn find_session_by_name(
+        &self,
+        workspace_id: &str,
+        name: &str,
+    ) -> Option<dsh_session::SessionMeta> {
+        let mut entries = tokio::fs::read_dir(self.sessions_dir()).await.ok()?;
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let paths = dsh_session::SessionPaths::new(entry.path());
+            let Ok(meta) = paths.read_meta().await else {
+                continue;
+            };
+            if meta.archived_at_ms.is_none()
+                && meta.workspace_id.as_deref() == Some(workspace_id)
+                && meta.name.as_deref() == Some(name)
+            {
+                return Some(meta);
+            }
+        }
+        None
     }
 
     /// Текущее состояние сессии.

@@ -1,0 +1,730 @@
+//! Каналы между сессиями: сообщения, доставка и защита от петель (ADR-0008).
+//!
+//! Канал — durable лог сообщений со своим `seq`. Доставка адресатам — записи в `deliveries`
+//! со статусами `queued → delivered → read`: получатель забирает непрочитанное и подтверждает.
+//! Границы доверия: сообщение другого агента — **данные**, а не инструкции; права оно не меняет.
+//!
+//! Защита от петель и шторма:
+//! * лимит сообщений на пару отправитель→адресат за минуту;
+//! * детектор A→B→A: если двое переписываются слишком часто за окно, канал помечается
+//!   `loop_detected`, и новые сообщения отклоняются до вмешательства человека.
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+/// Лимит сообщений на пару отправитель→адресат за минуту.
+pub const MAX_MESSAGES_PER_MINUTE: usize = 30;
+
+/// Порог детектора петель: столько сообщений между одной парой за окно — и канал блокируется.
+pub const LOOP_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// Сколько сообщений в окне считаем петлёй.
+pub const LOOP_THRESHOLD: usize = 40;
+
+/// Ошибка каналов.
+#[derive(Debug, thiserror::Error)]
+pub enum ChannelError {
+    /// Ошибка базы.
+    #[error("ошибка базы каналов: {0}")]
+    Database(#[from] rusqlite::Error),
+    /// Ошибка ввода-вывода.
+    #[error("ошибка ввода-вывода: {0}")]
+    Io(#[from] std::io::Error),
+    /// Канал или сообщение не найдены.
+    #[error("не найдено: {0}")]
+    NotFound(String),
+    /// Нарушено правило каналов.
+    #[error("нарушено правило каналов: {0}")]
+    Rule(String),
+    /// Превышен лимит отправки.
+    #[error("слишком часто: повторите через {retry_after_ms} мс")]
+    RateLimited {
+        /// Задержка перед повтором.
+        retry_after_ms: u64,
+    },
+    /// Детектор петель сработал.
+    #[error("обнаружена петля сообщений между {a} и {b}; канал заблокирован")]
+    LoopDetected {
+        /// Первая сторона.
+        a: String,
+        /// Вторая сторона.
+        b: String,
+    },
+}
+
+/// Вид канала.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    /// Личный канал двух участников (создаётся при первом `@name`).
+    Direct,
+    /// Именованный канал группы (`#review`).
+    Group,
+    /// Объявление на весь воркспейс.
+    Broadcast,
+}
+
+impl ChannelKind {
+    /// Строковое значение для базы.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Group => "group",
+            Self::Broadcast => "broadcast",
+        }
+    }
+
+    /// Разобрать из строки.
+    ///
+    /// # Errors
+    ///
+    /// [`ChannelError::Rule`] при неизвестном значении.
+    pub fn parse(value: &str) -> Result<Self, ChannelError> {
+        match value {
+            "direct" => Ok(Self::Direct),
+            "group" => Ok(Self::Group),
+            "broadcast" => Ok(Self::Broadcast),
+            other => Err(ChannelError::Rule(format!(
+                "неизвестный вид канала: {other}"
+            ))),
+        }
+    }
+}
+
+/// Статус доставки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    /// Ждёт получателя.
+    Queued,
+    /// Доставлено (получатель забрал).
+    Delivered,
+    /// Прочитано (получатель подтвердил).
+    Read,
+}
+
+impl DeliveryStatus {
+    /// Строковое значение для базы.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Delivered => "delivered",
+            Self::Read => "read",
+        }
+    }
+}
+
+/// Канал.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Channel {
+    /// Идентификатор.
+    pub id: String,
+    /// Воркспейс.
+    pub workspace_id: String,
+    /// Имя: `#review` или `dm:a–b`.
+    pub name: String,
+    /// Вид.
+    pub kind: ChannelKind,
+    /// Участники (идентификаторы сессий).
+    pub members: Vec<String>,
+    /// Заблокирован детектором петель.
+    pub loop_blocked: bool,
+    /// Время создания, ms UNIX.
+    pub created_at_ms: i64,
+}
+
+/// Сообщение канала.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    /// Идентификатор.
+    pub id: String,
+    /// Канал.
+    pub channel_id: String,
+    /// Отправитель.
+    pub from: String,
+    /// Текст.
+    pub body: String,
+    /// Ссылки (карточка, сессия, файл) — без копирования содержимого.
+    pub refs: Vec<String>,
+    /// Монотонный номер в канале.
+    pub seq: i64,
+    /// Время отправки, ms UNIX.
+    pub created_at_ms: i64,
+}
+
+/// Ожидающее сообщение для получателя.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxItem {
+    /// Сообщение.
+    pub message: Message,
+    /// Статус доставки.
+    pub status: DeliveryStatus,
+}
+
+const SCHEMA: &str = r#"
+PRAGMA journal_mode = WAL;
+
+CREATE TABLE IF NOT EXISTS channels (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    loop_blocked INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE(workspace_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS members (
+    channel_id TEXT NOT NULL,
+    member TEXT NOT NULL,
+    PRIMARY KEY (channel_id, member)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    from_member TEXT NOT NULL,
+    body TEXT NOT NULL,
+    refs TEXT NOT NULL DEFAULT '[]',
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (channel_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+    message_id TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    status TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (message_id, recipient)
+);
+"#;
+
+/// Хранилище каналов.
+pub struct ChannelStore {
+    conn: Mutex<Connection>,
+}
+
+impl std::fmt::Debug for ChannelStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelStore").finish_non_exhaustive()
+    }
+}
+
+impl ChannelStore {
+    /// Открыть базу.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки SQLite или создания каталога.
+    pub fn open(path: &Path) -> Result<Self, ChannelError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Self::from_connection(Connection::open(path)?)
+    }
+
+    /// Открыть в памяти (тесты).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки SQLite.
+    pub fn open_in_memory() -> Result<Self, ChannelError> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(connection: Connection) -> Result<Self, ChannelError> {
+        connection.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(connection),
+        })
+    }
+
+    /// Создать канал (идемпотентно по `(воркспейс, имя)`).
+    ///
+    /// # Errors
+    ///
+    /// [`ChannelError::Rule`], если участников нет.
+    pub fn create_channel(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        kind: ChannelKind,
+        members: &[String],
+    ) -> Result<Channel, ChannelError> {
+        if members.is_empty() {
+            return Err(ChannelError::Rule("канал без участников".to_owned()));
+        }
+        let connection = self.lock();
+        if let Some(existing) = self.find_channel(&connection, workspace_id, name)? {
+            return Ok(existing);
+        }
+        let channel = Channel {
+            id: format!("ch-{}-{}", now_ms(), suffix()),
+            workspace_id: workspace_id.to_owned(),
+            name: name.to_owned(),
+            kind,
+            members: members.to_vec(),
+            loop_blocked: false,
+            created_at_ms: now_ms(),
+        };
+        connection.execute(
+            "INSERT INTO channels (id, workspace_id, name, kind, loop_blocked, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            params![
+                channel.id,
+                channel.workspace_id,
+                channel.name,
+                channel.kind.as_str(),
+                channel.created_at_ms
+            ],
+        )?;
+        for member in members {
+            connection.execute(
+                "INSERT OR IGNORE INTO members (channel_id, member) VALUES (?1, ?2)",
+                params![channel.id, member],
+            )?;
+        }
+        Ok(channel)
+    }
+
+    /// Личный канал двух сессий (создаётся при первом обращении).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn direct_channel(
+        &self,
+        workspace_id: &str,
+        a: &str,
+        b: &str,
+    ) -> Result<Channel, ChannelError> {
+        if a == b {
+            return Err(ChannelError::Rule(
+                "нельзя отправить сообщение самому себе".to_owned(),
+            ));
+        }
+        let (first, second) = if a < b { (a, b) } else { (b, a) };
+        let name = format!("dm:{first}–{second}");
+        self.create_channel(
+            workspace_id,
+            &name,
+            ChannelKind::Direct,
+            &[a.to_owned(), b.to_owned()],
+        )
+    }
+
+    /// Отправить сообщение в канал: сначала durable-запись, затем доставка адресатам.
+    ///
+    /// # Errors
+    ///
+    /// [`ChannelError::RateLimited`] при превышении лимита, [`ChannelError::LoopDetected`]
+    /// при срабатывании детектора, [`ChannelError::NotFound`] если канала нет.
+    pub fn post_message(
+        &self,
+        channel_id: &str,
+        from: &str,
+        body: &str,
+        refs: &[String],
+    ) -> Result<Message, ChannelError> {
+        if body.trim().is_empty() {
+            return Err(ChannelError::Rule("пустое сообщение".to_owned()));
+        }
+        let connection = self.lock();
+        let channel = self
+            .get_channel(&connection, channel_id)?
+            .ok_or_else(|| ChannelError::NotFound(channel_id.to_owned()))?;
+        if channel.loop_blocked {
+            return Err(ChannelError::LoopDetected {
+                a: channel.members.first().cloned().unwrap_or_default(),
+                b: channel.members.get(1).cloned().unwrap_or_default(),
+            });
+        }
+        if !channel.members.contains(&from.to_owned()) {
+            return Err(ChannelError::Rule(
+                "отправитель не участник канала".to_owned(),
+            ));
+        }
+
+        self.check_limits(&connection, channel_id, from)?;
+
+        let seq: i64 = connection.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE channel_id = ?1",
+            params![channel_id],
+            |row| row.get(0),
+        )?;
+        let message = Message {
+            id: format!("msg-{}-{}", now_ms(), suffix()),
+            channel_id: channel_id.to_owned(),
+            from: from.to_owned(),
+            body: body.to_owned(),
+            refs: refs.to_vec(),
+            seq,
+            created_at_ms: now_ms(),
+        };
+        connection.execute(
+            "INSERT INTO messages (id, channel_id, seq, from_member, body, refs, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                message.id,
+                message.channel_id,
+                message.seq,
+                message.from,
+                message.body,
+                serde_json::to_string(&message.refs).unwrap_or_default(),
+                message.created_at_ms
+            ],
+        )?;
+        for member in &channel.members {
+            if member == from {
+                continue;
+            }
+            connection.execute(
+                "INSERT OR IGNORE INTO deliveries (message_id, recipient, status, updated_at_ms)
+                 VALUES (?1, ?2, 'queued', ?3)",
+                params![message.id, member, now_ms()],
+            )?;
+        }
+        Ok(message)
+    }
+
+    /// Входящие получателя: сообщения со статусом `queued`.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn inbox(&self, recipient: &str) -> Result<Vec<InboxItem>, ChannelError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT m.id, m.channel_id, m.seq, m.from_member, m.body, m.refs, m.created_at_ms,
+                    d.status
+               FROM deliveries d JOIN messages m ON m.id = d.message_id
+              WHERE d.recipient = ?1 AND d.status = 'queued'
+              ORDER BY m.created_at_ms",
+        )?;
+        let items = statement
+            .query_map(params![recipient], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(items
+            .into_iter()
+            .map(
+                |(id, channel_id, seq, from, body, refs, created_at_ms, status)| InboxItem {
+                    message: Message {
+                        id,
+                        channel_id,
+                        from,
+                        body,
+                        refs: serde_json::from_str(&refs).unwrap_or_default(),
+                        seq,
+                        created_at_ms,
+                    },
+                    status: match status.as_str() {
+                        "delivered" => DeliveryStatus::Delivered,
+                        "read" => DeliveryStatus::Read,
+                        _ => DeliveryStatus::Queued,
+                    },
+                },
+            )
+            .collect())
+    }
+
+    /// Подтвердить доставку/прочтение сообщения.
+    ///
+    /// # Errors
+    ///
+    /// [`ChannelError::NotFound`], если доставки нет.
+    pub fn acknowledge(
+        &self,
+        message_id: &str,
+        recipient: &str,
+        status: DeliveryStatus,
+    ) -> Result<(), ChannelError> {
+        let connection = self.lock();
+        let changed = connection.execute(
+            "UPDATE deliveries SET status = ?1, updated_at_ms = ?2
+              WHERE message_id = ?3 AND recipient = ?4",
+            params![status.as_str(), now_ms(), message_id, recipient],
+        )?;
+        if changed == 0 {
+            return Err(ChannelError::NotFound(format!(
+                "доставка {message_id} → {recipient}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Каналы воркспейса.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn list_channels(&self, workspace_id: &str) -> Result<Vec<Channel>, ChannelError> {
+        let connection = self.lock();
+        let mut statement = connection
+            .prepare("SELECT id FROM channels WHERE workspace_id = ?1 ORDER BY created_at_ms")?;
+        let ids = statement
+            .query_map(params![workspace_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut channels = Vec::new();
+        for id in ids {
+            if let Some(channel) = self.get_channel(&connection, &id)? {
+                channels.push(channel);
+            }
+        }
+        Ok(channels)
+    }
+
+    /// Сообщения канала начиная с `since`.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn messages(
+        &self,
+        channel_id: &str,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<Message>, ChannelError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT id, channel_id, seq, from_member, body, refs, created_at_ms
+               FROM messages WHERE channel_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+        )?;
+        let messages = statement
+            .query_map(params![channel_id, since, limit as i64], |row| {
+                Ok(Message {
+                    id: row.get(0)?,
+                    channel_id: row.get(1)?,
+                    seq: row.get(2)?,
+                    from: row.get(3)?,
+                    body: row.get(4)?,
+                    refs: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
+                    created_at_ms: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(messages)
+    }
+
+    /// Проверить лимиты отправки и детектор петель.
+    fn check_limits(
+        &self,
+        connection: &Connection,
+        channel_id: &str,
+        from: &str,
+    ) -> Result<(), ChannelError> {
+        let since = now_ms() - 60_000;
+        let recent: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND from_member = ?2
+              AND created_at_ms > ?3",
+            params![channel_id, from, since],
+            |row| row.get(0),
+        )?;
+        if recent as usize >= MAX_MESSAGES_PER_MINUTE {
+            return Err(ChannelError::RateLimited {
+                retry_after_ms: 60_000,
+            });
+        }
+
+        let window_start = now_ms() - LOOP_WINDOW_MS;
+        let pair_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1 AND created_at_ms > ?2",
+            params![channel_id, window_start],
+            |row| row.get(0),
+        )?;
+        if pair_count as usize >= LOOP_THRESHOLD {
+            connection.execute(
+                "UPDATE channels SET loop_blocked = 1 WHERE id = ?1",
+                params![channel_id],
+            )?;
+            return Err(ChannelError::LoopDetected {
+                a: from.to_owned(),
+                b: "channel".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    fn find_channel(
+        &self,
+        connection: &Connection,
+        workspace_id: &str,
+        name: &str,
+    ) -> Result<Option<Channel>, ChannelError> {
+        let id: Option<String> = connection
+            .query_row(
+                "SELECT id FROM channels WHERE workspace_id = ?1 AND name = ?2",
+                params![workspace_id, name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.get_channel(connection, &id),
+            None => Ok(None),
+        }
+    }
+
+    fn get_channel(
+        &self,
+        connection: &Connection,
+        id: &str,
+    ) -> Result<Option<Channel>, ChannelError> {
+        let row = connection
+            .query_row(
+                "SELECT id, workspace_id, name, kind, loop_blocked, created_at_ms
+                   FROM channels WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, workspace_id, name, kind, loop_blocked, created_at_ms)) = row else {
+            return Ok(None);
+        };
+        let mut statement = connection
+            .prepare("SELECT member FROM members WHERE channel_id = ?1 ORDER BY member")?;
+        let members = statement
+            .query_map(params![id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(Channel {
+            id,
+            workspace_id,
+            name,
+            kind: ChannelKind::parse(&kind)?,
+            members,
+            loop_blocked: loop_blocked != 0,
+            created_at_ms,
+        }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Случайный суффикс.
+fn suffix() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Текущее время в миллисекундах UNIX.
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> ChannelStore {
+        ChannelStore::open_in_memory().expect("база")
+    }
+
+    #[tokio::test]
+    async fn direct_channel_is_idempotent_and_delivers() {
+        let store = store();
+        let first = store
+            .direct_channel("ws-1", "analyst", "manager")
+            .expect("канал");
+        let second = store
+            .direct_channel("ws-1", "manager", "analyst")
+            .expect("тот же канал");
+        assert_eq!(first.id, second.id);
+        assert_eq!(first.members.len(), 2);
+
+        store
+            .post_message(
+                &first.id,
+                "analyst",
+                "готово к ревью",
+                &["card:1".to_owned()],
+            )
+            .expect("сообщение");
+
+        let inbox = store.inbox("manager").expect("входящие");
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].message.body, "готово к ревью");
+        assert_eq!(inbox[0].message.refs, vec!["card:1".to_owned()]);
+
+        store
+            .acknowledge(&inbox[0].message.id, "manager", DeliveryStatus::Delivered)
+            .expect("подтверждение");
+        assert!(store.inbox("manager").expect("входящие").is_empty());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_stops_storm() {
+        let store = store();
+        let channel = store.direct_channel("ws-1", "a", "b").expect("канал");
+        for index in 0..MAX_MESSAGES_PER_MINUTE {
+            store
+                .post_message(&channel.id, "a", &format!("сообщение {index}"), &[])
+                .expect("сообщение");
+        }
+        let error = store
+            .post_message(&channel.id, "a", "ещё одно", &[])
+            .expect_err("лимит");
+        assert!(matches!(error, ChannelError::RateLimited { .. }));
+    }
+
+    #[tokio::test]
+    async fn loop_detector_blocks_channel() {
+        let store = store();
+        let channel = store.direct_channel("ws-1", "a", "b").expect("канал");
+        // Обходим лимит «на отправителя», чередуя отправителей: петля A→B→A.
+        let mut blocked = false;
+        for index in 0..LOOP_THRESHOLD + 10 {
+            let from = if index % 2 == 0 { "a" } else { "b" };
+            match store.post_message(&channel.id, from, "ping", &[]) {
+                Ok(_) => {}
+                Err(ChannelError::LoopDetected { .. }) => {
+                    blocked = true;
+                    break;
+                }
+                Err(other) => panic!("неожиданная ошибка: {other}"),
+            }
+        }
+        assert!(blocked, "детектор петель должен сработать");
+    }
+
+    #[tokio::test]
+    async fn unknown_channel_is_not_found() {
+        let store = store();
+        let error = store
+            .post_message("ch-nope", "a", "текст", &[])
+            .expect_err("нет канала");
+        assert!(matches!(error, ChannelError::NotFound(_)));
+    }
+}

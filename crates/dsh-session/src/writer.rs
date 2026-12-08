@@ -69,6 +69,7 @@ impl SessionWriter {
                     truncated_tail: false,
                     workspace_id: None,
                     role: None,
+                    name: None,
                     title: None,
                     preset_id: None,
                     preset_version: None,

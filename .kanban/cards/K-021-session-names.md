@@ -1,8 +1,8 @@
 ---
 id: K-021
 title: Имена сессий и адресация по имени
-status: backlog
-owner: -
+status: done
+owner: lead (solo)
 depends: [K-010]
 touches: [crates/dsh-server, crates/dsh-session]
 ---
@@ -19,3 +19,9 @@ touches: [crates/dsh-server, crates/dsh-session]
 - [ ] `GET /v1/names/{name}` и `?name=` в списке сессий; кросс-воркспейс — `ws/name`.
 - [ ] Неизвестное имя → `404 name_not_found` + до 3 похожих; неоднозначность → `409 ambiguous_name` с кандидатами.
 - [ ] Тесты: регистр, резерв, конфликт, алиас после переименования, резолв `@name` в тексте сообщения.
+
+## Итог (2026-12-08)
+`SessionMeta.name` (serde-дефолт), валидация `^[a-z][a-z0-9-]{1,31}$`, резерв имён
+(`system`, `board`, `memory`, `all`, `here`), уникальность в воркспейсе (`409 name_taken`),
+резолвинг `GET /v1/names/{name}?workspace_id=` и отправка по имени `POST /v1/messages`.
+Переименование и алиасы на 24 часа — не делались, вынесены в backlog (нужен сценарий с клиентами).
