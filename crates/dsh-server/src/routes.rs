@@ -1,0 +1,485 @@
+//! HTTP-обработчики API v1.
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use dsh_core::{Message, SessionEventEnvelope};
+use dsh_session::{SessionPaths, SessionReader, SessionWriter, projection::Projection};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio_stream::Stream;
+
+use crate::runner::run_turn;
+use crate::state::{Activity, AppState, Lifecycle, now_ms};
+use tokio_util::sync::CancellationToken;
+
+/// Счётчик для идентификаторов сессий в пределах процесса.
+static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Ошибка API в формате problem+json.
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    detail: String,
+    extra: Option<Value>,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            detail: detail.into(),
+            extra: None,
+        }
+    }
+
+    fn with(mut self, extra: Value) -> Self {
+        self.extra = Some(extra);
+        self
+    }
+
+    fn not_found(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", detail)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut body = json!({
+            "type": format!("https://dsh.local/errors/{}", self.code),
+            "title": self.status.canonical_reason().unwrap_or("Error"),
+            "status": self.status.as_u16(),
+            "code": self.code,
+            "detail": self.detail,
+        });
+        if let Some(extra) = self.extra {
+            body["extra"] = extra;
+        }
+        (self.status, Json(body)).into_response()
+    }
+}
+
+/// `GET /v1/health` — живость (без токена).
+pub async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": state.started_at.elapsed().as_secs(),
+    }))
+}
+
+/// `GET /v1/server` — возможности и лимиты.
+pub async fn server_info() -> impl IntoResponse {
+    Json(json!({
+        "protocol": "1.0",
+        "server_version": env!("CARGO_PKG_VERSION"),
+        "features": ["sessions", "events", "messages", "cancel"],
+        "limits": {
+            "max_body_bytes": 4 * 1024 * 1024,
+            "max_sessions_per_request": 500,
+            "sse_heartbeat_secs": 15,
+        },
+    }))
+}
+
+/// Запрос создания сессии.
+#[derive(Debug, Deserialize)]
+pub struct CreateSessionRequest {
+    /// Заголовок сессии (необязателен).
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+/// Ответ создания сессии.
+#[derive(Debug, Serialize)]
+pub struct SessionSummary {
+    /// Идентификатор.
+    pub id: String,
+    /// Заголовок.
+    pub title: Option<String>,
+    /// Модель.
+    pub model: String,
+    /// Жизненный цикл.
+    pub lifecycle: Lifecycle,
+    /// Активность.
+    pub activity: Activity,
+    /// Последний `seq` журнала.
+    pub last_seq: u64,
+    /// Начало активности, ms UNIX.
+    pub last_activity_ms: i64,
+}
+
+/// `POST /v1/sessions` — создать сессию.
+pub async fn create_session(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<CreateSessionRequest>,
+) -> Result<(StatusCode, Json<SessionSummary>), ApiError> {
+    let counter = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let id = format!("s-{}-{counter}", now_ms());
+    let paths = SessionPaths::new(state.session_dir(&id));
+    tokio::fs::create_dir_all(paths.artifacts())
+        .await
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                format!("не удалось создать каталог сессии: {error}"),
+            )
+        })?;
+
+    let writer = SessionWriter::open(paths.root(), &id, &state.config.model.name)
+        .await
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                format!("не удалось открыть журнал: {error}"),
+            )
+        })?;
+    writer.close().await.map_err(|error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            format!("не удалось закрыть журнал: {error}"),
+        )
+    })?;
+
+    state.ensure_runtime(&id).await;
+    let runtime = state.runtime(&id).await.unwrap_or_default();
+    Ok((
+        StatusCode::CREATED,
+        Json(SessionSummary {
+            id,
+            title: request.title,
+            model: state.config.model.name.clone(),
+            lifecycle: runtime.lifecycle,
+            activity: runtime.effective_activity(),
+            last_seq: 0,
+            last_activity_ms: now_ms(),
+        }),
+    ))
+}
+
+/// Параметры списка сессий.
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    /// Фильтр по жизненному циклу.
+    #[serde(default)]
+    pub lifecycle: Option<String>,
+    /// Фильтр по активности.
+    #[serde(default)]
+    pub activity: Option<String>,
+    /// Предел количества.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /v1/sessions` — список сессий.
+pub async fn list_sessions(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let mut sessions = Vec::new();
+    let mut entries = match tokio::fs::read_dir(state.sessions_dir()).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Json(json!({ "sessions": [], "count": 0 })));
+        }
+        Err(error) => {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                format!("не удалось прочитать каталог сессий: {error}"),
+            ));
+        }
+    };
+
+    while let Some(entry) = entries.next_entry().await.map_err(|error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            format!("ошибка чтения каталога: {error}"),
+        )
+    })? {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let paths = SessionPaths::new(entry.path());
+        let Ok(meta) = paths.read_meta().await else {
+            continue;
+        };
+        let index = paths.read_index().await.unwrap_or_default();
+        let runtime = state
+            .runtime(&meta.id)
+            .await
+            .unwrap_or_else(state_snapshot_placeholder);
+        let summary = SessionSummary {
+            id: meta.id,
+            title: None,
+            model: meta.model,
+            lifecycle: runtime.lifecycle,
+            activity: runtime.effective_activity(),
+            last_seq: index.last_seq(),
+            last_activity_ms: now_ms(),
+        };
+        if let Some(lifecycle) = &query.lifecycle
+            && lifecycle_name(summary.lifecycle) != lifecycle
+        {
+            continue;
+        }
+        if let Some(activity) = &query.activity
+            && activity_name(summary.activity) != activity
+        {
+            continue;
+        }
+        sessions.push(serde_json::to_value(&summary).unwrap_or_default());
+        if sessions.len() >= query.limit.unwrap_or(usize::MAX) {
+            break;
+        }
+    }
+
+    let count = sessions.len();
+    Ok(Json(json!({ "sessions": sessions, "count": count })))
+}
+
+/// Заглушка рантайма для сессий, которых нет в памяти (после рестарта сервера).
+fn state_snapshot_placeholder() -> crate::state::SessionRuntime {
+    crate::state::SessionRuntime::default()
+}
+
+/// `GET /v1/sessions/{id}` — детали сессии.
+pub async fn get_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let paths = SessionPaths::new(state.session_dir(&id));
+    let meta = paths
+        .read_meta()
+        .await
+        .map_err(|_| ApiError::not_found(format!("сессия `{id}` не найдена")))?;
+    let index = paths.read_index().await.unwrap_or_default();
+    state.ensure_runtime(&id).await;
+    let runtime = state.runtime(&id).await.unwrap_or_default();
+    Ok(Json(json!({
+        "id": meta.id,
+        "model": meta.model,
+        "created_at_ms": meta.created_at_ms,
+        "lifecycle": lifecycle_name(runtime.lifecycle),
+        "activity": activity_name(runtime.effective_activity()),
+        "current_turn": runtime.current_turn,
+        "last_seq": index.last_seq(),
+        "segments": index.segments.len(),
+    })))
+}
+
+/// Параметры сообщений.
+#[derive(Debug, Deserialize)]
+pub struct MessagesQuery {
+    /// Начать после этого `seq`.
+    #[serde(default)]
+    pub after_seq: Option<u64>,
+    /// Сколько событий вернуть.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /v1/sessions/{id}/messages` — сообщения из журнала.
+pub async fn list_messages(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<MessagesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let reader = open_reader(&state, &id).await?;
+    let after = query.after_seq.unwrap_or(0);
+    let limit = query.limit.unwrap_or(50).min(500);
+    let events = reader
+        .read_range(after.saturating_add(1), u64::MAX)
+        .await
+        .map_err(internal)?;
+
+    let mut projection = Projection::default();
+    for envelope in events.iter().take(limit) {
+        projection.apply(envelope);
+    }
+    Ok(Json(json!({
+        "messages": projection.messages,
+        "last_seq": events.iter().take(limit).map(|event| event.seq).max().unwrap_or(after),
+        "has_more": events.len() > limit,
+    })))
+}
+
+/// Запрос на отправку сообщения.
+#[derive(Debug, Deserialize)]
+pub struct PostMessageRequest {
+    /// Текст сообщения.
+    pub content: String,
+}
+
+/// `POST /v1/sessions/{id}/messages` — отправить сообщение (ход исполняется в фоне).
+pub async fn post_message(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<PostMessageRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if request.content.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "сообщение не может быть пустым",
+        ));
+    }
+    let paths = SessionPaths::new(state.session_dir(&id));
+    if paths.read_meta().await.is_err() {
+        return Err(ApiError::not_found(format!("сессия `{id}` не найдена")));
+    }
+    state.ensure_runtime(&id).await;
+    let turn_id = format!(
+        "t-{}-{}",
+        now_ms(),
+        SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let cancel = CancellationToken::new();
+    if let Err(retry_after_ms) = state.begin_turn(&id, &turn_id, cancel.clone()).await {
+        // Ход уже идёт: `busy` — штатный ответ, не ошибка (ADR-0002).
+        return Err(
+            ApiError::new(StatusCode::CONFLICT, "busy", "в сессии уже выполняется ход")
+                .with(json!({ "retry_after_ms": retry_after_ms })),
+        );
+    }
+
+    let state_for_task = state.clone();
+    let id_for_task = id.clone();
+    let turn_for_task = turn_id.clone();
+    tokio::spawn(async move {
+        run_turn(
+            state_for_task,
+            id_for_task,
+            turn_for_task,
+            request.content,
+            cancel,
+        )
+        .await;
+    });
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "accepted": true,
+            "session_id": id,
+            "turn_id": turn_id,
+            "queue_position": 1,
+        })),
+    ))
+}
+
+/// `POST /v1/sessions/{id}/cancel` — отменить текущий ход.
+pub async fn cancel_turn(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let cancelled = state.cancel_turn(&id).await;
+    Ok(Json(json!({ "cancelled": cancelled })))
+}
+
+/// `GET /v1/sessions/{id}/events` — SSE-поток событий журнала.
+pub async fn stream_events(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<MessagesQuery>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    // Курсор: заголовок Last-Event-ID приоритетнее query-параметра.
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let mut since = last_event_id.or(query.after_seq).unwrap_or(0);
+
+    let reader = open_reader(&state, &id).await?;
+    let stream = async_stream::stream! {
+        loop {
+            let batch = reader
+                .read_range(since.saturating_add(1), u64::MAX)
+                .await
+                .unwrap_or_default();
+            let mut produced = 0usize;
+            for envelope in batch.into_iter().take(200) {
+                since = envelope.seq;
+                produced += 1;
+                let data = serde_json::to_string(&envelope).unwrap_or_default();
+                yield Ok(Event::default()
+                    .id(envelope.seq.to_string())
+                    .event(event_name(&envelope))
+                    .data(data));
+            }
+            if produced == 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+/// Открыть читатель журнала сессии.
+async fn open_reader(state: &AppState, id: &str) -> Result<SessionReader, ApiError> {
+    let root = state.session_dir(id);
+    if !root.exists() {
+        return Err(ApiError::not_found(format!("сессия `{id}` не найдена")));
+    }
+    SessionReader::open(&root)
+        .await
+        .map_err(|error| internal(format!("не удалось открыть журнал: {error}")))
+}
+
+/// Внутренняя ошибка.
+fn internal(error: impl std::fmt::Display) -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        error.to_string(),
+    )
+}
+
+/// Имя типа события для SSE.
+fn event_name(envelope: &SessionEventEnvelope) -> String {
+    serde_json::to_value(&envelope.event)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "event".to_owned())
+}
+
+/// Имя жизненного цикла для фильтров.
+fn lifecycle_name(lifecycle: Lifecycle) -> &'static str {
+    match lifecycle {
+        Lifecycle::Working => "working",
+        Lifecycle::Idle => "idle",
+    }
+}
+
+/// Имя активности для фильтров.
+fn activity_name(activity: Activity) -> &'static str {
+    match activity {
+        Activity::Thinking => "thinking",
+        Activity::Running => "running",
+        Activity::Done => "done",
+        Activity::Idle => "idle",
+    }
+}
+
+/// Явно неиспользуемый импорт для документирования контракта сообщений.
+#[allow(dead_code)]
+fn _message_shape(_message: &Message) {}

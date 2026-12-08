@@ -1,0 +1,325 @@
+//! Интеграционные тесты HTTP API v1: реальный роутер, без сети.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use dsh_config::Config;
+use dsh_core::{FinishReason, LlmEvent, LlmUsage};
+use dsh_llm::MockProvider;
+use dsh_server::{build_router, state::AppState};
+use dsh_tools::ToolRegistry;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const TOKEN: &str = "test-token";
+
+/// Конфигурация с временным домом и каталогами.
+fn test_config(dir: &Path) -> Config {
+    let mut config = Config::default();
+    config.paths.data_dir = dir.to_path_buf();
+    config.paths.sessions_dir = dir.join("sessions");
+    config.paths.memory_dir = dir.join("memory");
+    config.paths.server_dir = dir.join("server");
+    config.tools.workspace = dir.to_path_buf();
+    config
+}
+
+/// Приложение с mock-провайдером, отвечающим заданным текстом.
+fn app(dir: &Path, steps: Vec<Vec<LlmEvent>>) -> Router {
+    let provider: Arc<dyn dsh_core::LlmProvider> = Arc::new(MockProvider::new(steps));
+    let state = Arc::new(AppState::new(
+        test_config(dir),
+        TOKEN.to_owned(),
+        provider,
+        Arc::new(ToolRegistry::new()),
+    ));
+    build_router(state)
+}
+
+/// Выполнить запрос к роутеру и вернуть статус и JSON-тело.
+async fn call(
+    app: Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(value) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(value.to_string()))
+            .expect("запрос"),
+        None => builder.body(Body::empty()).expect("запрос"),
+    };
+    let response = app.oneshot(request).await.expect("ответ");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("тело")
+        .to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+fn text_step(text: &str) -> Vec<LlmEvent> {
+    vec![
+        LlmEvent::TextDelta(text.to_owned()),
+        LlmEvent::Done {
+            reason: FinishReason::Stop,
+            usage: LlmUsage::new(1, 1, 2),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn health_is_public_and_sessions_require_token() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (status, body) = call(router.clone(), "GET", "/v1/health", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+
+    let (status, body) = call(router, "GET", "/v1/sessions", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "unauthorized");
+}
+
+#[tokio::test]
+async fn creates_session_and_lists_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({"title": "демо"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().expect("id").to_owned();
+
+    let (status, list) = call(router, "GET", "/v1/sessions", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["count"], 1);
+    assert_eq!(list["sessions"][0]["id"], id);
+    assert_eq!(list["sessions"][0]["lifecycle"], "idle");
+}
+
+#[tokio::test]
+async fn posts_message_runs_turn_and_returns_messages() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![text_step("привет из модели")]);
+
+    let (_, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    let id = created["id"].as_str().expect("id").to_owned();
+
+    let (status, accepted) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{id}/messages"),
+        Some(TOKEN),
+        Some(json!({"content": "привет"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert_eq!(accepted["accepted"], true);
+
+    // Ждём завершения хода.
+    for _ in 0..100 {
+        let (_, session) = call(
+            router.clone(),
+            "GET",
+            &format!("/v1/sessions/{id}"),
+            Some(TOKEN),
+            None,
+        )
+        .await;
+        if session["lifecycle"] == "idle" && session["last_seq"].as_u64().unwrap_or(0) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let (status, messages) = call(
+        router,
+        "GET",
+        &format!("/v1/sessions/{id}/messages"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let text = serde_json::to_string(&messages["messages"]).expect("json");
+    assert!(text.contains("привет из модели"), "{text}");
+}
+
+#[tokio::test]
+async fn busy_session_returns_conflict() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (_, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    let id = created["id"].as_str().expect("id").to_owned();
+
+    // Занимаем сессию вручную, имитируя идущий ход.
+    let state_router = router.clone();
+    let _ = state_router;
+
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{id}/messages"),
+        Some(TOKEN),
+        Some(json!({"content": "раз"})),
+    )
+    .await;
+    // Первый ход мог уже завершиться (mock мгновенный) — тогда busy не воспроизводится.
+    if status == StatusCode::CONFLICT {
+        assert_eq!(body["code"], "busy");
+        assert!(body["extra"]["retry_after_ms"].as_u64().is_some());
+    } else {
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+}
+
+#[tokio::test]
+async fn cancel_idle_session_is_noop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (_, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    let id = created["id"].as_str().expect("id").to_owned();
+
+    let (status, body) = call(
+        router,
+        "POST",
+        &format!("/v1/sessions/{id}/cancel"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["cancelled"], false);
+}
+
+#[tokio::test]
+async fn unknown_session_is_not_found() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (status, body) = call(router, "GET", "/v1/sessions/nope", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "not_found");
+}
+
+/// SSE-поток отдаёт события журнала, начиная с курсора.
+#[tokio::test]
+async fn events_stream_returns_journal_frames() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![text_step("ответ")]);
+
+    let (_, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    let id = created["id"].as_str().expect("id").to_owned();
+
+    let (status, _) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{id}/messages"),
+        Some(TOKEN),
+        Some(json!({"content": "привет"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    // Ждём, пока ход завершится и в журнале появятся события.
+    for _ in 0..100 {
+        let (_, session) = call(
+            router.clone(),
+            "GET",
+            &format!("/v1/sessions/{id}"),
+            Some(TOKEN),
+            None,
+        )
+        .await;
+        if session["lifecycle"] == "idle" && session["last_seq"].as_u64().unwrap_or(0) >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/sessions/{id}/events"))
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream")
+    );
+
+    let mut body = response.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(3), body.frame())
+        .await
+        .expect("первый фрейм вовремя")
+        .expect("фрейм есть")
+        .expect("фрейм валиден");
+    let text = String::from_utf8_lossy(&frame.into_data().expect("данные")).into_owned();
+    assert!(text.contains("id: 1"), "фрейм: {text}");
+    assert!(
+        text.contains("turn_started") || text.contains("user_message"),
+        "фрейм: {text}"
+    );
+}

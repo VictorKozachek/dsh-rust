@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dsh-core", "crates/dsh-config", "crates/dsh-llm", "crates/dsh-tools", "crates/dsh-agent", "crates/dsh-session", "crates/dsh-cli"]
+members = ["crates/dsh-core", "crates/dsh-config", "crates/dsh-llm", "crates/dsh-tools", "crates/dsh-agent", "crates/dsh-session", "crates/dsh-server", "crates/dsh-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -43,3 +43,8 @@ async-stream = "0.3"
 sha2 = "0.10"
 hex = "0.4"
 time = { version = "0.3", features = ["formatting", "parsing"] }
+# Демон (M3): HTTP, SSE, тесты роутера.
+axum = { version = "0.8", features = ["json", "query"] }
+tokio-stream = "0.1"
+http-body-util = "0.1"
+getrandom = "0.2"
