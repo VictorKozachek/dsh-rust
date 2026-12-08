@@ -96,6 +96,21 @@ pub struct CreateSessionRequest {
     /// Заголовок сессии (необязателен).
     #[serde(default)]
     pub title: Option<String>,
+    /// Воркспейс сессии.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Роль в воркспейсе (сессия-роль переиспользуется, ADR-0012).
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Пресет, из которого создаётся сессия.
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    /// Версия пресета; по умолчанию — последняя.
+    #[serde(default)]
+    pub preset_version: Option<u32>,
+    /// Создать ещё один экземпляр роли даже при наличии живого.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Ответ создания сессии.
@@ -117,11 +132,68 @@ pub struct SessionSummary {
     pub last_activity_ms: i64,
 }
 
-/// `POST /v1/sessions` — создать сессию.
+/// `POST /v1/sessions` — создать сессию или вернуть живую сессию роли.
+///
+/// Если указаны `workspace_id` и `role`, по умолчанию возвращается существующая живая сессия этой роли
+/// (ADR-0012): `created: false`. Новый экземпляр — только с `force: true`.
 pub async fn create_session(
     State(state): State<Arc<AppState>>,
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionSummary>), ApiError> {
+    // Пресет: фиксируем версию, чтобы сессия оставалась воспроизводимой.
+    let preset = match &request.preset_id {
+        Some(preset_id) => {
+            let version = match request.preset_version {
+                Some(version) => state
+                    .presets
+                    .version(preset_id, version)
+                    .await
+                    .map_err(preset_error)?,
+                None => state
+                    .presets
+                    .latest(preset_id)
+                    .await
+                    .map_err(preset_error)?,
+            };
+            Some(version)
+        }
+        None => None,
+    };
+
+    // Воркспейс обязателен, если указан: сессия без воркспейса не имеет политики и памяти.
+    if let Some(workspace_id) = &request.workspace_id {
+        state
+            .workspaces
+            .get(workspace_id)
+            .await
+            .map_err(workspace_error)?
+            .ok_or_else(|| ApiError::not_found(format!("воркспейс `{workspace_id}` не найден")))?;
+    }
+
+    // Переиспользование роли: одна живая сессия на пару (воркспейс, роль).
+    if !request.force
+        && let (Some(workspace_id), Some(role)) = (&request.workspace_id, &request.role)
+        && let Some(existing) = state.find_session_by_role(workspace_id, role).await
+    {
+        let runtime = state.runtime(&existing.id).await.unwrap_or_default();
+        let index = dsh_session::SessionPaths::new(state.session_dir(&existing.id))
+            .read_index()
+            .await
+            .unwrap_or_default();
+        return Ok((
+            StatusCode::OK,
+            Json(SessionSummary {
+                id: existing.id,
+                title: existing.title,
+                model: existing.model,
+                lifecycle: runtime.lifecycle,
+                activity: runtime.effective_activity(),
+                last_seq: index.last_seq(),
+                last_activity_ms: now_ms(),
+            }),
+        ));
+    }
+
     let counter = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
     let id = format!("s-{}-{counter}", now_ms());
     let paths = SessionPaths::new(state.session_dir(&id));
@@ -135,7 +207,24 @@ pub async fn create_session(
             )
         })?;
 
-    let writer = SessionWriter::open(paths.root(), &id, &state.config.model.name)
+    let mut meta = dsh_session::SessionMeta {
+        id: id.clone(),
+        model: state.config.model.name.clone(),
+        created_at_ms: now_ms(),
+        format_version: dsh_session::FORMAT_VERSION,
+        truncated_tail: false,
+        workspace_id: request.workspace_id.clone(),
+        role: request.role.clone(),
+        title: request.title.clone(),
+        preset_id: preset.as_ref().map(|version| version.preset_id.clone()),
+        preset_version: preset.as_ref().map(|version| version.version),
+        archived_at_ms: None,
+    };
+    if let Some(model) = preset.as_ref().and_then(|preset| preset.spec.model.clone()) {
+        meta.model = model;
+    }
+
+    let writer = SessionWriter::open_with_meta(paths.root(), meta.clone())
         .await
         .map_err(|error| {
             ApiError::new(
@@ -158,8 +247,8 @@ pub async fn create_session(
         StatusCode::CREATED,
         Json(SessionSummary {
             id,
-            title: request.title,
-            model: state.config.model.name.clone(),
+            title: meta.title,
+            model: meta.model,
             lifecycle: runtime.lifecycle,
             activity: runtime.effective_activity(),
             last_seq: 0,

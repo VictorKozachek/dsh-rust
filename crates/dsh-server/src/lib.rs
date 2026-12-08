@@ -124,6 +124,10 @@ pub async fn serve_with(config: Config, token: String, addr: SocketAddr) -> anyh
         Arc::new(registry),
     ));
 
+    if let Err(error) = state::seed_role_presets(&state).await {
+        eprintln!("dsh-server: не удалось создать ролевые пресеты: {error}");
+    }
+
     let repair = state::repair_all(&state).await?;
     if repair.changed() {
         eprintln!(

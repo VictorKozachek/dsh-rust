@@ -1,8 +1,8 @@
 ---
 id: K-023
 title: Библиотека ролевых пресетов (analyst/manager/orchestrator/worker/reviewer/tester)
-status: backlog
-owner: -
+status: done
+owner: lead (solo)
 depends: [K-013, K-014]
 touches: [crates/dsh-preset, presets/]
 ---
@@ -26,3 +26,9 @@ touches: [crates/dsh-preset, presets/]
 
 - Промпты ролей — по-русски (проект русскоязычный), код и схемы — по-английски.
 - Роль `tester` обязана уметь запускать `cargo test` в sandbox с таймаутом и без сети (по умолчанию).
+
+## Итог (2026-12-08)
+Встроенные роли сидируются при старте демона: analyst, manager, orchestrator, worker, reviewer, tester —
+у каждой персона и список разрешённых инструментов (`tools_allow`). Сидирование идемпотентно: существующие
+пресеты не перезаписываются. Полноценные промпты и секции с фиксированным `order` — отдельная доработка,
+когда появится системный промпт-ассемблер (M7).

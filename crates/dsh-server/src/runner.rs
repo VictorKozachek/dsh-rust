@@ -30,7 +30,11 @@ pub async fn run_turn(
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let root = state.session_dir(&session_id);
-    let model = state.config.model.name.clone();
+    let meta = dsh_session::SessionPaths::new(&root).read_meta().await.ok();
+    let model = meta
+        .as_ref()
+        .map(|meta| meta.model.clone())
+        .unwrap_or_else(|| state.config.model.name.clone());
 
     let writer = match SessionWriter::open(&root, &session_id, &model).await {
         Ok(writer) => writer,
@@ -78,9 +82,42 @@ pub async fn run_turn(
     };
     messages.push(Message::user(prompt));
 
+    // Сессия, созданная из пресета, работает с зафиксированной версией: правка пресета её не меняет.
+    let preset = match meta.as_ref().and_then(|meta| meta.preset_id.clone()) {
+        Some(preset_id) => {
+            let version = meta
+                .as_ref()
+                .and_then(|meta| meta.preset_version)
+                .unwrap_or(0);
+            match state.presets.version(&preset_id, version).await {
+                Ok(preset) => Some(preset),
+                Err(error) => {
+                    tracing_error(&session_id, &format!("пресет недоступен: {error}"));
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+
     let mut agent_config = AgentConfig::new(model);
-    agent_config.temperature = Some(state.config.model.temperature);
-    agent_config.max_tokens = Some(state.config.model.max_tokens);
+    if let Some(preset) = &preset {
+        if let Some(temperature) = preset.spec.temperature {
+            agent_config.temperature = Some(temperature);
+        }
+        if let Some(max_tokens) = preset.spec.max_tokens {
+            agent_config.max_tokens = Some(max_tokens);
+        }
+        if let Some(max_steps) = preset.spec.max_steps {
+            agent_config = agent_config.with_max_steps(max_steps);
+        }
+    }
+    if agent_config.temperature.is_none() {
+        agent_config.temperature = Some(state.config.model.temperature);
+    }
+    if agent_config.max_tokens.is_none() {
+        agent_config.max_tokens = Some(state.config.model.max_tokens);
+    }
     let agent = Agent::new(
         state.provider.clone(),
         state.tools.clone(),

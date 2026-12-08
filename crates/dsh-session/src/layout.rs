@@ -35,6 +35,24 @@ pub struct SessionMeta {
     /// В хвосте журнала был недописанный обрыв (краш во время записи).
     #[serde(default)]
     pub truncated_tail: bool,
+    /// Воркспейс сессии (ADR-0012: сессия = роль в воркспейсе).
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    /// Роль сессии в воркспейсе.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Человеческий заголовок.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Пресет, из которого создана сессия.
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    /// Зафиксированная версия пресета (неизменяема на всю жизнь сессии).
+    #[serde(default)]
+    pub preset_version: Option<u32>,
+    /// Время архивации, ms UNIX.
+    #[serde(default)]
+    pub archived_at_ms: Option<i64>,
 }
 
 /// Описание одного сегмента.
@@ -247,6 +265,12 @@ mod tests {
             created_at_ms: 1,
             format_version: FORMAT_VERSION,
             truncated_tail: false,
+            workspace_id: None,
+            role: None,
+            title: None,
+            preset_id: None,
+            preset_version: None,
+            archived_at_ms: None,
         };
         paths.write_meta(&meta).await.expect("запись");
         assert_eq!(paths.read_meta().await.expect("чтение"), meta);
