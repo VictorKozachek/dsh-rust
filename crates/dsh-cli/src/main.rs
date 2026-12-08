@@ -92,6 +92,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Запустить демон (API v1).
+    Serve {
+        /// Адрес прослушивания.
+        #[arg(long, default_value = "127.0.0.1:7822", value_name = "ADDR")]
+        bind: String,
+
+        /// Токен доступа; по умолчанию — из файла `server/token` или новый.
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+    },
     /// Продолжить существующую сессию новым ходом.
     Resume {
         /// Идентификатор сессии.
@@ -207,6 +217,22 @@ async fn run(cli: Cli) -> Result<()> {
             let mut messages = load_history(&config, &id).await?;
             let session = Session::open(&config, &id, agent.model_name()).await?;
             run_turn(agent, session, &mut messages, prompt, verbose).await
+        }
+        Command::Serve { bind, token } => {
+            let loaded = load(&LoadOptions::from_process(config))?;
+            print_warnings(&loaded);
+            let config = loaded.config;
+            let token = match token {
+                Some(token) => token,
+                None => {
+                    dsh_server::state::load_or_create_token(&config.paths.server_dir.join("token"))
+                        .await
+                        .context("не удалось подготовить токен")?
+                }
+            };
+            let addr: std::net::SocketAddr = bind.parse().context("некорректный --bind")?;
+            dsh_server::serve_with(config, token, addr).await?;
+            Ok(())
         }
         Command::Sessions { json } => {
             let loaded = load(&LoadOptions::from_process(config))?;

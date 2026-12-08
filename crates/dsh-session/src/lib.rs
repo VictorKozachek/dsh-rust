@@ -35,6 +35,7 @@ pub mod error;
 pub mod layout;
 pub mod projection;
 pub mod reader;
+pub mod repair;
 pub mod writer;
 
 pub use artifacts::{ArtifactRef, ArtifactStore, PREVIEW_BYTES};
@@ -42,6 +43,7 @@ pub use error::SessionError;
 pub use layout::{FORMAT_VERSION, JournalIndex, SegmentInfo, SessionMeta, SessionPaths};
 pub use projection::{Projection, ProjectionStore, rebuild};
 pub use reader::SessionReader;
+pub use repair::{RepairReport, repair_session};
 pub use writer::{
     DEFAULT_FSYNC_EVERY, DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_SEGMENT_BYTES,
     DEFAULT_MAX_SEGMENT_EVENTS, SessionWriter,

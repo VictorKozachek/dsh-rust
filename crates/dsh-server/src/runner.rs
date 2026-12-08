@@ -203,13 +203,19 @@ impl AgentSink for JournalSink {
                 name,
                 arguments,
             } => {
+                let activity =
+                    if matches!(name.as_str(), "write_file" | "edit_file" | "apply_patch") {
+                        Activity::Editing
+                    } else {
+                        Activity::Running
+                    };
+                self.set_activity(activity);
                 self.calls.push(ToolCall {
                     id: call_id,
                     name,
                     raw_arguments: arguments.to_string(),
                     arguments,
                 });
-                self.set_activity(Activity::Running);
             }
             AgentEvent::ToolCallFinished {
                 call_id, output, ..

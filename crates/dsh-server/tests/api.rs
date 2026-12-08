@@ -461,3 +461,31 @@ async fn idempotency_key_reuses_turn() {
     assert_eq!(second["idempotent"], true);
     assert_eq!(second["turn_id"], first["turn_id"]);
 }
+
+/// Лимит тела запроса: слишком большое сообщение отклоняется до обработчика.
+#[tokio::test]
+async fn oversized_body_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (_, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    let id = created["id"].as_str().expect("id").to_owned();
+
+    let big = "x".repeat(5 * 1024 * 1024);
+    let (status, _) = call(
+        router,
+        "POST",
+        &format!("/v1/sessions/{id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": big })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}

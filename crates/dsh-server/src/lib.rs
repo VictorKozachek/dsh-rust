@@ -29,10 +29,15 @@ pub mod routes;
 pub mod runner;
 pub mod state;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
+use dsh_config::Config;
+use dsh_llm::OpenAiCompatProvider;
+use dsh_tools::{ListDir, ReadFile, ToolPolicy, ToolRegistry, WriteFile};
 
 use crate::state::AppState;
 
@@ -59,5 +64,54 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/health", get(routes::health))
         .merge(protected)
+        // Лимит тела запроса: защита от случайных мегабайт в контексте (ADR-0002 §2).
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(state)
+}
+
+/// Запустить демон: собрать подсистемы, починить журналы и слушать адрес.
+///
+/// # Errors
+///
+/// Ошибки конфигурации провайдера, политики инструментов, восстановления журналов и биндинга.
+pub async fn serve_with(config: Config, token: String, addr: SocketAddr) -> anyhow::Result<()> {
+    let api_key = config.llm.api_key.expose().to_owned();
+    if api_key.is_empty() {
+        eprintln!("dsh-server: ключ API не задан — ходы будут завершаться ошибкой провайдера");
+    }
+    let provider = OpenAiCompatProvider::new(dsh_llm::OpenAiCompatConfig::new(
+        config.llm.base_url.clone(),
+        api_key,
+        config.model.name.clone(),
+    ))?;
+
+    let policy = Arc::new(ToolPolicy::with_options(
+        config.tools.workspace.clone(),
+        true,
+        config.tools.max_output_bytes,
+    )?);
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(ReadFile::new(policy.clone())));
+    registry.register(Arc::new(WriteFile::new(policy.clone())));
+    registry.register(Arc::new(ListDir::new(policy)));
+
+    let state = Arc::new(AppState::new(
+        config,
+        token,
+        Arc::new(provider),
+        Arc::new(registry),
+    ));
+
+    let repair = state::repair_all(&state).await?;
+    if repair.changed() {
+        eprintln!(
+            "dsh-server: восстановление журналов: закрыто ходов {}, неизвестных результатов {}",
+            repair.closed_turns, repair.unknown_results
+        );
+    }
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    eprintln!("dsh-server: слушаю http://{addr}");
+    axum::serve(listener, build_router(state)).await?;
+    Ok(())
 }
