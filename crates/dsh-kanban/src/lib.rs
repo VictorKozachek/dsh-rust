@@ -63,6 +63,19 @@ pub struct ImportCard<'a> {
     pub note: Option<&'a str>,
     /// Потрачено токенов.
     pub tokens: i64,
+    /// `updated` из файла.
+    pub external_updated: Option<&'a str>,
+}
+
+/// Итог импорта одной карточки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportOutcome {
+    /// Карточки не было — создана.
+    Created,
+    /// Карточка была и изменилась — обновлена.
+    Updated,
+    /// Карточка была и не изменилась.
+    Unchanged,
 }
 
 /// Ошибка канбана.
@@ -253,6 +266,8 @@ pub struct Card {
     pub worktree: Option<String>,
     /// Ссылка на спеку (`005`) — чем карточка обоснована.
     pub spec: Option<String>,
+    /// Поле `updated` из файла карточки: по нему видно, менялась ли карточка.
+    pub external_updated: Option<String>,
     /// Критерии приёмки.
     pub acceptance: Vec<Acceptance>,
     /// Зависимости (id карточек).
@@ -317,7 +332,8 @@ CREATE TABLE IF NOT EXISTS cards (
     tokens INTEGER NOT NULL DEFAULT 0,
     note TEXT,
     worktree TEXT,
-    spec TEXT
+    spec TEXT,
+    external_updated TEXT
 );
 
 CREATE TABLE IF NOT EXISTS card_acceptance (
@@ -390,6 +406,7 @@ impl KanbanStore {
             "ALTER TABLE cards ADD COLUMN note TEXT",
             "ALTER TABLE cards ADD COLUMN worktree TEXT",
             "ALTER TABLE cards ADD COLUMN spec TEXT",
+            "ALTER TABLE cards ADD COLUMN external_updated TEXT",
         ] {
             let _ = connection.execute(statement, []);
         }
@@ -568,7 +585,7 @@ impl KanbanStore {
         &self,
         board_id: &str,
         spec: ImportCard<'_>,
-    ) -> Result<(Card, bool), KanbanError> {
+    ) -> Result<(Card, ImportOutcome), KanbanError> {
         let ImportCard {
             external_id,
             title,
@@ -582,6 +599,7 @@ impl KanbanStore {
             spec,
             note,
             tokens,
+            external_updated,
         } = spec;
         if title.trim().is_empty() {
             return Err(KanbanError::Rule("пустой заголовок карточки".to_owned()));
@@ -600,8 +618,55 @@ impl KanbanStore {
         if let Some(id) = existing {
             let card = self
                 .load_card(&connection, &id)?
+                .ok_or_else(|| KanbanError::NotFound(id.clone()))?;
+            // Обновляем, только если файл изменился: сравнение по полям, а не по времени импорта.
+            let changed = card.column != column
+                || card.role.as_deref() != role
+                || card.owner.as_deref() != owner
+                || card.spec.as_deref() != spec
+                || card.branch.as_deref() != branch
+                || card.worktree.as_deref() != worktree
+                || card.note.as_deref() != note
+                || card.tokens != tokens
+                || card.title != title
+                || card.external_updated.as_deref() != external_updated;
+            if !changed {
+                return Ok((card, ImportOutcome::Unchanged));
+            }
+            connection.execute(
+                "UPDATE cards SET column_key = ?1, title = ?2, description = ?3, owner = ?4,
+                                  role = ?5, branch = ?6, worktree = ?7, spec = ?8, note = ?9,
+                                  tokens = ?10, external_updated = ?11, version = version + 1,
+                                  updated_at_ms = ?12
+                  WHERE id = ?13",
+                params![
+                    column.as_str(),
+                    title,
+                    description,
+                    owner,
+                    role,
+                    branch,
+                    worktree,
+                    spec,
+                    note,
+                    tokens,
+                    external_updated,
+                    now_ms(),
+                    id
+                ],
+            )?;
+            self.record_event(
+                &connection,
+                board_id,
+                Some(&id),
+                "card.synced",
+                "importer",
+                "{}",
+            )?;
+            let card = self
+                .load_card(&connection, &id)?
                 .ok_or_else(|| KanbanError::NotFound(id))?;
-            return Ok((card, false));
+            return Ok((card, ImportOutcome::Updated));
         }
 
         let id = format!("card-{}-{}", now_ms(), suffix());
@@ -609,8 +674,8 @@ impl KanbanStore {
             "INSERT INTO cards (
                 id, board_id, column_key, position, title, description, owner, role, priority,
                 version, session_id, branch, blocked_reason, created_at_ms, updated_at_ms,
-                external_id, tokens, note, worktree, spec
-             ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, 0, 1, NULL, ?8, NULL, ?9, ?9, ?10, ?11, ?12, ?13, ?14)",
+                external_id, tokens, note, worktree, spec, external_updated
+             ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, 0, 1, NULL, ?8, NULL, ?9, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 id,
                 board_id,
@@ -625,7 +690,8 @@ impl KanbanStore {
                 tokens,
                 note,
                 worktree,
-                spec
+                spec,
+                external_updated
             ],
         )?;
         for (position, text) in acceptance.iter().enumerate() {
@@ -646,7 +712,7 @@ impl KanbanStore {
         let card = self
             .load_card(&connection, &id)?
             .ok_or_else(|| KanbanError::NotFound(id))?;
-        Ok((card, true))
+        Ok((card, ImportOutcome::Created))
     }
 
     /// Карточки доски (опционально — только указанной колонки).
@@ -1214,7 +1280,8 @@ impl KanbanStore {
                 "SELECT id, board_id, column_key, position, title, description, owner, role,
                         priority, version, session_id, branch, blocked_reason,
                         created_at_ms, updated_at_ms, attempts, leased_at_ms,
-                        review_started_at_ms, external_id, tokens, note, worktree, spec
+                        review_started_at_ms, external_id, tokens, note, worktree, spec,
+                        external_updated
                    FROM cards WHERE id = ?1",
                 params![id],
                 |row| {
@@ -1242,6 +1309,7 @@ impl KanbanStore {
                         row.get::<_, Option<String>>(20)?,
                         row.get::<_, Option<String>>(21)?,
                         row.get::<_, Option<String>>(22)?,
+                        row.get::<_, Option<String>>(23)?,
                     ))
                 },
             )
@@ -1270,6 +1338,7 @@ impl KanbanStore {
             note,
             worktree,
             spec,
+            external_updated,
         )) = row
         else {
             return Ok(None);
@@ -1317,6 +1386,7 @@ impl KanbanStore {
             note,
             worktree,
             spec,
+            external_updated,
             acceptance,
             depends,
         }))

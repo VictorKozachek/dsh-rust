@@ -26,6 +26,7 @@
 
 pub mod auth;
 pub mod board_ui;
+pub mod kanban_sync;
 pub mod routes;
 pub mod runner;
 pub mod state;
@@ -105,6 +106,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/boards/{id}/claim", post(routes::claim_card))
         .route("/v1/boards/{id}/import", post(routes::import_cards))
+        .route("/v1/sync", post(routes::sync_now))
         .route(
             "/v1/boards/{id}/maintenance",
             post(routes::board_maintenance),
@@ -271,6 +273,28 @@ pub async fn serve_with(config: Config, token: String, addr: SocketAddr) -> anyh
         && expired > 0
     {
         eprintln!("dsh-server: память: помечено устаревшими {expired} записей по TTL");
+    }
+
+    // Автосинхронизация досок: находим проекты с `.kanban`, заводим доски и подтягиваем карточки.
+    {
+        let sync_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                match kanban_sync::sync_all(&sync_state).await {
+                    Ok(report) if report.changed() => {
+                        eprintln!(
+                            "dsh-server: доски: проектов {}, новых досок {}, карточек +{} ~{}",
+                            report.projects, report.boards_created, report.imported, report.updated
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("dsh-server: автосинхронизация досок: {error}"),
+                }
+            }
+        });
     }
 
     // SRE: раз в минуту снимаем метрики и проверяем пороги. Это не работа модели —
