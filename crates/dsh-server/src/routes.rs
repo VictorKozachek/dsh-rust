@@ -1699,9 +1699,22 @@ pub async fn send_message_by_name(
             )
         })?;
 
+    // Отправитель тоже хранится как идентификатор сессии: inbox адресуется по id.
+    let from_name = request.from.trim_start_matches('@');
+    let sender = state
+        .find_session_by_name(&request.workspace_id, from_name)
+        .await
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "name_not_found",
+                format!("отправитель `{from_name}` не найден в воркспейсе"),
+            )
+        })?;
+
     let store = state.channels.clone();
     let workspace_id = request.workspace_id.clone();
-    let from = request.from.clone();
+    let from = sender.id.clone();
     let to_id = target.id.clone();
     let body = request.body.clone();
     let refs = request.refs.clone();
@@ -1758,4 +1771,182 @@ fn channel_error(error: dsh_channel::ChannelError) -> ApiError {
         ),
         other => internal(other),
     }
+}
+
+/// Запрос наряда вниз по вертикали.
+#[derive(Debug, Deserialize)]
+pub struct CreateOrderRequest {
+    /// Воркспейс-родитель (ставит наряд).
+    pub from_workspace: String,
+    /// Сессия-постановщик.
+    pub from_session: String,
+    /// Дочерний воркспейс (получает наряд).
+    pub to_workspace: String,
+    /// Сессия-получатель (например, оркестратор сервиса).
+    pub to_session: String,
+    /// Цель наряда.
+    pub goal: String,
+    /// Критерии приёмки.
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+    /// Приоритет.
+    #[serde(default)]
+    pub priority: i64,
+    /// Срок, ms UNIX.
+    #[serde(default)]
+    pub deadline_ms: Option<i64>,
+}
+
+/// `POST /v1/orders` — поставить наряд по ребру дерева воркспейсов.
+pub async fn create_order(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<CreateOrderRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    validate_edge(&state, &request.from_workspace, &request.to_workspace, true).await?;
+
+    let store = state.channels.clone();
+    let workspace_id = request.from_workspace.clone();
+    let from = request.from_session.clone();
+    let to = request.to_session.clone();
+    let goal = request.goal.clone();
+    let payload = json!({
+        "acceptance": request.acceptance,
+        "priority": request.priority,
+        "deadline_ms": request.deadline_ms,
+    });
+
+    let message = tokio::task::spawn_blocking(move || {
+        let channel = store.direct_channel(&workspace_id, &from, &to)?;
+        store.post_typed_message(
+            &channel.id,
+            &from,
+            &goal,
+            &[],
+            dsh_channel::MessageKind::Order,
+            payload,
+        )
+    })
+    .await
+    .map_err(|error| internal(format!("наряд упал: {error}")))?
+    .map_err(channel_error)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "order": message, "order_id": message.id })),
+    ))
+}
+
+/// Запрос отчёта вверх по вертикали.
+#[derive(Debug, Deserialize)]
+pub struct CreateReportRequest {
+    /// Наряд.
+    pub order_id: String,
+    /// Воркспейс-ребёнок (отчитывается).
+    pub from_workspace: String,
+    /// Сессия-отправитель.
+    pub from_session: String,
+    /// Воркспейс-родитель.
+    pub to_workspace: String,
+    /// Сессия-получатель.
+    pub to_session: String,
+    /// Статус: done / partial / blocked / rejected.
+    pub status: String,
+    /// Резюме.
+    pub summary: String,
+}
+
+/// `POST /v1/orders/{id}/report` — отчёт вверх по вертикали.
+pub async fn create_report(
+    State(state): State<Arc<AppState>>,
+    Path(order_id): Path<String>,
+    Json(request): Json<CreateReportRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    // Отчёт идёт вверх: родитель = to_workspace.
+    validate_edge(
+        &state,
+        &request.from_workspace,
+        &request.to_workspace,
+        false,
+    )
+    .await?;
+    if !matches!(
+        request.status.as_str(),
+        "done" | "partial" | "blocked" | "rejected"
+    ) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_report",
+            "статус отчёта: done | partial | blocked | rejected",
+        ));
+    }
+
+    let store = state.channels.clone();
+    let workspace_id = request.to_workspace.clone();
+    let from = request.from_session.clone();
+    let to = request.to_session.clone();
+    let summary = request.summary.clone();
+    let payload = json!({ "order_id": order_id, "status": request.status });
+
+    let message = tokio::task::spawn_blocking(move || {
+        let channel = store.direct_channel(&workspace_id, &from, &to)?;
+        store.post_typed_message(
+            &channel.id,
+            &from,
+            &summary,
+            &[],
+            dsh_channel::MessageKind::Report,
+            payload,
+        )
+    })
+    .await
+    .map_err(|error| internal(format!("отчёт упал: {error}")))?
+    .map_err(channel_error)?;
+
+    Ok((StatusCode::CREATED, Json(json!({ "report": message }))))
+}
+
+/// Проверить, что два воркспейса связаны ребром дерева, и направление движения.
+async fn validate_edge(
+    state: &Arc<AppState>,
+    from_workspace: &str,
+    to_workspace: &str,
+    downward: bool,
+) -> Result<(), ApiError> {
+    let from = state
+        .workspaces
+        .get(from_workspace)
+        .await
+        .map_err(workspace_error)?
+        .ok_or_else(|| ApiError::not_found(format!("воркспейс `{from_workspace}` не найден")))?;
+    let to = state
+        .workspaces
+        .get(to_workspace)
+        .await
+        .map_err(workspace_error)?
+        .ok_or_else(|| ApiError::not_found(format!("воркспейс `{to_workspace}` не найден")))?;
+
+    let adjacent = to.parent_id.as_deref() == Some(from.id.as_str())
+        || from.parent_id.as_deref() == Some(to.id.as_str());
+    if !adjacent {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_adjacent",
+            "наряд и отчёт ходят только по рёбрам дерева воркспейсов",
+        ));
+    }
+    if downward && to.parent_id.as_deref() != Some(from.id.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "wrong_direction",
+            "наряд ставится только вниз: родитель → ребёнок",
+        ));
+    }
+    if !downward && from.parent_id.as_deref() != Some(to.id.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "wrong_direction",
+            "отчёт идёт только вверх: ребёнок → родитель",
+        ));
+    }
+    Ok(())
 }

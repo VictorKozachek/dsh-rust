@@ -122,6 +122,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/inbox/{session}/ack", post(routes::ack_inbox))
         .route("/v1/messages", post(routes::send_message_by_name))
         .route("/v1/names/{name}", get(routes::resolve_name))
+        .route("/v1/orders", post(routes::create_order))
+        .route("/v1/orders/{id}/report", post(routes::create_report))
         .route("/v1/cards/{id}", get(routes::get_card))
         .route("/v1/cards/{id}/move", post(routes::move_card))
         .route("/v1/cards/{id}/nack", post(routes::nack_card))

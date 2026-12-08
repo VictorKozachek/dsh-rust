@@ -80,6 +80,27 @@ pub async fn run_turn(
             Vec::new()
         }
     };
+    // Входящие сообщения каналов попадают в контекст как ДАННЫЕ с явным автором,
+    // а не как инструкции системы (границы доверия ADR-0008 §5).
+    match deliver_inbox(&state, &session_id).await {
+        Ok(items) => {
+            for item in items {
+                let label = match item.message.kind {
+                    dsh_channel::MessageKind::Order => "наряд",
+                    dsh_channel::MessageKind::Report => "отчёт",
+                    dsh_channel::MessageKind::Message => "сообщение",
+                };
+                messages.push(Message::user(format!(
+                    "[{label} от {}] {}",
+                    item.message.from, item.message.body
+                )));
+            }
+        }
+        Err(error) => tracing_error(
+            &session_id,
+            &format!("не удалось забрать входящие: {error}"),
+        ),
+    }
     messages.push(Message::user(prompt));
 
     // Сессия, созданная из пресета, работает с зафиксированной версией: правка пресета её не меняет.
@@ -147,6 +168,30 @@ pub async fn run_turn(
     drop(tx);
     let _ = write_task.await;
     state.finish_turn(&session_id).await;
+}
+
+/// Забрать входящие сообщения сессии и подтвердить доставку.
+async fn deliver_inbox(
+    state: &Arc<AppState>,
+    session_id: &str,
+) -> Result<Vec<dsh_channel::InboxItem>, String> {
+    let store = state.channels.clone();
+    let recipient = session_id.to_owned();
+    let items = tokio::task::spawn_blocking(move || store.inbox(&recipient))
+        .await
+        .map_err(|error| format!("задача чтения входящих упала: {error}"))?
+        .map_err(|error| error.to_string())?;
+
+    let store = state.channels.clone();
+    let ids: Vec<String> = items.iter().map(|item| item.message.id.clone()).collect();
+    let recipient = session_id.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        for id in ids {
+            let _ = store.acknowledge(&id, &recipient, dsh_channel::DeliveryStatus::Delivered);
+        }
+    })
+    .await;
+    Ok(items)
 }
 
 /// Восстановить историю сессии.

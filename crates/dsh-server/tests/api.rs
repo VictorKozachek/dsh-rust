@@ -1287,3 +1287,259 @@ async fn session_names_are_validated_and_unique() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// Вертикаль: наряд идёт вниз по ребру дерева, отчёт — вверх; чужие направления отклоняются.
+#[tokio::test]
+async fn orders_follow_workspace_edges() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    let direction = project.join("backend");
+    std::fs::create_dir_all(&direction).expect("каталоги");
+
+    let (_, root) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let root_id = root["workspace"]["id"].as_str().expect("id").to_owned();
+    let (_, child) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": direction, "parent_id": root_id })),
+    )
+    .await;
+    let child_id = child["workspace"]["id"].as_str().expect("id").to_owned();
+
+    // Топ-менеджер в корне и оркестратор в направлении.
+    let (_, manager) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": root_id, "role": "manager", "name": "top" })),
+    )
+    .await;
+    let manager_id = manager["id"].as_str().expect("id").to_owned();
+    let (_, orchestrator) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": child_id, "role": "orchestrator", "name": "orch-1" })),
+    )
+    .await;
+    let orchestrator_id = orchestrator["id"].as_str().expect("id").to_owned();
+
+    // Наряд вниз.
+    let (status, order) = call(
+        router.clone(),
+        "POST",
+        "/v1/orders",
+        Some(TOKEN),
+        Some(json!({
+            "from_workspace": root_id,
+            "from_session": manager_id,
+            "to_workspace": child_id,
+            "to_session": orchestrator_id,
+            "goal": "сделать user-service",
+            "acceptance": ["тесты зелёные"],
+            "priority": 5
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{order}");
+    let order_id = order["order_id"].as_str().expect("id").to_owned();
+    assert_eq!(order["order"]["kind"], "order");
+
+    // Наряд оказался во входящих оркестратора.
+    let (_, inbox) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/inbox/{orchestrator_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(inbox["count"], 1);
+    assert_eq!(inbox["items"][0]["message"]["kind"], "order");
+    assert_eq!(inbox["items"][0]["message"]["body"], "сделать user-service");
+
+    // Отчёт вверх.
+    let (status, report) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/orders/{order_id}/report"),
+        Some(TOKEN),
+        Some(json!({
+            "order_id": order_id,
+            "from_workspace": child_id,
+            "from_session": orchestrator_id,
+            "to_workspace": root_id,
+            "to_session": manager_id,
+            "status": "done",
+            "summary": "готово"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{report}");
+    assert_eq!(report["report"]["kind"], "report");
+
+    // Наряд вверх (неверное направление) отклоняется.
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        "/v1/orders",
+        Some(TOKEN),
+        Some(json!({
+            "from_workspace": child_id,
+            "from_session": orchestrator_id,
+            "to_workspace": root_id,
+            "to_session": manager_id,
+            "goal": "обратно?"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "wrong_direction");
+
+    // Между несвязанными воркспейсами — отказ.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).expect("каталог");
+    let (_, other_ws) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": other })),
+    )
+    .await;
+    let other_id = other_ws["workspace"]["id"].as_str().expect("id").to_owned();
+    let (status, body) = call(
+        router,
+        "POST",
+        "/v1/orders",
+        Some(TOKEN),
+        Some(json!({
+            "from_workspace": root_id,
+            "from_session": manager_id,
+            "to_workspace": other_id,
+            "to_session": orchestrator_id,
+            "goal": "через голову"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "not_adjacent");
+}
+
+/// Входящее сообщение канала попадает в контекст хода как данные с автором.
+#[tokio::test]
+async fn channel_message_reaches_agent_context() {
+    use dsh_core::LlmRequest;
+    use dsh_core::LlmSink;
+
+    #[derive(Clone)]
+    struct CapturingProvider {
+        inner: Arc<dsh_llm::MockProvider>,
+    }
+
+    #[async_trait::async_trait]
+    impl dsh_core::LlmProvider for CapturingProvider {
+        async fn stream(
+            &self,
+            request: LlmRequest,
+            sink: &mut dyn LlmSink,
+        ) -> Result<dsh_core::LlmUsage, dsh_core::CoreError> {
+            self.inner.stream(request, sink).await
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mock = Arc::new(dsh_llm::MockProvider::new(vec![text_step("ок")]));
+    let provider: Arc<dyn dsh_core::LlmProvider> = Arc::new(CapturingProvider {
+        inner: mock.clone(),
+    });
+    let state = Arc::new(AppState::new(
+        test_config(dir.path()),
+        TOKEN.to_owned(),
+        provider,
+        Arc::new(ToolRegistry::new()),
+    ));
+    let router = build_router(state);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let (_, session) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "worker-1" })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+
+    // Кто-то пишет сессии в канал.
+    let store = dsh_channel::ChannelStore::open(&dir.path().join("channels.db")).expect("каналы");
+    let channel = store
+        .direct_channel("ws-1", "manager", &session_id)
+        .expect("канал");
+    store
+        .post_message(&channel.id, "manager", "не забудь про тесты", &[])
+        .expect("сообщение");
+    drop(store);
+
+    // Ход: сообщение должно оказаться в запросе к модели.
+    let (status, _) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "работай" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    for _ in 0..100 {
+        let (_, session) = call(
+            router.clone(),
+            "GET",
+            &format!("/v1/sessions/{session_id}"),
+            Some(TOKEN),
+            None,
+        )
+        .await;
+        if session["lifecycle"] == "idle" && session["last_seq"].as_u64().unwrap_or(0) >= 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1, "один ход — один запрос");
+    let text = serde_json::to_string(&requests[0]).expect("json");
+    assert!(
+        text.contains("не забудь про тесты"),
+        "сообщение канала должно попасть в контекст: {text}"
+    );
+    assert!(text.contains("сообщение от"), "{text}");
+}

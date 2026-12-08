@@ -138,6 +138,41 @@ pub struct Channel {
     pub created_at_ms: i64,
 }
 
+/// Вид сообщения.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    /// Обычное сообщение.
+    #[default]
+    Message,
+    /// Наряд сверху вниз по вертикали.
+    Order,
+    /// Отчёт снизу вверх.
+    Report,
+}
+
+impl MessageKind {
+    /// Строковое значение для базы.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Order => "order",
+            Self::Report => "report",
+        }
+    }
+
+    /// Разобрать из строки.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "order" => Self::Order,
+            "report" => Self::Report,
+            _ => Self::Message,
+        }
+    }
+}
+
 /// Сообщение канала.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -151,6 +186,12 @@ pub struct Message {
     pub body: String,
     /// Ссылки (карточка, сессия, файл) — без копирования содержимого.
     pub refs: Vec<String>,
+    /// Вид сообщения (обычное, наряд, отчёт).
+    #[serde(default)]
+    pub kind: MessageKind,
+    /// Полезная нагрузка наряда/отчёта (acceptance, статус и т.п.).
+    #[serde(default)]
+    pub payload: serde_json::Value,
     /// Монотонный номер в канале.
     pub seq: i64,
     /// Время отправки, ms UNIX.
@@ -192,6 +233,8 @@ CREATE TABLE IF NOT EXISTS messages (
     from_member TEXT NOT NULL,
     body TEXT NOT NULL,
     refs TEXT NOT NULL DEFAULT '[]',
+    kind TEXT NOT NULL DEFAULT 'message',
+    payload TEXT NOT NULL DEFAULT '{}',
     created_at_ms INTEGER NOT NULL,
     UNIQUE (channel_id, seq)
 );
@@ -332,6 +375,30 @@ impl ChannelStore {
         body: &str,
         refs: &[String],
     ) -> Result<Message, ChannelError> {
+        self.post_typed_message(
+            channel_id,
+            from,
+            body,
+            refs,
+            MessageKind::Message,
+            serde_json::json!({}),
+        )
+    }
+
+    /// Отправить типизированное сообщение: обычное, наряд или отчёт.
+    ///
+    /// # Errors
+    ///
+    /// Те же, что у [`ChannelStore::post_message`].
+    pub fn post_typed_message(
+        &self,
+        channel_id: &str,
+        from: &str,
+        body: &str,
+        refs: &[String],
+        kind: MessageKind,
+        payload: serde_json::Value,
+    ) -> Result<Message, ChannelError> {
         if body.trim().is_empty() {
             return Err(ChannelError::Rule("пустое сообщение".to_owned()));
         }
@@ -364,12 +431,14 @@ impl ChannelStore {
             from: from.to_owned(),
             body: body.to_owned(),
             refs: refs.to_vec(),
+            kind,
+            payload: payload.clone(),
             seq,
             created_at_ms: now_ms(),
         };
         connection.execute(
-            "INSERT INTO messages (id, channel_id, seq, from_member, body, refs, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO messages (id, channel_id, seq, from_member, body, refs, kind, payload, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 message.id,
                 message.channel_id,
@@ -377,6 +446,8 @@ impl ChannelStore {
                 message.from,
                 message.body,
                 serde_json::to_string(&message.refs).unwrap_or_default(),
+                message.kind.as_str(),
+                serde_json::to_string(&message.payload).unwrap_or_default(),
                 message.created_at_ms
             ],
         )?;
@@ -402,7 +473,7 @@ impl ChannelStore {
         let connection = self.lock();
         let mut statement = connection.prepare(
             "SELECT m.id, m.channel_id, m.seq, m.from_member, m.body, m.refs, m.created_at_ms,
-                    d.status
+                    d.status, m.kind, m.payload
                FROM deliveries d JOIN messages m ON m.id = d.message_id
               WHERE d.recipient = ?1 AND d.status = 'queued'
               ORDER BY m.created_at_ms",
@@ -418,6 +489,8 @@ impl ChannelStore {
                     row.get::<_, String>(5)?,
                     row.get::<_, i64>(6)?,
                     row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -425,21 +498,26 @@ impl ChannelStore {
         Ok(items
             .into_iter()
             .map(
-                |(id, channel_id, seq, from, body, refs, created_at_ms, status)| InboxItem {
-                    message: Message {
-                        id,
-                        channel_id,
-                        from,
-                        body,
-                        refs: serde_json::from_str(&refs).unwrap_or_default(),
-                        seq,
-                        created_at_ms,
-                    },
-                    status: match status.as_str() {
-                        "delivered" => DeliveryStatus::Delivered,
-                        "read" => DeliveryStatus::Read,
-                        _ => DeliveryStatus::Queued,
-                    },
+                |(id, channel_id, seq, from, body, refs, created_at_ms, status, kind, payload)| {
+                    InboxItem {
+                        message: Message {
+                            id,
+                            channel_id,
+                            from,
+                            body,
+                            refs: serde_json::from_str(&refs).unwrap_or_default(),
+                            kind: MessageKind::parse(&kind),
+                            payload: serde_json::from_str(&payload)
+                                .unwrap_or(serde_json::Value::Null),
+                            seq,
+                            created_at_ms,
+                        },
+                        status: match status.as_str() {
+                            "delivered" => DeliveryStatus::Delivered,
+                            "read" => DeliveryStatus::Read,
+                            _ => DeliveryStatus::Queued,
+                        },
+                    }
                 },
             )
             .collect())
@@ -504,7 +582,7 @@ impl ChannelStore {
     ) -> Result<Vec<Message>, ChannelError> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT id, channel_id, seq, from_member, body, refs, created_at_ms
+            "SELECT id, channel_id, seq, from_member, body, refs, created_at_ms, kind, payload
                FROM messages WHERE channel_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
         )?;
         let messages = statement
@@ -517,6 +595,9 @@ impl ChannelStore {
                     body: row.get(4)?,
                     refs: serde_json::from_str(&row.get::<_, String>(5)?).unwrap_or_default(),
                     created_at_ms: row.get(6)?,
+                    kind: MessageKind::parse(&row.get::<_, String>(7)?),
+                    payload: serde_json::from_str(&row.get::<_, String>(8)?)
+                        .unwrap_or(serde_json::Value::Null),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
