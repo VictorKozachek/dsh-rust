@@ -116,3 +116,9 @@ sessions(id PK, workspace_id, role, name UNIQUE(workspace_id, name), title,
 `lifecycle` отвечает «жива/работает/ждёт/сломана/архив», `activity` — «что делает прямо сейчас»:
 `thinking | asking | editing | running | reporting | waiting | done | idle`. У живой сессии `activity`
 есть всегда, поэтому «непонятно, что происходит» больше не воспроизводится.
+
+## Поправка 2026-12-08: бюджеты и SRE
+
+Стоимость атрибутируется не только по задаче, но и по бюджетам уровней `ApiKey | Project | Workspace | Card | Day`
+(ADR-0016 §3): soft 70% → уведомление, warn 90% → троттлинг фона, hard 100% → пауза по политике.
+Поднимать бюджет может только человек; сессия (включая SRE) — только предложить.
