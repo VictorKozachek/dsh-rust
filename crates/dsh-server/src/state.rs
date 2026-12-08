@@ -1,0 +1,319 @@
+//! Состояние демона: конфигурация, токен, реестр живых сессий.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use dsh_config::Config;
+use dsh_core::LlmProvider;
+use dsh_tools::ToolRegistry;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
+/// Окно, в течение которого завершённый ход показывается как «завершил».
+pub const DONE_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// Что сессия делает прямо сейчас (ADR-0014).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+    /// Модель думает / стримит ответ.
+    Thinking,
+    /// Выполняется инструмент.
+    Running,
+    /// Ход недавно завершён, ждёт следующего задания.
+    Done,
+    /// Работы нет.
+    Idle,
+}
+
+/// Жизненный цикл сессии (ADR-0012/0013).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lifecycle {
+    /// Идёт ход.
+    Working,
+    /// Жива, ждёт работы.
+    Idle,
+}
+
+/// Состояние одной сессии в рантайме.
+#[derive(Debug, Clone)]
+pub struct SessionRuntime {
+    /// Жизненный цикл.
+    pub lifecycle: Lifecycle,
+    /// Активность.
+    pub activity: Activity,
+    /// Последняя активность.
+    pub last_activity: SystemTime,
+    /// Текущий ход.
+    pub current_turn: Option<String>,
+    /// Время завершения последнего хода.
+    pub finished_at: Option<SystemTime>,
+}
+
+impl Default for SessionRuntime {
+    fn default() -> Self {
+        Self {
+            lifecycle: Lifecycle::Idle,
+            activity: Activity::Idle,
+            last_activity: SystemTime::now(),
+            current_turn: None,
+            finished_at: None,
+        }
+    }
+}
+
+impl SessionRuntime {
+    /// Активность с учётом окна «завершил недавно».
+    #[must_use]
+    pub fn effective_activity(&self) -> Activity {
+        match self.activity {
+            Activity::Done => {
+                let fresh = self
+                    .finished_at
+                    .and_then(|at| SystemTime::now().duration_since(at).ok())
+                    .is_some_and(|elapsed| elapsed < DONE_WINDOW);
+                if fresh {
+                    Activity::Done
+                } else {
+                    Activity::Idle
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+/// Общее состояние демона.
+pub struct AppState {
+    /// Конфигурация.
+    pub config: Config,
+    /// Токен доступа (Bearer).
+    pub token: String,
+    /// Провайдер модели.
+    pub provider: Arc<dyn LlmProvider>,
+    /// Реестр инструментов.
+    pub tools: Arc<ToolRegistry>,
+    /// Время старта.
+    pub started_at: Instant,
+    /// Живые сессии.
+    pub sessions: Mutex<HashMap<String, SessionRuntime>>,
+    /// Токены отмены текущих ходов.
+    pub cancels: Mutex<HashMap<String, CancellationToken>>,
+}
+
+impl AppState {
+    /// Создать состояние.
+    #[must_use]
+    pub fn new(
+        config: Config,
+        token: String,
+        provider: Arc<dyn LlmProvider>,
+        tools: Arc<ToolRegistry>,
+    ) -> Self {
+        Self {
+            config,
+            token,
+            provider,
+            tools,
+            started_at: Instant::now(),
+            sessions: Mutex::new(HashMap::new()),
+            cancels: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Каталог сессий на диске.
+    #[must_use]
+    pub fn sessions_dir(&self) -> &Path {
+        &self.config.paths.sessions_dir
+    }
+
+    /// Каталог конкретной сессии.
+    #[must_use]
+    pub fn session_dir(&self, id: &str) -> PathBuf {
+        self.config.paths.sessions_dir.join(id)
+    }
+
+    /// Зарегистрировать сессию в рантайме (если её там нет).
+    pub async fn ensure_runtime(&self, id: &str) -> SessionRuntime {
+        let mut sessions = self.sessions.lock().await;
+        sessions.entry(id.to_owned()).or_default().clone()
+    }
+
+    /// Текущее состояние сессии.
+    pub async fn runtime(&self, id: &str) -> Option<SessionRuntime> {
+        self.sessions.lock().await.get(id).cloned()
+    }
+
+    /// Начать ход: атомарно проверить занятость и занять сессию.
+    ///
+    /// # Errors
+    ///
+    /// Возвращает `Err(retry_after_ms)`, если ход уже идёт.
+    pub async fn begin_turn(
+        &self,
+        id: &str,
+        turn_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<(), u64> {
+        let mut sessions = self.sessions.lock().await;
+        let runtime = sessions.entry(id.to_owned()).or_default();
+        if runtime.lifecycle == Lifecycle::Working {
+            return Err(1_000);
+        }
+        runtime.lifecycle = Lifecycle::Working;
+        runtime.activity = Activity::Thinking;
+        runtime.current_turn = Some(turn_id.to_owned());
+        runtime.last_activity = SystemTime::now();
+        runtime.finished_at = None;
+        drop(sessions);
+
+        self.cancels.lock().await.insert(id.to_owned(), cancel);
+        Ok(())
+    }
+
+    /// Обновить активность сессии.
+    pub async fn set_activity(&self, id: &str, activity: Activity) {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(runtime) = sessions.get_mut(id) {
+            runtime.activity = activity;
+            runtime.last_activity = SystemTime::now();
+        }
+    }
+
+    /// Завершить ход.
+    pub async fn finish_turn(&self, id: &str) {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(runtime) = sessions.get_mut(id) {
+            runtime.lifecycle = Lifecycle::Idle;
+            runtime.activity = Activity::Done;
+            runtime.current_turn = None;
+            runtime.last_activity = SystemTime::now();
+            runtime.finished_at = Some(SystemTime::now());
+        }
+        self.cancels.lock().await.remove(id);
+    }
+
+    /// Отменить текущий ход сессии.
+    ///
+    /// Возвращает `true`, если было что отменять.
+    pub async fn cancel_turn(&self, id: &str) -> bool {
+        let cancels = self.cancels.lock().await;
+        match cancels.get(id) {
+            Some(token) => {
+                token.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Сгенерировать токен доступа (32 случайных байта, hex).
+///
+/// # Errors
+///
+/// Ошибка системного генератора случайных чисел.
+pub fn generate_token() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes)?;
+    Ok(hex::encode(bytes))
+}
+
+/// Прочитать токен из файла или создать его.
+///
+/// # Errors
+///
+/// Ошибка ввода-вывода или генератора случайных чисел.
+pub async fn load_or_create_token(path: &Path) -> std::io::Result<String> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(token) if !token.trim().is_empty() => Ok(token.trim().to_owned()),
+        Ok(_) | Err(_) => {
+            let token = generate_token().map_err(|error| {
+                std::io::Error::other(format!("генератор случайных чисел: {error}"))
+            })?;
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(path, &token).await?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await;
+            }
+            Ok(token)
+        }
+    }
+}
+
+/// Текущее время в миллисекундах UNIX.
+#[must_use]
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn done_window_expires_to_idle() {
+        let mut runtime = SessionRuntime {
+            activity: Activity::Done,
+            finished_at: Some(SystemTime::now()),
+            ..SessionRuntime::default()
+        };
+        assert_eq!(runtime.effective_activity(), Activity::Done);
+
+        runtime.finished_at = Some(SystemTime::now() - DONE_WINDOW - Duration::from_secs(1));
+        assert_eq!(runtime.effective_activity(), Activity::Idle);
+    }
+
+    #[tokio::test]
+    async fn token_is_created_with_random_value() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("server/token");
+        let first = load_or_create_token(&path).await.expect("создание");
+        assert_eq!(first.len(), 64);
+        let second = load_or_create_token(&path).await.expect("чтение");
+        assert_eq!(first, second);
+    }
+
+    #[tokio::test]
+    async fn turn_lifecycle_transitions() {
+        let config = Config::default();
+        let provider: Arc<dyn LlmProvider> = Arc::new(dsh_llm::MockProvider::new(Vec::new()));
+        let state = AppState::new(
+            config,
+            "t".to_owned(),
+            provider,
+            Arc::new(ToolRegistry::new()),
+        );
+
+        state
+            .begin_turn("s1", "turn-1", CancellationToken::new())
+            .await
+            .expect("начало");
+        assert!(
+            state
+                .begin_turn("s1", "turn-2", CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            state.runtime("s1").await.expect("сессия").lifecycle,
+            Lifecycle::Working
+        );
+
+        state.finish_turn("s1").await;
+        let runtime = state.runtime("s1").await.expect("сессия");
+        assert_eq!(runtime.lifecycle, Lifecycle::Idle);
+        assert_eq!(runtime.effective_activity(), Activity::Done);
+    }
+}

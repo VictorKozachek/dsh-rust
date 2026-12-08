@@ -1,0 +1,235 @@
+//! Исполнение хода в фоне: журнал, события, отмена.
+
+use std::sync::Arc;
+
+use dsh_agent::{Agent, AgentConfig, AgentEvent, AgentSink};
+use dsh_core::{
+    CoreError, FinishReason, Message, SessionEvent, ToolCall, ToolOutput, TurnEndReason,
+};
+use dsh_session::{SessionReader, SessionWriter, rebuild};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::state::{Activity, AppState};
+
+/// Сообщение фоновому писателю журнала.
+enum JournalMsg {
+    /// Дописать событие.
+    Event(SessionEvent),
+    /// Завершить запись.
+    Stop,
+}
+
+/// Выполнить ход в фоне: журналирование, события, смена активности, завершение.
+pub async fn run_turn(
+    state: Arc<AppState>,
+    session_id: String,
+    turn_id: String,
+    prompt: String,
+    cancel: CancellationToken,
+) {
+    let root = state.session_dir(&session_id);
+    let model = state.config.model.name.clone();
+
+    let writer = match SessionWriter::open(&root, &session_id, &model).await {
+        Ok(writer) => writer,
+        Err(error) => {
+            tracing_error(&session_id, &format!("не удалось открыть журнал: {error}"));
+            state.finish_turn(&session_id).await;
+            return;
+        }
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<JournalMsg>();
+    let write_task = tokio::spawn(async move {
+        let mut writer = writer;
+        while let Some(message) = rx.recv().await {
+            match message {
+                JournalMsg::Event(event) => {
+                    if let Err(error) = writer.append(event).await {
+                        tracing_error("journal", &format!("ошибка записи: {error}"));
+                        break;
+                    }
+                }
+                JournalMsg::Stop => break,
+            }
+        }
+        writer.close().await.ok();
+    });
+
+    if let Err(error) = tx.send(JournalMsg::Event(SessionEvent::UserMessage {
+        turn_id: turn_id.clone(),
+        message: Message::user(prompt.clone()),
+    })) {
+        tracing_error(&session_id, &format!("журнал недоступен: {error}"));
+    }
+
+    // Сессия уже занята вызывающей стороной (`begin_turn` в обработчике запроса).
+    let mut messages = match load_history(&root).await {
+        Ok(messages) => messages,
+        Err(error) => {
+            tracing_error(
+                &session_id,
+                &format!("не удалось восстановить историю: {error}"),
+            );
+            Vec::new()
+        }
+    };
+    messages.push(Message::user(prompt));
+
+    let mut agent_config = AgentConfig::new(model);
+    agent_config.temperature = Some(state.config.model.temperature);
+    agent_config.max_tokens = Some(state.config.model.max_tokens);
+    let agent = Agent::new(
+        state.provider.clone(),
+        state.tools.clone(),
+        state.config.tools.workspace.clone(),
+        agent_config,
+    );
+
+    let mut sink = JournalSink {
+        tx: tx.clone(),
+        state: state.clone(),
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        step: 0,
+        text: String::new(),
+        calls: Vec::new(),
+        results: Vec::new(),
+        started: false,
+        cancel,
+    };
+
+    if let Err(error) = agent.run(&mut messages, &mut sink).await {
+        tracing_error(&session_id, &format!("ход завершился ошибкой: {error}"));
+    }
+
+    drop(sink);
+    let _ = tx.send(JournalMsg::Stop);
+    drop(tx);
+    let _ = write_task.await;
+    state.finish_turn(&session_id).await;
+}
+
+/// Восстановить историю сессии.
+async fn load_history(root: &std::path::Path) -> Result<Vec<Message>, dsh_session::SessionError> {
+    let reader = SessionReader::open(root).await?;
+    Ok(rebuild(&reader).await?.messages)
+}
+
+/// Приёмник событий цикла: пишет журнал и обновляет активность.
+struct JournalSink {
+    tx: mpsc::UnboundedSender<JournalMsg>,
+    state: Arc<AppState>,
+    session_id: String,
+    turn_id: String,
+    step: u32,
+    text: String,
+    calls: Vec<ToolCall>,
+    results: Vec<(String, ToolOutput)>,
+    started: bool,
+    cancel: CancellationToken,
+}
+
+impl JournalSink {
+    fn send(&self, event: SessionEvent) -> Result<(), CoreError> {
+        self.tx
+            .send(JournalMsg::Event(event))
+            .map_err(|_| CoreError::Sink("журнал сессии закрыт".to_owned()))
+    }
+
+    fn set_activity(&self, activity: Activity) {
+        let state = self.state.clone();
+        let id = self.session_id.clone();
+        tokio::spawn(async move { state.set_activity(&id, activity).await });
+    }
+
+    fn flush_step(&mut self) -> Result<(), CoreError> {
+        if self.text.is_empty() && self.calls.is_empty() && self.results.is_empty() {
+            return Ok(());
+        }
+        let mut message = Message::assistant(std::mem::take(&mut self.text));
+        message.tool_calls = std::mem::take(&mut self.calls);
+        if !message.content.is_empty() || !message.tool_calls.is_empty() {
+            self.send(SessionEvent::AssistantMessage {
+                turn_id: self.turn_id.clone(),
+                step: self.step,
+                message,
+            })?;
+        }
+        for (call_id, output) in std::mem::take(&mut self.results) {
+            self.send(SessionEvent::ToolResult {
+                turn_id: self.turn_id.clone(),
+                step: self.step,
+                call_id,
+                output,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl AgentSink for JournalSink {
+    fn on_event(&mut self, event: AgentEvent) -> Result<(), CoreError> {
+        if self.cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        match event {
+            AgentEvent::StepStarted { step } => {
+                self.flush_step()?;
+                self.step = step;
+                if !self.started {
+                    self.started = true;
+                    self.send(SessionEvent::TurnStarted {
+                        turn_id: self.turn_id.clone(),
+                    })?;
+                }
+            }
+            AgentEvent::TextDelta(delta) => {
+                self.text.push_str(&delta);
+                self.set_activity(Activity::Thinking);
+            }
+            AgentEvent::ToolCallStarted {
+                call_id,
+                name,
+                arguments,
+            } => {
+                self.calls.push(ToolCall {
+                    id: call_id,
+                    name,
+                    raw_arguments: arguments.to_string(),
+                    arguments,
+                });
+                self.set_activity(Activity::Running);
+            }
+            AgentEvent::ToolCallFinished {
+                call_id, output, ..
+            } => self.results.push((call_id, output)),
+            AgentEvent::TurnFinished { reason, usage } => {
+                self.flush_step()?;
+                self.send(SessionEvent::TurnFinished {
+                    turn_id: self.turn_id.clone(),
+                    reason: map_reason(&reason),
+                    usage,
+                })?;
+            }
+            AgentEvent::ReasoningDelta(_) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Причина завершения шага модели → причина завершения хода.
+fn map_reason(reason: &FinishReason) -> TurnEndReason {
+    match reason {
+        FinishReason::Stop | FinishReason::ToolCalls => TurnEndReason::Completed,
+        FinishReason::Length => TurnEndReason::MaxSteps,
+        FinishReason::ContentFilter => TurnEndReason::Blocked,
+        FinishReason::Other(_) => TurnEndReason::Error,
+    }
+}
+
+/// Логировать ошибку фоновой задачи (без внешнего логгера — в stderr).
+fn tracing_error(scope: &str, message: &str) {
+    eprintln!("dsh-server[{scope}]: {message}");
+}

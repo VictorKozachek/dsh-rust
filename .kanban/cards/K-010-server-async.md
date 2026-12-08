@@ -1,8 +1,8 @@
 ---
 id: K-010
 title: Демон `dsh serve`: протокол v1, асинхронные сессии, планировщик
-status: backlog
-owner: -
+status: in-progress
+owner: lead (solo)
 depends: [K-002, K-005, K-006]
 touches: [crates/dsh-server, crates/dsh-client]
 ---
@@ -31,3 +31,26 @@ touches: [crates/dsh-server, crates/dsh-client]
 
 - `dsh-client` (Rust) — в этой же карточке: типы протокола, потоковый парсер SSE, реконнект с `Last-Event-ID`, ретраи с `Idempotency-Key`. CLI переводится на него, чтобы протокол dogfood'ился.
 - Контрактные тесты (K-012) — отдельная карточка; здесь только серверные интеграционные.
+
+## Этап 1 (2026-12-08): вертикальный срез API
+
+Сделано (крейт `dsh-server`):
+- axum-роутер: `GET /v1/health` (без токена), `GET /v1/server`, `GET/POST /v1/sessions`,
+  `GET /v1/sessions/{id}`, `GET/POST /v1/sessions/{id}/messages`, `POST .../cancel`, `GET .../events` (SSE);
+- токен: файл `server/token` (0600), сравнение без раннего выхода, `401` problem+json;
+- ошибки: problem+json с `type/status/code/detail`, `busy` с `retry_after_ms`;
+- исполнение хода в фоне: сессия занимается атомарно (`begin_turn`), журнал пишется параллельно,
+  отмена через `CancellationToken` + проверка в приёмнике;
+- активность: `thinking → running → done → idle` (окно 10 минут), `lifecycle: working|idle`;
+- SSE поверх журнала: `id` = `seq`, `event` = тип события, `Last-Event-ID` приоритетнее `?after_seq`,
+  heartbeat 15 с;
+- 7 интеграционных тестов роутера (без сети) + doctest: 401, health, create/list, полный ход
+  message → журнал → messages, SSE-фрейм, cancel, 404.
+
+Осталось до закрытия K-010:
+- планировщик и слоты (`max_concurrent_turns`, очередь, `429 server_busy`) — ADR-0007 §4;
+- идемпотентность `Idempotency-Key` для `POST /messages`;
+- repair при старте (незакрытые ходы → `interrupted`, неизвестные результаты инструментов);
+- лимиты тела и `max_body_bytes`, проверка размера;
+- расширенная активность (`asking/editing/reporting/waiting`) — ADR-0014;
+- `dsh serve` как подкоманда CLI вместо отдельного бинаря (после K-011).
