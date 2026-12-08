@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dsh-core", "crates/dsh-config", "crates/dsh-policy", "crates/dsh-channel", "crates/dsh-kanban", "crates/dsh-memory", "crates/dsh-workspace", "crates/dsh-preset", "crates/dsh-sse", "crates/dsh-llm", "crates/dsh-tools", "crates/dsh-agent", "crates/dsh-session", "crates/dsh-server", "crates/dsh-client", "crates/dsh-cli"]
+members = ["crates/dsh-core", "crates/dsh-config", "crates/dsh-sre", "crates/dsh-policy", "crates/dsh-channel", "crates/dsh-kanban", "crates/dsh-memory", "crates/dsh-workspace", "crates/dsh-preset", "crates/dsh-sse", "crates/dsh-llm", "crates/dsh-tools", "crates/dsh-agent", "crates/dsh-session", "crates/dsh-server", "crates/dsh-client", "crates/dsh-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -49,3 +49,4 @@ tokio-stream = "0.1"
 http-body-util = "0.1"
 getrandom = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
+sysinfo = { version = "0.32", default-features = false, features = ["system", "disk"] }

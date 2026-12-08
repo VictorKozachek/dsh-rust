@@ -2022,3 +2022,47 @@ pub async fn revoke_capability(
     }
     Ok(Json(json!({ "revoked": true })))
 }
+
+/// `GET /v1/sre/status` — метрики хоста и открытые инциденты.
+pub async fn sre_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let metrics = dsh_sre::collect_host_metrics(&state.config.paths.data_dir);
+    let incidents = state.sre.open();
+    Ok(Json(json!({
+        "metrics": metrics,
+        "thresholds": state.sre.thresholds(),
+        "incidents": incidents,
+    })))
+}
+
+/// `GET /v1/incidents` — инциденты (все).
+pub async fn list_incidents(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let incidents = state.sre.list();
+    Ok(Json(
+        json!({ "incidents": incidents, "count": incidents.len() }),
+    ))
+}
+
+/// `POST /v1/incidents/{id}/ack` — взять инцидент в разбор.
+pub async fn ack_incident(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let incident = state.sre.acknowledge(&id).map_err(sre_error)?;
+    Ok(Json(json!({ "incident": incident })))
+}
+
+/// `POST /v1/incidents/{id}/resolve` — закрыть инцидент.
+pub async fn resolve_incident(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let incident = state.sre.resolve(&id).map_err(sre_error)?;
+    Ok(Json(json!({ "incident": incident })))
+}
+
+/// Ошибки SRE → HTTP.
+fn sre_error(error: dsh_sre::SreError) -> ApiError {
+    match error {
+        dsh_sre::SreError::NotFound(detail) => ApiError::not_found(detail),
+    }
+}
