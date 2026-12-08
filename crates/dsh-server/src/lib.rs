@@ -132,6 +132,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/v1/capabilities/{id}",
             axum::routing::delete(routes::revoke_capability),
         )
+        .route("/v1/sre/status", get(routes::sre_status))
+        .route("/v1/incidents", get(routes::list_incidents))
+        .route("/v1/incidents/{id}/ack", post(routes::ack_incident))
+        .route("/v1/incidents/{id}/resolve", post(routes::resolve_incident))
         .route("/v1/cards/{id}", get(routes::get_card))
         .route("/v1/cards/{id}/move", post(routes::move_card))
         .route("/v1/cards/{id}/nack", post(routes::nack_card))
@@ -154,6 +158,29 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Лимит тела запроса: защита от случайных мегабайт в контексте (ADR-0002 §2).
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(state)
+}
+
+/// Отправить инцидент во внешний webhook (если настроен `DSH_SRE_WEBHOOK`).
+async fn notify_webhook(incident: &dsh_sre::Incident) {
+    let Ok(url) = std::env::var("DSH_SRE_WEBHOOK") else {
+        return;
+    };
+    if url.trim().is_empty() {
+        return;
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("dsh-server: не удалось собрать webhook-клиент: {error}");
+            return;
+        }
+    };
+    if let Err(error) = client.post(&url).json(incident).send().await {
+        eprintln!("dsh-server: webhook инцидента не доставлен: {error}");
+    }
 }
 
 /// Собрать реестр инструментов: файлы воркспейса + память, плюс выданные capability-корни.
@@ -222,6 +249,27 @@ pub async fn serve_with(config: Config, token: String, addr: SocketAddr) -> anyh
         && expired > 0
     {
         eprintln!("dsh-server: память: помечено устаревшими {expired} записей по TTL");
+    }
+
+    // SRE: раз в минуту снимаем метрики и проверяем пороги. Это не работа модели —
+    // детерминированные правила (ADR-0016 §2), модель подключается к разбору инцидента.
+    {
+        let sre_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let metrics = dsh_sre::collect_host_metrics(&sre_state.config.paths.data_dir);
+                for incident in sre_state.sre.evaluate(&metrics) {
+                    eprintln!(
+                        "dsh-server: инцидент {} [{:?}] {}",
+                        incident.rule, incident.severity, incident.detail
+                    );
+                    notify_webhook(&incident).await;
+                }
+            }
+        });
     }
 
     let repair = state::repair_all(&state).await?;

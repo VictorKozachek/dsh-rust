@@ -1820,3 +1820,64 @@ async fn wait_idle(router: &Router, session_id: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
+
+/// SRE: инциденты видны через API, берутся в разбор и закрываются.
+#[tokio::test]
+async fn incidents_lifecycle_through_api() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(AppState::new(
+        test_config(dir.path()),
+        TOKEN.to_owned(),
+        Arc::new(MockProvider::new(vec![])),
+        Arc::new(ToolRegistry::new()),
+    ));
+
+    // Метрики задаём явно: реальные значения хоста сделали бы тест недетерминированным.
+    let metrics = dsh_sre::HostMetrics {
+        load_1: 0.0,
+        cpu_cores: 8,
+        memory_used: 0.1,
+        disk_free: 0.01,
+        queue_depth: 0,
+        budget_used: 0.0,
+    };
+    let fresh = state.sre.evaluate(&metrics);
+    assert_eq!(fresh.len(), 1, "диск почти полон — инцидент");
+    let incident_id = fresh[0].id.clone();
+    let router = build_router(state);
+
+    let (status, list) = call(router.clone(), "GET", "/v1/incidents", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["count"], 1);
+    assert_eq!(list["incidents"][0]["rule"], "host.disk");
+    assert_eq!(list["incidents"][0]["status"], "open");
+
+    let (status, acked) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/incidents/{incident_id}/ack"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{acked}");
+    assert_eq!(acked["incident"]["status"], "acked");
+
+    let (status, resolved) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/incidents/{incident_id}/resolve"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert_eq!(resolved["incident"]["status"], "resolved");
+
+    let (_, status_json) = call(router, "GET", "/v1/sre/status", Some(TOKEN), None).await;
+    assert_eq!(
+        status_json["incidents"].as_array().expect("массив").len(),
+        0
+    );
+    assert!(status_json["metrics"]["cpu_cores"].as_u64().unwrap_or(0) >= 1);
+}

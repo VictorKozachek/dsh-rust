@@ -11,6 +11,7 @@ use dsh_core::LlmProvider;
 use dsh_kanban::KanbanStore;
 use dsh_memory::MemoryStore;
 use dsh_preset::PresetStore;
+use dsh_sre::Sre;
 use dsh_tools::ToolRegistry;
 use dsh_workspace::WorkspaceStore;
 use tokio::sync::{Mutex, Semaphore, broadcast};
@@ -260,6 +261,8 @@ pub struct AppState {
     pub channels: Arc<ChannelStore>,
     /// Выданные capability.
     pub capabilities: Capabilities,
+    /// SRE-контур: метрики и инциденты.
+    pub sre: Arc<Sre>,
 }
 
 impl AppState {
@@ -298,6 +301,7 @@ impl AppState {
             idempotency: Mutex::new(HashMap::new()),
             memory,
             capabilities: Capabilities::default(),
+            sre: Arc::new(Sre::new(dsh_sre::Thresholds::default())),
             channels: Arc::new(
                 ChannelStore::open(&data_dir.join("channels.db")).unwrap_or_else(|error| {
                     eprintln!("dsh-server: каналы недоступны, работаю в памяти: {error}");
