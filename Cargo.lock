@@ -352,6 +352,7 @@ dependencies = [
  "dsh-config",
  "dsh-core",
  "dsh-llm",
+ "dsh-session",
  "dsh-tools",
  "serde_json",
  "tempfile",
