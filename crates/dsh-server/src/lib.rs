@@ -174,10 +174,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/health", get(routes::health))
         // Доска — публичная страница: она сама спрашивает токен и ходит к защищённому API.
-        .route(
-            "/board",
-            get(|| async { axum::response::Html(board_ui::BOARD_PAGE) }),
-        )
+        .route("/board", get(routes::board_page))
         .merge(protected)
         // Лимит тела запроса: защита от случайных мегабайт в контексте (ADR-0002 §2).
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))

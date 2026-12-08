@@ -2352,3 +2352,24 @@ pub async fn sync_now(State(state): State<Arc<AppState>>) -> Result<Json<Value>,
         .map_err(|error| internal(format!("синхронизация упала: {error}")))?;
     Ok(Json(json!(report)))
 }
+
+/// `GET /board` — страница доски. С loopback ставит HttpOnly-cookie с токеном,
+/// чтобы доска открывалась без ручного ввода (ADR-0004, раздел про доску).
+pub async fn board_page(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    let mut response = axum::response::Html(crate::board_ui::BOARD_PAGE).into_response();
+    if crate::auth::is_loopback_host(&headers) {
+        let cookie = format!(
+            "dsh_token={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800",
+            state.token
+        );
+        if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+            response
+                .headers_mut()
+                .append(axum::http::header::SET_COOKIE, value);
+        }
+    }
+    response
+}

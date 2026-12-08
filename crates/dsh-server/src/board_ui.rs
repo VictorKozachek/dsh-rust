@@ -67,6 +67,11 @@ pub const BOARD_PAGE: &str = r##"<!doctype html>
   <button id="claim" class="primary">Взять работу</button>
 </header>
 <div id="error"></div>
+<div id="tokenBox" style="display:none; margin:10px 12px; padding:10px; border:1px solid var(--line); border-radius:8px;">
+  <div id="tokenHint" style="font-size:12px; margin-bottom:6px; opacity:.8"></div>
+  <input id="tokenInput" placeholder="токен демона" style="width:min(420px,70%); background:#12141a; border:1px solid var(--line); border-radius:6px; padding:4px 8px; color:inherit;">
+  <button id="tokenSave">Сохранить</button>
+</div>
 <main id="columns"></main>
 <footer>Данные — живой API демона. Токен хранится только в этом браузере.</footer>
 <script>
@@ -93,12 +98,22 @@ const WIP = new Set(["in-progress", "in-review", "testing", "ready-to-merge"]);
 let state = { boards: [], boardId: null, board: null, cards: [] };
 
 function token() {
-  let value = localStorage.getItem(TOKEN_KEY);
-  if (!value) {
-    value = prompt("Bearer-токен демона:");
-    if (value) localStorage.setItem(TOKEN_KEY, value.trim());
-  }
-  return value;
+  return localStorage.getItem(TOKEN_KEY) || "";
+}
+
+function askToken(message) {
+  const box = document.getElementById("tokenBox");
+  box.style.display = "block";
+  document.getElementById("tokenHint").textContent = message ||
+    "Доска не видит токен. Скопируй его из <data_dir>/server/token и вставь сюда.";
+}
+
+function saveToken() {
+  const value = document.getElementById("tokenInput").value.trim();
+  if (!value) return;
+  localStorage.setItem(TOKEN_KEY, value);
+  document.getElementById("tokenBox").style.display = "none";
+  loadBoards().catch((error) => fail(error.message));
 }
 
 function fail(message) {
@@ -124,7 +139,11 @@ async function api(path, options = {}) {
     ...options,
     headers: { authorization: "Bearer " + token(), "content-type": "application/json", ...(options.headers || {}) },
   });
-  if (response.status === 401) { localStorage.removeItem(TOKEN_KEY); throw new Error("токен не принят — обнови страницу"); }
+  if (response.status === 401) {
+    localStorage.removeItem(TOKEN_KEY);
+    askToken("Токен не принят или его нет.");
+    throw new Error("нет доступа: вставь токен демона");
+  }
   if (!response.ok) {
     let detail = response.status + " " + response.statusText;
     try { const body = await response.json(); detail = body.detail || body.title || detail; } catch (_) {}
@@ -256,6 +275,7 @@ document.getElementById("boards").addEventListener("change", async (event) => {
 document.getElementById("reload").addEventListener("click", () => loadBoards().catch((error) => fail(error.message)));
 document.getElementById("claim").addEventListener("click", claim);
 document.getElementById("import").addEventListener("click", importCards);
+document.getElementById("tokenSave").addEventListener("click", saveToken);
 loadBoards().catch((error) => fail(error.message));
 setInterval(() => loadBoard().catch(() => {}), 5000);
 </script>
