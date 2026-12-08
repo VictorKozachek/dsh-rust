@@ -138,6 +138,94 @@ pub struct IdempotentTurn {
     pub at: SystemTime,
 }
 
+/// Выданный capability: доступ к чужим корням с TTL (ADR-0015 §4).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Capability {
+    /// Идентификатор (для отзыва).
+    pub id: String,
+    /// Кому выдан (воркспейс-получатель).
+    pub workspace_id: String,
+    /// Разрешённые корни.
+    pub paths: Vec<PathBuf>,
+    /// Режим: read или write.
+    pub mode: String,
+    /// Истекает, ms UNIX.
+    pub expires_at_ms: i64,
+    /// Кто выдал.
+    pub granted_by: String,
+}
+
+impl Capability {
+    /// Живой ли грант на момент `now_ms`.
+    #[must_use]
+    pub fn is_active(&self, now: i64) -> bool {
+        self.expires_at_ms > now
+    }
+}
+
+/// Реестр capability в памяти: гранты живут часами, диск им не нужен.
+#[derive(Debug, Default)]
+pub struct Capabilities {
+    grants: Mutex<HashMap<String, Capability>>,
+}
+
+impl Capabilities {
+    /// Выдать грант.
+    pub async fn grant(
+        &self,
+        workspace_id: &str,
+        paths: Vec<PathBuf>,
+        mode: &str,
+        ttl_ms: i64,
+        granted_by: &str,
+    ) -> Capability {
+        let capability = Capability {
+            id: format!("cap-{}-{}", now_ms(), random_id()),
+            workspace_id: workspace_id.to_owned(),
+            paths,
+            mode: mode.to_owned(),
+            expires_at_ms: now_ms() + ttl_ms.max(1),
+            granted_by: granted_by.to_owned(),
+        };
+        self.grants
+            .lock()
+            .await
+            .insert(capability.id.clone(), capability.clone());
+        capability
+    }
+
+    /// Отозвать грант.
+    pub async fn revoke(&self, id: &str) -> bool {
+        self.grants.lock().await.remove(id).is_some()
+    }
+
+    /// Все гранты (включая истёкшие).
+    pub async fn list(&self) -> Vec<Capability> {
+        self.grants.lock().await.values().cloned().collect()
+    }
+
+    /// Активные корни для воркспейса.
+    pub async fn active_paths(&self, workspace_id: &str) -> Vec<PathBuf> {
+        let now = now_ms();
+        self.grants
+            .lock()
+            .await
+            .values()
+            .filter(|capability| {
+                capability.workspace_id == workspace_id && capability.is_active(now)
+            })
+            .flat_map(|capability| capability.paths.clone())
+            .collect()
+    }
+}
+
+/// Случайный суффикс идентификатора.
+fn random_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Общее состояние демона.
 pub struct AppState {
     /// Конфигурация.
@@ -170,6 +258,8 @@ pub struct AppState {
     pub kanban: Arc<KanbanStore>,
     /// Каналы между сессиями.
     pub channels: Arc<ChannelStore>,
+    /// Выданные capability.
+    pub capabilities: Capabilities,
 }
 
 impl AppState {
@@ -207,6 +297,7 @@ impl AppState {
             slots: Arc::new(Semaphore::new(4)),
             idempotency: Mutex::new(HashMap::new()),
             memory,
+            capabilities: Capabilities::default(),
             channels: Arc::new(
                 ChannelStore::open(&data_dir.join("channels.db")).unwrap_or_else(|error| {
                     eprintln!("dsh-server: каналы недоступны, работаю в памяти: {error}");

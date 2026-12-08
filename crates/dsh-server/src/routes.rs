@@ -1950,3 +1950,75 @@ async fn validate_edge(
     }
     Ok(())
 }
+
+/// Запрос выдачи capability.
+#[derive(Debug, Deserialize)]
+pub struct GrantCapabilityRequest {
+    /// Кому выдан (воркспейс-получатель).
+    pub workspace_id: String,
+    /// Разрешённые корни (файлы или каталоги).
+    pub paths: Vec<String>,
+    /// Режим: read или write.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Срок жизни, секунды (по умолчанию 1 час, максимум 24 часа).
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    /// Кто выдал.
+    #[serde(default)]
+    pub granted_by: Option<String>,
+}
+
+/// `POST /v1/capabilities` — выдать доступ к чужим корням с TTL.
+pub async fn grant_capability(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<GrantCapabilityRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if request.paths.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_capability",
+            "нужен хотя бы один путь",
+        ));
+    }
+    let ttl_secs = request.ttl_secs.unwrap_or(3600).min(24 * 3600);
+    let paths: Vec<std::path::PathBuf> =
+        request.paths.iter().map(std::path::PathBuf::from).collect();
+    let capability = state
+        .capabilities
+        .grant(
+            &request.workspace_id,
+            paths,
+            request.mode.as_deref().unwrap_or("read"),
+            (ttl_secs as i64) * 1000,
+            request.granted_by.as_deref().unwrap_or("api"),
+        )
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "capability": capability })),
+    ))
+}
+
+/// `GET /v1/capabilities` — выданные гранты.
+pub async fn list_capabilities(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+    let capabilities = state.capabilities.list().await;
+    Ok(Json(json!({
+        "capabilities": capabilities,
+        "count": capabilities.len(),
+    })))
+}
+
+/// `DELETE /v1/capabilities/{id}` — отозвать грант.
+pub async fn revoke_capability(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let revoked = state.capabilities.revoke(&id).await;
+    if !revoked {
+        return Err(ApiError::not_found(format!("грант `{id}` не найден")));
+    }
+    Ok(Json(json!({ "revoked": true })))
+}
