@@ -107,6 +107,14 @@ function fail(message) {
   box.style.display = message ? "block" : "none";
 }
 
+function humanTokens(value) {
+  const num = Number(value) || 0;
+  if (num >= 1e9) return (num / 1e9).toFixed(1).replace(".", ",") + "G";
+  if (num >= 1e6) return (num / 1e6).toFixed(1).replace(".", ",") + "M";
+  if (num >= 1e3) return Math.round(num / 1e3) + "k";
+  return String(num);
+}
+
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
@@ -170,7 +178,10 @@ function cardHtml(card, color) {
       <span class="meta">v${card.version}</span>
     </div>
     <div class="title">${escapeHtml(card.title)}</div>
+    ${card.branch ? `<div class="meta">${escapeHtml(card.branch)}</div>` : ""}
+    ${card.tokens ? `<div class="meta" title="${card.tokens}">токенов: ${humanTokens(card.tokens)}</div>` : ""}
     ${card.blocked_reason ? `<div class="note">${escapeHtml(card.blocked_reason)}</div>` : ""}
+    ${card.note ? `<div class="note" title="${escapeHtml(card.note)}">${escapeHtml(String(card.note).slice(0, 120))}</div>` : ""}
     ${total ? `<div class="bar" title="${done} из ${total}"><i style="width:${(done / total) * 100}%"></i></div>` : ""}
     <div class="actions">${actions.join("")}${chips}</div>
   </article>`;

@@ -2373,7 +2373,17 @@ pub async fn import_cards(
             outcome.failed_files.push(file.display().to_string());
             continue;
         };
-        let Some(parsed) = parse_card_file(&file, &text) else {
+        let from_subdir = file
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .map(|name| name == "tasks" || name == "cards")
+            .unwrap_or(false);
+        // Файлы вроде README/REVIEW в корне воркспейса — не карточки: молча пропускаем.
+        if !from_subdir && !text.trim_start().starts_with("---") {
+            continue;
+        }
+        let Some(parsed) = parse_card_file(&file, &text, from_subdir) else {
             outcome.failed += 1;
             outcome.failed_files.push(file.display().to_string());
             continue;
@@ -2390,6 +2400,12 @@ pub async fn import_cards(
                     role: parsed.role.as_deref(),
                     column: parsed.column,
                     acceptance: &parsed.acceptance,
+                    owner: parsed.owner.as_deref(),
+                    branch: parsed.branch.as_deref(),
+                    worktree: parsed.worktree.as_deref(),
+                    spec: parsed.spec.as_deref(),
+                    note: parsed.note.as_deref(),
+                    tokens: parsed.tokens,
                 },
             )
         })
@@ -2422,15 +2438,23 @@ struct ParsedCard {
     role: Option<String>,
     column: dsh_kanban::Column,
     acceptance: Vec<String>,
+    owner: Option<String>,
+    branch: Option<String>,
+    worktree: Option<String>,
+    spec: Option<String>,
+    note: Option<String>,
+    tokens: i64,
 }
 
 /// Разобрать markdown-карточку: frontmatter + тело.
-fn parse_card_file(path: &std::path::Path, text: &str) -> Option<ParsedCard> {
+fn parse_card_file(path: &std::path::Path, text: &str, from_card_dir: bool) -> Option<ParsedCard> {
     let text = text.replace("\r\n", "\n");
     let mut lines = text.lines().peekable();
     let mut fields: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut has_frontmatter = false;
 
     if lines.peek().map(|line| line.trim()) == Some("---") {
+        has_frontmatter = true;
         lines.next();
         for line in lines.by_ref() {
             let line = line.trim();
@@ -2446,6 +2470,10 @@ fn parse_card_file(path: &std::path::Path, text: &str) -> Option<ParsedCard> {
         }
     }
     let body: Vec<&str> = lines.collect();
+    // Файл из корня воркспейса (README, REVIEW, KANBAN) — не карточка, если нет frontmatter.
+    if !from_card_dir && !has_frontmatter {
+        return None;
+    }
 
     let stem = path
         .file_stem()
@@ -2496,6 +2524,15 @@ fn parse_card_file(path: &std::path::Path, text: &str) -> Option<ParsedCard> {
     }
 
     let title = format!("#{external_id} {title}");
+    let field = |key: &str| {
+        fields
+            .get(key)
+            .cloned()
+            .filter(|value| !value.trim().is_empty() && value != "null")
+    };
+    let tokens = field("tokens")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
     Some(ParsedCard {
         external_id,
         title,
@@ -2503,5 +2540,11 @@ fn parse_card_file(path: &std::path::Path, text: &str) -> Option<ParsedCard> {
         role,
         column,
         acceptance,
+        owner: field("owner"),
+        branch: field("branch"),
+        worktree: field("worktree"),
+        spec: field("spec"),
+        note: field("note"),
+        tokens,
     })
 }

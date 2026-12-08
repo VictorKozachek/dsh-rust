@@ -51,6 +51,18 @@ pub struct ImportCard<'a> {
     pub column: Column,
     /// Критерии приёмки.
     pub acceptance: &'a [String],
+    /// Владелец (в формате файловой доски — id сессии или метка).
+    pub owner: Option<&'a str>,
+    /// Ветка.
+    pub branch: Option<&'a str>,
+    /// Worktree.
+    pub worktree: Option<&'a str>,
+    /// Спека.
+    pub spec: Option<&'a str>,
+    /// Заметка.
+    pub note: Option<&'a str>,
+    /// Потрачено токенов.
+    pub tokens: i64,
 }
 
 /// Ошибка канбана.
@@ -233,6 +245,14 @@ pub struct Card {
     pub review_started_at_ms: Option<i64>,
     /// Внешний идентификатор из файла карточки (`K-015`, `009`), если импортирована.
     pub external_id: Option<String>,
+    /// Потрачено токенов (из файловой доски).
+    pub tokens: i64,
+    /// Заметка последнего исполнителя (из файловой доски).
+    pub note: Option<String>,
+    /// Рабочее дерево (worktree), если карточка велась в отдельной ветке.
+    pub worktree: Option<String>,
+    /// Ссылка на спеку (`005`) — чем карточка обоснована.
+    pub spec: Option<String>,
     /// Критерии приёмки.
     pub acceptance: Vec<Acceptance>,
     /// Зависимости (id карточек).
@@ -293,7 +313,11 @@ CREATE TABLE IF NOT EXISTS cards (
     attempts INTEGER NOT NULL DEFAULT 0,
     leased_at_ms INTEGER,
     review_started_at_ms INTEGER,
-    external_id TEXT
+    external_id TEXT,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    note TEXT,
+    worktree TEXT,
+    spec TEXT
 );
 
 CREATE TABLE IF NOT EXISTS card_acceptance (
@@ -362,6 +386,10 @@ impl KanbanStore {
             "ALTER TABLE cards ADD COLUMN leased_at_ms INTEGER",
             "ALTER TABLE cards ADD COLUMN review_started_at_ms INTEGER",
             "ALTER TABLE cards ADD COLUMN external_id TEXT",
+            "ALTER TABLE cards ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE cards ADD COLUMN note TEXT",
+            "ALTER TABLE cards ADD COLUMN worktree TEXT",
+            "ALTER TABLE cards ADD COLUMN spec TEXT",
         ] {
             let _ = connection.execute(statement, []);
         }
@@ -548,6 +576,12 @@ impl KanbanStore {
             role,
             column,
             acceptance,
+            owner,
+            branch,
+            worktree,
+            spec,
+            note,
+            tokens,
         } = spec;
         if title.trim().is_empty() {
             return Err(KanbanError::Rule("пустой заголовок карточки".to_owned()));
@@ -575,17 +609,23 @@ impl KanbanStore {
             "INSERT INTO cards (
                 id, board_id, column_key, position, title, description, owner, role, priority,
                 version, session_id, branch, blocked_reason, created_at_ms, updated_at_ms,
-                external_id
-             ) VALUES (?1, ?2, ?3, 0, ?4, ?5, NULL, ?6, 0, 1, NULL, NULL, NULL, ?7, ?7, ?8)",
+                external_id, tokens, note, worktree, spec
+             ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, 0, 1, NULL, ?8, NULL, ?9, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 id,
                 board_id,
                 column.as_str(),
                 title,
                 description,
+                owner,
                 role,
+                branch,
                 now_ms(),
-                external_id
+                external_id,
+                tokens,
+                note,
+                worktree,
+                spec
             ],
         )?;
         for (position, text) in acceptance.iter().enumerate() {
@@ -1174,7 +1214,7 @@ impl KanbanStore {
                 "SELECT id, board_id, column_key, position, title, description, owner, role,
                         priority, version, session_id, branch, blocked_reason,
                         created_at_ms, updated_at_ms, attempts, leased_at_ms,
-                        review_started_at_ms, external_id
+                        review_started_at_ms, external_id, tokens, note, worktree, spec
                    FROM cards WHERE id = ?1",
                 params![id],
                 |row| {
@@ -1198,6 +1238,10 @@ impl KanbanStore {
                         row.get::<_, Option<i64>>(16)?,
                         row.get::<_, Option<i64>>(17)?,
                         row.get::<_, Option<String>>(18)?,
+                        row.get::<_, i64>(19)?,
+                        row.get::<_, Option<String>>(20)?,
+                        row.get::<_, Option<String>>(21)?,
+                        row.get::<_, Option<String>>(22)?,
                     ))
                 },
             )
@@ -1222,6 +1266,10 @@ impl KanbanStore {
             leased_at_ms,
             review_started_at_ms,
             external_id,
+            tokens,
+            note,
+            worktree,
+            spec,
         )) = row
         else {
             return Ok(None);
@@ -1265,6 +1313,10 @@ impl KanbanStore {
             leased_at_ms,
             review_started_at_ms,
             external_id,
+            tokens,
+            note,
+            worktree,
+            spec,
             acceptance,
             depends,
         }))
