@@ -75,8 +75,10 @@ pub enum AgentEvent {
     TextDelta(String),
     /// Фрагмент рассуждения модели.
     ReasoningDelta(String),
-    /// Инструмент вызван: имя и аргументы.
+    /// Инструмент вызван: идентификатор, имя и аргументы.
     ToolCallStarted {
+        /// Идентификатор вызова (связывает вызов и результат в журнале).
+        call_id: String,
         /// Имя инструмента.
         name: String,
         /// Аргументы вызова.
@@ -84,6 +86,8 @@ pub enum AgentEvent {
     },
     /// Инструмент завершился.
     ToolCallFinished {
+        /// Идентификатор вызова.
+        call_id: String,
         /// Имя инструмента.
         name: String,
         /// Результат выполнения.
@@ -223,6 +227,7 @@ impl Agent {
     ) -> Result<(), CoreError> {
         for call in calls {
             sink.on_event(AgentEvent::ToolCallStarted {
+                call_id: call.id.clone(),
                 name: call.name.clone(),
                 arguments: call.arguments.clone(),
             })?;
@@ -242,6 +247,7 @@ impl Agent {
             };
 
             sink.on_event(AgentEvent::ToolCallFinished {
+                call_id: call.id.clone(),
                 name: call.name.clone(),
                 output: output.clone(),
             })?;

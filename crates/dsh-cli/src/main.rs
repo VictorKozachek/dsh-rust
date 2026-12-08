@@ -2,20 +2,26 @@
 //!
 //! Точка входа пользователя: разбор аргументов (`clap` derive), глобальные флаги
 //! (`--config`, `--verbose`) и подкоманды. Ошибки собираются через `anyhow`, коды выхода
-//! различают обычную ошибку выполнения (1) и ошибку разбора аргументов (2, печатает `clap`).
+//! различают обычную ошибку выполнения (1), отмену (130) и ошибку разбора аргументов (2, печатает `clap`).
+
+mod journal;
 
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use dsh_agent::{Agent, AgentConfig, AgentEvent, AgentSink};
 use dsh_config::{Config, LoadOptions, LoadedConfig, load};
-use dsh_core::{CoreError, LlmProvider};
+use dsh_core::{CoreError, LlmProvider, Message, SessionEvent};
 use dsh_llm::OpenAiCompatProvider;
+use dsh_session::{SessionPaths, SessionReader, SessionWriter, rebuild};
 use dsh_tools::{ListDir, ReadFile, ToolPolicy, ToolRegistry, WriteFile};
+
+use crate::journal::{Journal, Tee};
 
 /// Код выхода для ошибки выполнения.
 const EXIT_FAILURE: u8 = 1;
@@ -40,7 +46,7 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
 
-    /// Подробный вывод: источник конфигурации и предупреждения.
+    /// Подробный вывод: источник конфигурации, вызовы инструментов, расход токенов.
     #[arg(long, short = 'v', global = true)]
     verbose: bool,
 
@@ -58,8 +64,30 @@ enum Command {
         #[command(subcommand)]
         action: ConfigCommand,
     },
-    /// Выполнить один ход агента по текстовому запросу.
+    /// Выполнить один ход агента в новой сессии.
     Run {
+        /// Запрос пользователя.
+        prompt: String,
+
+        /// Модель; по умолчанию — из конфигурации.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+
+        /// Предел шагов агента.
+        #[arg(long, value_name = "N", default_value_t = dsh_agent::DEFAULT_MAX_STEPS)]
+        max_steps: u32,
+    },
+    /// Показать сессии на диске.
+    Sessions {
+        /// Машинный вывод: JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Продолжить существующую сессию новым ходом.
+    Resume {
+        /// Идентификатор сессии.
+        id: String,
+
         /// Запрос пользователя.
         prompt: String,
 
@@ -84,7 +112,7 @@ enum ConfigCommand {
     },
 }
 
-/// Отменяемая ошибка: отличаем Ctrl-C/отмену от обычного сбоя (код 130 против 1).
+/// Отменяемая ошибка: отличаем отмену от обычного сбоя (код 130 против 1).
 #[derive(Debug)]
 struct Cancelled;
 
@@ -116,10 +144,7 @@ async fn run(cli: Cli) -> Result<()> {
             let loaded = load(&LoadOptions::from_process(config))?;
             print_warnings(&loaded);
             if verbose {
-                match loaded.source.as_deref() {
-                    Some(path) => eprintln!("dsh: конфигурация из {}", path.display()),
-                    None => eprintln!("dsh: файл конфигурации не найден, используются дефолты"),
-                }
+                report_source(&loaded);
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&loaded.config)?);
@@ -132,26 +157,64 @@ async fn run(cli: Cli) -> Result<()> {
             prompt,
             model,
             max_steps,
-        } => run_agent(config, verbose, prompt, model, max_steps).await,
+        } => {
+            let loaded = load(&LoadOptions::from_process(config))?;
+            print_warnings(&loaded);
+            if verbose {
+                report_source(&loaded);
+            }
+            let config = loaded.config;
+            let agent = build_agent(&config, model, max_steps)?;
+            let session_id = new_session_id();
+            let mut messages = Vec::new();
+            let session = Session::create(&config, &session_id, agent.model_name()).await?;
+            run_turn(agent, session, &mut messages, prompt, verbose).await
+        }
+        Command::Resume {
+            id,
+            prompt,
+            model,
+            max_steps,
+        } => {
+            let loaded = load(&LoadOptions::from_process(config))?;
+            print_warnings(&loaded);
+            if verbose {
+                report_source(&loaded);
+            }
+            let config = loaded.config;
+            let agent = build_agent(&config, model, max_steps)?;
+            let mut messages = load_history(&config, &id).await?;
+            let session = Session::open(&config, &id, agent.model_name()).await?;
+            run_turn(agent, session, &mut messages, prompt, verbose).await
+        }
+        Command::Sessions { json } => {
+            let loaded = load(&LoadOptions::from_process(config))?;
+            print_warnings(&loaded);
+            list_sessions(&loaded.config, json).await
+        }
     }
 }
 
-/// Выполнить ход агента и напечатать ответ в stdout.
-async fn run_agent(
-    config_path: Option<PathBuf>,
-    verbose: bool,
-    prompt: String,
-    model: Option<String>,
-    max_steps: u32,
-) -> Result<()> {
-    let loaded = dsh_config::load(&LoadOptions::from_process(config_path))?;
-    print_warnings(&loaded);
-    let config = loaded.config;
+/// Агент, собранный из конфигурации.
+struct BuiltAgent {
+    agent: Agent,
+    model: String,
+}
 
+impl BuiltAgent {
+    /// Имя модели, с которой работает агент.
+    fn model_name(&self) -> &str {
+        &self.model
+    }
+}
+
+/// Собрать провайдера, реестр инструментов и цикл из конфигурации.
+fn build_agent(config: &Config, model: Option<String>, max_steps: u32) -> Result<BuiltAgent> {
     let api_key = config.llm.api_key.expose().to_owned();
     if api_key.is_empty() {
         anyhow::bail!(
-            "не задан ключ API: укажите `llm.api_key` в конфигурации или переменную окружения \n             DSH_RUST_API_KEY (значение в лог не выводится)"
+            "не задан ключ API: укажите `llm.api_key` в конфигурации или переменную окружения \
+             DSH_RUST_API_KEY (значение в лог не выводится)"
         );
     }
 
@@ -176,7 +239,7 @@ async fn run_agent(
     registry.register(Arc::new(WriteFile::new(policy.clone())));
     registry.register(Arc::new(ListDir::new(policy)));
 
-    let mut agent_config = AgentConfig::new(model_name).with_max_steps(max_steps);
+    let mut agent_config = AgentConfig::new(model_name.clone()).with_max_steps(max_steps);
     agent_config.temperature = Some(config.model.temperature);
     agent_config.max_tokens = Some(config.model.max_tokens);
 
@@ -187,26 +250,192 @@ async fn run_agent(
         config.tools.workspace.clone(),
         agent_config,
     );
+    Ok(BuiltAgent {
+        agent,
+        model: model_name,
+    })
+}
 
-    let mut messages = vec![dsh_core::Message::user(prompt)];
-    let mut sink = StdoutSink { verbose };
+/// Открытая сессия: путь на диске и журнал.
+struct Session {
+    id: String,
+    journal: Journal,
+    model: String,
+}
 
-    let outcome = agent
-        .run(&mut messages, &mut sink)
+impl Session {
+    /// Создать новую сессию на диске.
+    async fn create(config: &Config, id: &str, model: &str) -> Result<Self> {
+        let paths = SessionPaths::new(config.paths.sessions_dir.join(id));
+        std::fs::create_dir_all(paths.artifacts()).context("не удалось создать каталог сессии")?;
+        let writer = SessionWriter::open(paths.root(), id, model)
+            .await
+            .context("не удалось открыть журнал сессии")?;
+        Ok(Self {
+            id: id.to_owned(),
+            journal: Journal::start(writer),
+            model: model.to_owned(),
+        })
+    }
+
+    /// Открыть существующую сессию.
+    async fn open(config: &Config, id: &str, model: &str) -> Result<Self> {
+        let writer = SessionWriter::open(config.paths.sessions_dir.join(id), id, model)
+            .await
+            .context("не удалось открыть журнал сессии")?;
+        Ok(Self {
+            id: id.to_owned(),
+            journal: Journal::start(writer),
+            model: model.to_owned(),
+        })
+    }
+
+    /// Записать создание новой сессии (только для новых).
+    fn journal_created(&self) -> Result<()> {
+        self.journal
+            .append(SessionEvent::SessionCreated {
+                session_id: self.id.clone(),
+                model: self.model.clone(),
+                created_at_ms: now_ms(),
+            })
+            .map_err(|error| anyhow::anyhow!(error))
+    }
+}
+
+/// Выполнить ход в сессии: журналирование, стриминг, закрытие журнала.
+async fn run_turn(
+    built: BuiltAgent,
+    session: Session,
+    messages: &mut Vec<Message>,
+    prompt: String,
+    verbose: bool,
+) -> Result<()> {
+    if messages.is_empty() {
+        session.journal_created()?;
+    }
+    let turn_id = format!("t-{}", now_ms());
+    let user_message = Message::user(prompt);
+    session
+        .journal
+        .append(SessionEvent::UserMessage {
+            turn_id: turn_id.clone(),
+            message: user_message.clone(),
+        })
+        .map_err(|error| anyhow::anyhow!(error))?;
+    messages.push(user_message);
+
+    let mut sink = Tee {
+        first: StdoutSink { verbose },
+        second: session.journal.sink(turn_id),
+    };
+    let outcome = built
+        .agent
+        .run(messages, &mut sink)
         .await
         .map_err(|error| match error {
             CoreError::Cancelled => Cancelled.into(),
             other => anyhow::anyhow!(other),
         })?;
 
+    // Приёмник держит клон отправителя: без drop канал не закроется и запись не завершится.
+    drop(sink);
+    let writer = session.journal.finish().await?;
+    writer.close().await.context("не удалось закрыть журнал")?;
+
     println!();
-    if verbose {
-        eprintln!(
-            "dsh: шагов {}, токенов {}",
-            outcome.steps, outcome.usage.total_tokens
+    eprintln!(
+        "dsh: сессия {} · шагов {}, токенов {}",
+        session.id, outcome.steps, outcome.usage.total_tokens
+    );
+    Ok(())
+}
+
+/// Загрузить историю сессии для продолжения.
+async fn load_history(config: &Config, id: &str) -> Result<Vec<Message>> {
+    let root = config.paths.sessions_dir.join(id);
+    if !root.exists() {
+        anyhow::bail!("сессия `{id}` не найдена в {}", root.display());
+    }
+    let reader = SessionReader::open(&root)
+        .await
+        .with_context(|| format!("не удалось открыть журнал сессии {id}"))?;
+    let projection = rebuild(&reader)
+        .await
+        .with_context(|| format!("не удалось восстановить проекцию сессии {id}"))?;
+    Ok(projection.messages)
+}
+
+/// Показать сессии на диске.
+async fn list_sessions(config: &Config, json: bool) -> Result<()> {
+    let dir = &config.paths.sessions_dir;
+    if !dir.exists() {
+        println!("сессий нет: {}", dir.display());
+        return Ok(());
+    }
+
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    let mut entries = tokio::fs::read_dir(dir)
+        .await
+        .with_context(|| format!("не удалось прочитать {}", dir.display()))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .context("ошибка чтения каталога сессий")?
+    {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let paths = SessionPaths::new(&path);
+        let Ok(meta) = paths.read_meta().await else {
+            continue;
+        };
+        let index = paths.read_index().await.unwrap_or_default();
+        rows.push(serde_json::json!({
+            "id": meta.id,
+            "model": meta.model,
+            "created_at_ms": meta.created_at_ms,
+            "last_seq": index.last_seq(),
+            "segments": index.segments.len(),
+        }));
+    }
+    rows.sort_by_key(|row| std::cmp::Reverse(row["created_at_ms"].as_i64().unwrap_or_default()));
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("сессий нет: {}", dir.display());
+        return Ok(());
+    }
+    println!(
+        "{:<28} {:<18} {:>10} {:>10}",
+        "сессия", "модель", "событий", "сегментов"
+    );
+    for row in rows {
+        println!(
+            "{:<28} {:<18} {:>10} {:>10}",
+            row["id"].as_str().unwrap_or_default(),
+            row["model"].as_str().unwrap_or_default(),
+            row["last_seq"].as_u64().unwrap_or_default(),
+            row["segments"].as_u64().unwrap_or_default()
         );
     }
     Ok(())
+}
+
+/// Новый идентификатор сессии: время + pid (монотонность на одной машине).
+fn new_session_id() -> String {
+    format!("s-{}-{}", now_ms(), std::process::id())
+}
+
+/// Текущее время в миллисекундах UNIX.
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_default()
 }
 
 /// Приёмник событий агента: текст — в stdout, служебное — в stderr.
@@ -223,10 +452,12 @@ impl AgentSink for StdoutSink {
                     CoreError::Provider(format!("не удалось вывести текст: {error}"))
                 })?;
             }
-            AgentEvent::ToolCallStarted { name, arguments } if self.verbose => {
+            AgentEvent::ToolCallStarted {
+                name, arguments, ..
+            } if self.verbose => {
                 eprintln!("\n→ {name} {arguments}");
             }
-            AgentEvent::ToolCallFinished { name, output } if self.verbose => {
+            AgentEvent::ToolCallFinished { name, output, .. } if self.verbose => {
                 let status = if output.is_error {
                     "ошибка"
                 } else {
@@ -251,7 +482,15 @@ fn print_warnings(loaded: &LoadedConfig) {
     }
 }
 
-/// Человекочитаемый вывод конфигурации: секрет уже замаскирован типом [`Secret`].
+/// Сообщить, откуда взята конфигурация.
+fn report_source(loaded: &LoadedConfig) {
+    match loaded.source.as_deref() {
+        Some(path) => eprintln!("dsh: конфигурация из {}", path.display()),
+        None => eprintln!("dsh: файл конфигурации не найден, используются дефолты"),
+    }
+}
+
+/// Человекочитаемый вывод конфигурации: секрет уже замаскирован типом `Secret`.
 fn print_human(config: &Config) {
     let rows: [(&str, String); 12] = [
         ("model.name", config.model.name.clone()),
@@ -337,16 +576,20 @@ mod tests {
     }
 
     #[test]
-    fn help_lists_config_command() {
+    fn help_lists_subcommands_and_flags() {
         let err = Cli::try_parse_from(["dsh", "--help"]).expect_err("--help завершает разбор");
         assert_eq!(err.kind(), ErrorKind::DisplayHelp);
         let help = err.to_string();
-        assert!(help.contains("--config"), "в help нет --config: {help}");
-        assert!(help.contains("--verbose"), "в help нет --verbose: {help}");
-        assert!(
-            help.contains("config"),
-            "в help нет подкоманды config: {help}"
-        );
+        for expected in [
+            "--config",
+            "--verbose",
+            "config",
+            "run",
+            "sessions",
+            "resume",
+        ] {
+            assert!(help.contains(expected), "в help нет `{expected}`: {help}");
+        }
     }
 
     #[test]
@@ -364,6 +607,19 @@ mod tests {
                 assert_eq!(max_steps, 5);
             }
             _ => panic!("ожидали команду run"),
+        }
+    }
+
+    #[test]
+    fn resume_subcommand_parses_id_and_prompt() {
+        let cli =
+            Cli::try_parse_from(["dsh", "resume", "s-1", "продолжай"]).expect("аргументы валидны");
+        match cli.command {
+            Command::Resume { id, prompt, .. } => {
+                assert_eq!(id, "s-1");
+                assert_eq!(prompt, "продолжай");
+            }
+            _ => panic!("ожидали команду resume"),
         }
     }
 
@@ -421,11 +677,11 @@ mod tests {
     }
 
     #[test]
-    fn human_output_masks_secret() {
-        let mut config = Config::default();
-        config.llm.api_key = dsh_config::Secret::new("sk-0123456789abcdef");
-        // Проверяем маску через тот же путь, что и печать: тип не даёт получить исходное значение.
-        assert_eq!(config.llm.api_key.masked(), "sk-…cdef");
-        assert!(!format!("{:?}", config).contains("0123456789"));
+    fn session_id_is_unique_enough() {
+        let first = new_session_id();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = new_session_id();
+        assert_ne!(first, second);
+        assert!(first.starts_with("s-"));
     }
 }

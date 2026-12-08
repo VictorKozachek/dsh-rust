@@ -297,3 +297,161 @@ async fn run_executes_tool_call_from_stream_and_finishes() {
         "во втором запросе должен быть результат инструмента: {second}"
     );
 }
+
+/// Подготовить конфиг с мок-сервером и временным домом.
+fn setup_workspace(server_uri: &str, dir: &Path) -> PathBuf {
+    let config = format!(
+        "[llm]\nbase_url = \"{}\"\napi_key = \"test-key\"\n\n[tools]\nworkspace = \"{}\"\n",
+        server_uri,
+        dir.display()
+    );
+    let path = dir.join("config.toml");
+    std::fs::write(&path, config).expect("конфиг");
+    path
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_creates_session_and_sessions_lists_it() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ответ\"},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = setup_workspace(&server.uri(), dir.path());
+    let home = dir.path().join("home");
+
+    let run = Command::new(env!("CARGO_BIN_EXE_dsh"))
+        .args([
+            "--config",
+            config.to_str().expect("utf-8"),
+            "run",
+            "первый запрос",
+        ])
+        .env("DSH_RUST_HOME", &home)
+        .output()
+        .expect("запуск");
+    assert_eq!(run.status.code(), Some(0), "stderr: {}", stderr(&run));
+
+    let list = Command::new(env!("CARGO_BIN_EXE_dsh"))
+        .args([
+            "--config",
+            config.to_str().expect("utf-8"),
+            "sessions",
+            "--json",
+        ])
+        .env("DSH_RUST_HOME", &home)
+        .output()
+        .expect("запуск");
+    assert_eq!(list.status.code(), Some(0), "stderr: {}", stderr(&list));
+
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&list)).expect("JSON");
+    let sessions = parsed.as_array().expect("массив сессий");
+    assert_eq!(sessions.len(), 1, "{parsed}");
+    assert!(sessions[0]["last_seq"].as_u64().unwrap_or_default() >= 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_continues_existing_session() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ответ\"},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = setup_workspace(&server.uri(), dir.path());
+    let home = dir.path().join("home");
+
+    let first = Command::new(env!("CARGO_BIN_EXE_dsh"))
+        .args([
+            "--config",
+            config.to_str().expect("utf-8"),
+            "run",
+            "первый запрос",
+        ])
+        .env("DSH_RUST_HOME", &home)
+        .output()
+        .expect("запуск");
+    assert_eq!(first.status.code(), Some(0), "stderr: {}", stderr(&first));
+
+    let list = Command::new(env!("CARGO_BIN_EXE_dsh"))
+        .args([
+            "--config",
+            config.to_str().expect("utf-8"),
+            "sessions",
+            "--json",
+        ])
+        .env("DSH_RUST_HOME", &home)
+        .output()
+        .expect("запуск");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&list)).expect("JSON");
+    let id = parsed[0]["id"].as_str().expect("id сессии").to_owned();
+
+    let resumed = Command::new(env!("CARGO_BIN_EXE_dsh"))
+        .args([
+            "--config",
+            config.to_str().expect("utf-8"),
+            "resume",
+            &id,
+            "второй запрос",
+        ])
+        .env("DSH_RUST_HOME", &home)
+        .output()
+        .expect("запуск");
+    assert_eq!(
+        resumed.status.code(),
+        Some(0),
+        "stderr: {}",
+        stderr(&resumed)
+    );
+
+    let list_after = Command::new(env!("CARGO_BIN_EXE_dsh"))
+        .args([
+            "--config",
+            config.to_str().expect("utf-8"),
+            "sessions",
+            "--json",
+        ])
+        .env("DSH_RUST_HOME", &home)
+        .output()
+        .expect("запуск");
+    let parsed_after: serde_json::Value = serde_json::from_str(&stdout(&list_after)).expect("JSON");
+    assert_eq!(
+        parsed_after.as_array().expect("массив").len(),
+        1,
+        "resume не должен создавать новую сессию"
+    );
+    assert!(
+        parsed_after[0]["last_seq"].as_u64().unwrap_or_default()
+            > parsed[0]["last_seq"].as_u64().unwrap_or_default(),
+        "в сессии должны появиться новые события"
+    );
+
+    // Второй запрос к модели должен содержать историю предыдущего хода.
+    let requests = server.received_requests().await.expect("запросы");
+    let last_request = String::from_utf8_lossy(&requests.last().expect("запрос").body);
+    assert!(
+        last_request.contains("первый запрос"),
+        "история должна попасть в запрос: {last_request}"
+    );
+}
