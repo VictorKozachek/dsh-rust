@@ -10,7 +10,7 @@ use dsh_session::{SessionReader, SessionWriter, rebuild};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::state::{Activity, AppState};
+use crate::state::{Activity, AppState, LiveEvent};
 
 /// Сообщение фоновому писателю журнала.
 enum JournalMsg {
@@ -27,6 +27,7 @@ pub async fn run_turn(
     turn_id: String,
     prompt: String,
     cancel: CancellationToken,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let root = state.session_dir(&session_id);
     let model = state.config.model.name.clone();
@@ -144,6 +145,13 @@ impl JournalSink {
         tokio::spawn(async move { state.set_activity(&id, activity).await });
     }
 
+    /// Опубликовать живое событие в шину (дельты не пишутся в журнал, ADR-0002 §4).
+    fn publish(&self, event: LiveEvent) {
+        let state = self.state.clone();
+        let id = self.session_id.clone();
+        tokio::spawn(async move { state.bus.publish(&id, event).await });
+    }
+
     fn flush_step(&mut self) -> Result<(), CoreError> {
         if self.text.is_empty() && self.calls.is_empty() && self.results.is_empty() {
             return Ok(());
@@ -188,6 +196,7 @@ impl AgentSink for JournalSink {
             AgentEvent::TextDelta(delta) => {
                 self.text.push_str(&delta);
                 self.set_activity(Activity::Thinking);
+                self.publish(LiveEvent::TextDelta(delta.clone()));
             }
             AgentEvent::ToolCallStarted {
                 call_id,
@@ -213,7 +222,9 @@ impl AgentSink for JournalSink {
                     usage,
                 })?;
             }
-            AgentEvent::ReasoningDelta(_) => {}
+            AgentEvent::ReasoningDelta(delta) => {
+                self.publish(LiveEvent::ReasoningDelta(delta));
+            }
         }
         Ok(())
     }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use dsh_config::Config;
 use dsh_core::LlmProvider;
 use dsh_tools::ToolRegistry;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
 
 /// Окно, в течение которого завершённый ход показывается как «завершил».
@@ -86,6 +86,51 @@ impl SessionRuntime {
     }
 }
 
+/// Живое событие хода (не попадает в журнал: дельты текста).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveEvent {
+    /// Фрагмент текста ответа.
+    TextDelta(String),
+    /// Фрагмент «рассуждения» модели.
+    ReasoningDelta(String),
+}
+
+/// Шина живых событий по сессиям.
+#[derive(Debug, Default)]
+pub struct EventBus {
+    channels: Mutex<HashMap<String, broadcast::Sender<LiveEvent>>>,
+}
+
+impl EventBus {
+    /// Подписаться на живые события сессии.
+    pub async fn subscribe(&self, session_id: &str) -> broadcast::Receiver<LiveEvent> {
+        let mut channels = self.channels.lock().await;
+        channels
+            .entry(session_id.to_owned())
+            .or_insert_with(|| broadcast::channel(256).0)
+            .subscribe()
+    }
+
+    /// Опубликовать живое событие (если подписчиков нет — событие отбрасывается).
+    pub async fn publish(&self, session_id: &str, event: LiveEvent) {
+        let channels = self.channels.lock().await;
+        if let Some(sender) = channels.get(session_id) {
+            let _ = sender.send(event);
+        }
+    }
+}
+
+/// Ключ идемпотентности: результат первого запроса с таким ключом.
+#[derive(Debug, Clone)]
+pub struct IdempotentTurn {
+    /// Сессия.
+    pub session_id: String,
+    /// Идентификатор хода.
+    pub turn_id: String,
+    /// Когда запомнили (для TTL).
+    pub at: SystemTime,
+}
+
 /// Общее состояние демона.
 pub struct AppState {
     /// Конфигурация.
@@ -102,6 +147,12 @@ pub struct AppState {
     pub sessions: Mutex<HashMap<String, SessionRuntime>>,
     /// Токены отмены текущих ходов.
     pub cancels: Mutex<HashMap<String, CancellationToken>>,
+    /// Шина живых событий (дельты стрима).
+    pub bus: EventBus,
+    /// Слоты одновременных ходов (ADR-0007 §4).
+    pub slots: Arc<Semaphore>,
+    /// Запомненные результаты по `Idempotency-Key`.
+    pub idempotency: Mutex<HashMap<String, IdempotentTurn>>,
 }
 
 impl AppState {
@@ -121,6 +172,9 @@ impl AppState {
             started_at: Instant::now(),
             sessions: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
+            bus: EventBus::default(),
+            slots: Arc::new(Semaphore::new(4)),
+            idempotency: Mutex::new(HashMap::new()),
         }
     }
 

@@ -24,6 +24,6 @@ pub mod error;
 
 pub use client::{
     Accepted, CancelResult, Client, Health, ListQuery, MessagePage, ServerInfo, SessionDetail,
-    SessionList, SessionSummary,
+    SessionList, SessionSummary, StreamEvent,
 };
 pub use error::ClientError;

@@ -48,9 +48,24 @@ async fn call(
     token: Option<&str>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    call_with_headers(app, method, uri, token, body, &[]).await
+}
+
+/// Запрос с дополнительными заголовками.
+async fn call_with_headers(
+    app: Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(token) = token {
         builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
     }
     let request = match body {
         Some(value) => builder
@@ -322,4 +337,127 @@ async fn events_stream_returns_journal_frames() {
         text.contains("turn_started") || text.contains("user_message"),
         "фрейм: {text}"
     );
+}
+
+/// Провайдер с задержкой: нужен, чтобы ход гарантированно шёл в момент второго запроса.
+struct SlowProvider {
+    delay: std::time::Duration,
+}
+
+#[async_trait::async_trait]
+impl dsh_core::LlmProvider for SlowProvider {
+    async fn stream(
+        &self,
+        _request: dsh_core::LlmRequest,
+        sink: &mut dyn dsh_core::LlmSink,
+    ) -> Result<dsh_core::LlmUsage, dsh_core::CoreError> {
+        tokio::time::sleep(self.delay).await;
+        sink.on_event(LlmEvent::TextDelta("медленно".to_owned()))?;
+        sink.on_event(LlmEvent::Done {
+            reason: FinishReason::Stop,
+            usage: LlmUsage::new(1, 1, 2),
+        })?;
+        Ok(LlmUsage::new(1, 1, 2))
+    }
+}
+
+/// Перегрузка слотов: второй одновременный ход получает 429 server_busy.
+#[tokio::test]
+async fn slot_limit_returns_server_busy() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let provider: Arc<dyn dsh_core::LlmProvider> = Arc::new(SlowProvider {
+        delay: std::time::Duration::from_millis(300),
+    });
+    let mut state = AppState::new(
+        test_config(dir.path()),
+        TOKEN.to_owned(),
+        provider,
+        Arc::new(ToolRegistry::new()),
+    );
+    state.slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let router = build_router(Arc::new(state));
+
+    let (_, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    let id = created["id"].as_str().expect("id").to_owned();
+
+    let (first, _) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{id}/messages"),
+        Some(TOKEN),
+        Some(json!({"content": "раз"})),
+    )
+    .await;
+    assert_eq!(first, StatusCode::ACCEPTED);
+
+    // Второй ход в другой сессии при одном слоте — отказ с задержкой.
+    let (_, second_session) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    let second_id = second_session["id"].as_str().expect("id").to_owned();
+    let (second, body) = call(
+        router,
+        "POST",
+        &format!("/v1/sessions/{second_id}/messages"),
+        Some(TOKEN),
+        Some(json!({"content": "два"})),
+    )
+    .await;
+
+    assert_eq!(second, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["code"], "server_busy");
+    assert!(body["extra"]["retry_after_ms"].as_u64().is_some());
+}
+
+/// Идемпотентность: повтор с тем же ключом не создаёт второй ход.
+#[tokio::test]
+async fn idempotency_key_reuses_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![text_step("ответ")]);
+
+    let (_, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    let id = created["id"].as_str().expect("id").to_owned();
+
+    let (status, first) = call_with_headers(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{id}/messages"),
+        Some(TOKEN),
+        Some(json!({"content": "привет"})),
+        &[("idempotency-key", "key-1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+
+    let (status, second) = call_with_headers(
+        router,
+        "POST",
+        &format!("/v1/sessions/{id}/messages"),
+        Some(TOKEN),
+        Some(json!({"content": "привет"})),
+        &[("idempotency-key", "key-1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(second["idempotent"], true);
+    assert_eq!(second["turn_id"], first["turn_id"]);
 }

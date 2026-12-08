@@ -4,7 +4,7 @@
 //! поток событий. Тот же код позже используют веб и десктоп.
 
 use anyhow::{Context, Result};
-use dsh_client::{Client, ClientError};
+use dsh_client::{Client, ClientError, StreamEvent};
 use dsh_core::SessionEvent;
 use futures_util::StreamExt;
 
@@ -53,15 +53,30 @@ pub async fn run_turn(
         }
     }
 
-    let mut stream = Box::pin(client.events(&id, before.last_seq));
+    let mut stream = Box::pin(client.event_stream(&id, before.last_seq));
+    let mut streamed = false;
     while let Some(item) = stream.next().await {
-        let envelope = item.context("ошибка потока событий")?;
+        let event = item.context("ошибка потока событий")?;
+        let envelope = match event {
+            StreamEvent::TextDelta(delta) => {
+                streamed = true;
+                print!("{delta}");
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                continue;
+            }
+            StreamEvent::ReasoningDelta(_) => continue,
+            StreamEvent::Journal(envelope) => envelope,
+        };
         match &envelope.event {
             SessionEvent::AssistantMessage { message, .. } => {
                 let text = message.text();
-                if !text.is_empty() {
-                    println!("{text}");
+                // Если дельты уже напечатаны, не дублируем финальный текст (ADR-0002 §4).
+                if !streamed && !text.is_empty() {
+                    print!("{text}");
                 }
+                println!();
+                streamed = false;
             }
             SessionEvent::ToolResult {
                 call_id, output, ..

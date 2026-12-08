@@ -157,6 +157,28 @@ pub struct CancelResult {
     pub cancelled: bool,
 }
 
+/// Событие потока: запись журнала или живая дельта стрима.
+#[derive(Debug, Clone)]
+pub enum StreamEvent {
+    /// Запись журнала (воспроизводится при реконнекте, имеет `seq`).
+    Journal(SessionEventEnvelope),
+    /// Живой фрагмент текста ответа (в журнал не пишется).
+    TextDelta(String),
+    /// Живой фрагмент рассуждения модели.
+    ReasoningDelta(String),
+}
+
+impl StreamEvent {
+    /// Номер `seq`, если событие из журнала.
+    #[must_use]
+    pub fn seq(&self) -> Option<u64> {
+        match self {
+            Self::Journal(envelope) => Some(envelope.seq),
+            _ => None,
+        }
+    }
+}
+
 /// Клиент API dsh.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -316,15 +338,15 @@ impl Client {
         self.parse(response).await
     }
 
-    /// Поток событий сессии начиная с `since` (включительно после него).
+    /// Поток событий сессии начиная с `since` (после указанного `seq`).
     ///
     /// Поток бесконечный: клиент сам решает, когда прекратить чтение. Реконнект — с `since`
-    /// равным последнему полученному `seq`.
-    pub fn events(
+    /// равным последнему полученному `seq`. В поток попадают и записи журнала, и живые дельты.
+    pub fn event_stream(
         &self,
         id: &str,
         since: u64,
-    ) -> impl futures_util::Stream<Item = Result<SessionEventEnvelope, ClientError>> + '_ {
+    ) -> impl futures_util::Stream<Item = Result<StreamEvent, ClientError>> + '_ {
         let url = self.url(&format!("/v1/sessions/{id}/events?after_seq={since}"));
         let request = self
             .authorized(self.http.get(url))
@@ -346,8 +368,38 @@ impl Client {
                     if data.trim() == "[DONE]" {
                         return;
                     }
+                    if matches!(event.event.as_deref(), Some("text_delta" | "reasoning_delta")) {
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(data)
+                            && let Some(delta) = value.get("delta").and_then(serde_json::Value::as_str)
+                        {
+                            let live = if event.event.as_deref() == Some("text_delta") {
+                                StreamEvent::TextDelta(delta.to_owned())
+                            } else {
+                                StreamEvent::ReasoningDelta(delta.to_owned())
+                            };
+                            yield live;
+                        }
+                        continue;
+                    }
                     let envelope: SessionEventEnvelope = serde_json::from_str(data)
                         .map_err(|error| ClientError::Protocol(format!("событие не разобрано: {error}")))?;
+                    yield StreamEvent::Journal(envelope);
+                }
+            }
+        }
+    }
+
+    /// Поток только записей журнала (без живых дельт).
+    pub fn events(
+        &self,
+        id: &str,
+        since: u64,
+    ) -> impl futures_util::Stream<Item = Result<SessionEventEnvelope, ClientError>> + '_ {
+        let stream = self.event_stream(id, since);
+        async_stream::try_stream! {
+            futures_util::pin_mut!(stream);
+            while let Some(item) = stream.next().await {
+                if let StreamEvent::Journal(envelope) = item? {
                     yield envelope;
                 }
             }
