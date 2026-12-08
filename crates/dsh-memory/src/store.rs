@@ -301,6 +301,88 @@ impl MemoryStore {
         Ok(hits)
     }
 
+    /// Пометить устаревшие записи по TTL (ADR-0003 §4).
+    ///
+    /// Возвращает число записей, переведённых в `stale`. TTL зависит от вида записи:
+    /// решения живут дольше, заметки о коде — меньше.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки SQLite.
+    pub fn expire_by_ttl(&self) -> Result<usize, MemoryError> {
+        let connection = self.lock();
+        let now = now_ms();
+        let mut expired = 0usize;
+        for (kind, ttl_ms) in ttl_table() {
+            expired += connection.execute(
+                "UPDATE entries
+                    SET status = 'stale', stale_reason = 'ttl', updated_at_ms = ?1
+                  WHERE kind = ?2 AND status != 'stale' AND updated_at_ms < ?3",
+                params![now, kind, now - ttl_ms],
+            )?;
+        }
+        Ok(expired)
+    }
+
+    /// Продвинуть подтверждённую запись в общий слой `shared` (ADR-0003 §3).
+    ///
+    /// Разрешено только для `fact`/`decision` в статусе `verified`: в общий слой не попадают
+    /// черновики, документы и код.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError::Invalid`], если запись не подходит; [`MemoryError::NotFound`].
+    pub fn promote_to_shared(&self, id: &str) -> Result<MemoryEntry, MemoryError> {
+        let connection = self.lock();
+        let entry =
+            load_entry(&connection, id)?.ok_or_else(|| MemoryError::NotFound(id.to_owned()))?;
+
+        if entry.namespace == "shared" {
+            return Ok(entry);
+        }
+        if entry.status != EntryStatus::Verified {
+            return Err(MemoryError::Invalid(
+                "в общий слой можно продвигать только подтверждённые записи".to_owned(),
+            ));
+        }
+        if !matches!(entry.kind, EntryKind::Fact | EntryKind::Decision) {
+            return Err(MemoryError::Invalid(
+                "в общий слой попадают только факты и решения".to_owned(),
+            ));
+        }
+
+        let hash = content_hash(&entry.kind, &entry.title, &entry.text);
+        if let Some(existing) = find_by_hash(&connection, "shared", &hash)? {
+            return Ok(existing);
+        }
+
+        let id = format!("mem-{}-{}", now_ms(), random_suffix());
+        connection.execute(
+            "INSERT INTO entries (
+                id, namespace, kind, title, text, status, confidence, class, author,
+                verified_by, verified_at_ms, superseded_by, stale_reason,
+                created_at_ms, updated_at_ms, hash
+             ) VALUES (?1, 'shared', ?2, ?3, ?4, 'verified', ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10, ?10, ?11)",
+            params![
+                id,
+                entry.kind.as_str(),
+                entry.title,
+                entry.text,
+                entry.confidence,
+                entry.class.as_str(),
+                entry.author,
+                entry.verified_by,
+                entry.verified_at_ms,
+                now_ms(),
+                hash,
+            ],
+        )?;
+        for source in &entry.sources {
+            insert_source(&connection, &id, source)?;
+        }
+        load_entry(&connection, &id)?.ok_or_else(|| MemoryError::NotFound(id))
+    }
+
     /// Сводка по записям.
     ///
     /// # Errors
@@ -495,6 +577,18 @@ fn load_entry(connection: &Connection, id: &str) -> Result<Option<MemoryEntry>, 
         hash,
         sources,
     }))
+}
+
+/// Срок жизни записей по видам (в миллисекундах).
+fn ttl_table() -> [(&'static str, i64); 5] {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    [
+        ("decision", 180 * DAY),
+        ("fact", 60 * DAY),
+        ("answer", 30 * DAY),
+        ("code_note", 21 * DAY),
+        ("doc", 21 * DAY),
+    ]
 }
 
 /// Построить FTS-запрос из пользовательского текста: только буквы и цифры, по OR.
@@ -697,5 +791,84 @@ mod tests {
             .expect("поиск");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].entry.namespace, "ws-2");
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::model::{EntryClass, EntryKind, EntrySource, NewEntry};
+
+    fn new_entry_row(namespace: &str, kind: EntryKind, title: &str) -> NewEntry {
+        NewEntry {
+            namespace: namespace.to_owned(),
+            kind,
+            title: title.to_owned(),
+            text: format!("текст {title}"),
+            class: EntryClass::Facts,
+            author: "model".to_owned(),
+            confidence: 0.5,
+            sources: vec![EntrySource::path("docs/a.md")],
+        }
+    }
+
+    #[test]
+    fn expire_by_ttl_marks_old_entries_stale() {
+        let store = MemoryStore::open_in_memory().expect("база");
+        let (entry, _) = store
+            .write(new_entry_row("ws-1", EntryKind::CodeNote, "заметка"))
+            .expect("запись");
+
+        // Свежая запись не истекает.
+        assert_eq!(store.expire_by_ttl().expect("ttl"), 0);
+
+        // Состарим запись на 30 дней (TTL заметки к коду — 21 день).
+        let old = now_ms() - 30 * 24 * 60 * 60 * 1000;
+        store
+            .lock()
+            .execute(
+                "UPDATE entries SET updated_at_ms = ?1 WHERE id = ?2",
+                params![old, entry.id],
+            )
+            .expect("состаривание");
+
+        assert_eq!(store.expire_by_ttl().expect("ttl"), 1);
+        let stored = store.get(&entry.id).expect("чтение").expect("есть");
+        assert_eq!(stored.status, EntryStatus::Stale);
+        assert_eq!(stored.stale_reason.as_deref(), Some("ttl"));
+    }
+
+    #[test]
+    fn promote_moves_verified_fact_to_shared() {
+        let store = MemoryStore::open_in_memory().expect("база");
+        let (entry, _) = store
+            .write(new_entry_row("ws-1", EntryKind::Fact, "факт"))
+            .expect("запись");
+
+        // Черновик продвигать нельзя.
+        assert!(matches!(
+            store.promote_to_shared(&entry.id),
+            Err(MemoryError::Invalid(_))
+        ));
+
+        store.verify(&entry.id, "human:owner").expect("verify");
+        let promoted = store.promote_to_shared(&entry.id).expect("продвижение");
+        assert_eq!(promoted.namespace, "shared");
+        assert_eq!(promoted.status, EntryStatus::Verified);
+        assert_eq!(promoted.verified_by.as_deref(), Some("human:owner"));
+
+        // Повтор не создаёт дубль.
+        let again = store.promote_to_shared(&entry.id).expect("повтор");
+        assert_eq!(again.id, promoted.id);
+
+        // Заметка о коде в общий слой не попадает.
+        let (note, _) = store
+            .write(new_entry_row("ws-1", EntryKind::CodeNote, "заметка"))
+            .expect("запись");
+        store.verify(&note.id, "human:owner").expect("verify");
+        assert!(matches!(
+            store.promote_to_shared(&note.id),
+            Err(MemoryError::Invalid(_))
+        ));
     }
 }

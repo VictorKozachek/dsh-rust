@@ -20,9 +20,11 @@
 #![deny(missing_docs)]
 
 pub mod fs;
+pub mod memory;
 pub mod policy;
 pub mod registry;
 
 pub use fs::{ListDir, ReadFile, WriteFile};
+pub use memory::{MemorySearch, MemoryWrite};
 pub use policy::ToolPolicy;
 pub use registry::ToolRegistry;

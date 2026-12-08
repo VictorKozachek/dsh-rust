@@ -1026,3 +1026,28 @@ fn memory_error(error: dsh_memory::MemoryError) -> ApiError {
         other => internal(other),
     }
 }
+
+/// `POST /v1/memory/maintenance` — применить TTL: старые записи уходят в `stale`.
+pub async fn memory_maintenance(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.memory.clone();
+    let expired = tokio::task::spawn_blocking(move || store.expire_by_ttl())
+        .await
+        .map_err(|error| internal(format!("обслуживание памяти упало: {error}")))?
+        .map_err(memory_error)?;
+    Ok(Json(json!({ "expired": expired })))
+}
+
+/// `POST /v1/memory/entries/{id}/promote` — продвинуть подтверждённую запись в `shared`.
+pub async fn memory_promote(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.memory.clone();
+    let entry = tokio::task::spawn_blocking(move || store.promote_to_shared(&id))
+        .await
+        .map_err(|error| internal(format!("продвижение упало: {error}")))?
+        .map_err(memory_error)?;
+    Ok(Json(json!({ "entry": entry })))
+}

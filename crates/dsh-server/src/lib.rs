@@ -37,7 +37,9 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use dsh_config::Config;
 use dsh_llm::OpenAiCompatProvider;
-use dsh_tools::{ListDir, ReadFile, ToolPolicy, ToolRegistry, WriteFile};
+use dsh_tools::{
+    ListDir, MemorySearch, MemoryWrite, ReadFile, ToolPolicy, ToolRegistry, WriteFile,
+};
 
 use crate::state::AppState;
 
@@ -90,6 +92,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(routes::memory_invalidate),
         )
         .route("/v1/memory/stats", get(routes::memory_stats))
+        .route("/v1/memory/maintenance", post(routes::memory_maintenance))
+        .route(
+            "/v1/memory/entries/{id}/promote",
+            post(routes::memory_promote),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,
@@ -124,20 +131,31 @@ pub async fn serve_with(config: Config, token: String, addr: SocketAddr) -> anyh
         true,
         config.tools.max_output_bytes,
     )?);
+    let memory = AppState::open_memory(&config);
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(ReadFile::new(policy.clone())));
     registry.register(Arc::new(WriteFile::new(policy.clone())));
     registry.register(Arc::new(ListDir::new(policy)));
+    // Инструменты памяти: модель пишет черновики и ищет по подтверждённым записям.
+    registry.register(Arc::new(MemoryWrite::new(memory.clone(), "shared")));
+    registry.register(Arc::new(MemorySearch::new(
+        memory.clone(),
+        vec!["shared".to_owned()],
+    )));
 
-    let state = Arc::new(AppState::new(
+    let state = Arc::new(AppState::with_memory(
         config,
         token,
         Arc::new(provider),
         Arc::new(registry),
+        memory,
     ));
 
-    if let Err(error) = state::seed_role_presets(&state).await {
-        eprintln!("dsh-server: не удалось создать ролевые пресеты: {error}");
+    // TTL: устаревшие записи уходят в stale при старте (и по запросу maintenance).
+    if let Ok(expired) = state.memory.expire_by_ttl()
+        && expired > 0
+    {
+        eprintln!("dsh-server: память: помечено устаревшими {expired} записей по TTL");
     }
 
     let repair = state::repair_all(&state).await?;
