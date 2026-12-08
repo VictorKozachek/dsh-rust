@@ -1,22 +1,29 @@
 //! Интеграционные тесты бинаря `dsh`: реальный процесс, реальные коды выхода.
 //!
 //! Контракт кодов выхода (шапка `src/main.rs`): `0` — успех, `1` — ошибка выполнения,
-//! `2` — не реализовано и ошибки разбора аргументов.
+//! `2` — ошибки разбора аргументов (печатает `clap`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// Запустить собранный бинарь `dsh` с аргументами.
 fn run_dsh(args: &[&str]) -> Output {
+    run_dsh_with_env(args, &[])
+}
+
+/// Запустить бинарь с дополнительными переменными окружения: `(ключ, значение)`.
+fn run_dsh_with_env(args: &[&str], env: &[(&str, &str)]) -> Output {
     let exe = env!("CARGO_BIN_EXE_dsh");
     assert!(
         Path::new(exe).exists(),
         "cargo должен был собрать бинарь: {exe}"
     );
-    Command::new(exe)
-        .args(args)
-        .output()
-        .expect("не удалось запустить бинарь dsh")
+    let mut command = Command::new(exe);
+    command.args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("не удалось запустить бинарь dsh")
 }
 
 fn stderr(output: &Output) -> String {
@@ -25,6 +32,14 @@ fn stderr(output: &Output) -> String {
 
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Временный файл конфигурации с заданным содержимым.
+fn temp_config(body: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, body).expect("файл записывается");
+    (dir, path)
 }
 
 #[test]
@@ -50,18 +65,69 @@ fn help_exits_zero_and_lists_subcommands_and_flags() {
 }
 
 #[test]
-fn config_show_is_not_implemented_with_exit_code_2() {
-    let output = run_dsh(&["config", "show"]);
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "не реализованная команда должна выходить с кодом 2, stderr: {}",
-        stderr(&output)
+fn config_show_prints_effective_config_and_exits_zero() {
+    let (_dir, path) = temp_config("[model]\nname = \"deepseek-reasoner\"\n");
+    let output = run_dsh(&["--config", path.to_str().expect("utf-8"), "config", "show"]);
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("model.name"), "{text}");
+    assert!(text.contains("deepseek-reasoner"), "{text}");
+    assert!(text.contains("paths.data_dir"), "{text}");
+}
+
+#[test]
+fn config_show_json_is_machine_readable_and_masks_key() {
+    let (_dir, path) = temp_config("[tools]\nmax_output_bytes = 4096\n");
+    let output = run_dsh_with_env(
+        &[
+            "--config",
+            path.to_str().expect("utf-8"),
+            "config",
+            "show",
+            "--json",
+        ],
+        &[("DSH_RUST_API_KEY", "sk-0123456789abcdef")],
     );
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+
+    let text = stdout(&output);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).expect("вывод --json — валидный JSON");
+    assert_eq!(parsed["tools"]["max_output_bytes"], 4096);
+    assert_eq!(parsed["llm"]["api_key"], "sk-…cdef");
+    assert!(
+        !text.contains("0123456789"),
+        "ключ не должен попадать в JSON: {text}"
+    );
+}
+
+#[test]
+fn config_show_with_missing_explicit_file_exits_1() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("absent.toml");
+    let output = run_dsh(&[
+        "--config",
+        missing.to_str().expect("utf-8"),
+        "config",
+        "show",
+    ]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
     let err = stderr(&output);
     assert!(
-        err.contains("не реализовано") && err.contains("K-002"),
-        "сообщение должно объяснять причину и карточку: {err}"
+        err.contains("не найден"),
+        "сообщение должно объяснять отсутствие файла: {err}"
+    );
+}
+
+#[test]
+fn invalid_config_exits_1_with_line_number() {
+    let (_dir, path) = temp_config("[model]\nname = \"x\"\nbroken =\n");
+    let output = run_dsh(&["--config", path.to_str().expect("utf-8"), "config", "show"]);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("строка"),
+        "ожидали номер строки в ошибке: {}",
+        stderr(&output)
     );
 }
 
@@ -78,12 +144,14 @@ fn missing_subcommand_exits_with_code_2() {
 
 #[test]
 fn global_flags_are_accepted_before_and_after_subcommand() {
-    // Глобальные флаги не должны ломать разбор и не должны менять код выхода команды.
-    let before = run_dsh(&["--verbose", "--config", "/tmp/dsh.toml", "config", "show"]);
-    assert_eq!(before.status.code(), Some(2));
+    let (_dir, path) = temp_config("");
+    let path = path.to_str().expect("utf-8");
 
-    let after = run_dsh(&["config", "show", "--verbose"]);
-    assert_eq!(after.status.code(), Some(2));
+    let before = run_dsh(&["--verbose", "--config", path, "config", "show"]);
+    assert_eq!(before.status.code(), Some(0), "stderr: {}", stderr(&before));
+
+    let after = run_dsh(&["config", "show", "--verbose", "--config", path]);
+    assert_eq!(after.status.code(), Some(0), "stderr: {}", stderr(&after));
 }
 
 #[test]

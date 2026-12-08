@@ -6,7 +6,6 @@ WIP-лимит: **3** карточки в `in-progress`. Сводку обнов
 
 | ID | Карточка | Веха |
 |---|---|---|
-| K-002 | Конфиг: TOML + env + пути, `dsh config show` — WIP в `task/K-002-config` | M0 |
 | K-003 | LLM-провайдер (SSE) + MockProvider — не начато | M1 |
 | K-004 | Инструменты read_file / write_file / list_dir + path-policy | M1 |
 | K-005 | Агентский цикл с tool-calling + `dsh run` | M1 |
@@ -62,6 +61,7 @@ WIP-лимит: **3** карточки в `in-progress`. Сводку обнов
 | ID | Карточка | Дата | Ветка |
 |---|---|---|---|
 | K-001 | Каркас workspace, контракт ядра (K-001b/c), CI, 74 теста | 2026-12-07 | `task/K-001-workspace-scaffold` |
+| K-002 | Конфиг: TOML + env + пути, маскирование секретов, `dsh config show` | 2026-12-08 | `task/K-002-config` |
 
 ## Блокеры
 

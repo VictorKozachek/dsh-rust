@@ -1,8 +1,8 @@
 ---
 id: K-002
 title: Конфиг: TOML + env + пути, `dsh config show`
-status: in-progress
-owner: worker-config
+status: done
+owner: lead (solo)
 depends: [K-001]
 touches: [crates/dsh-config, crates/dsh-cli]
 ---
@@ -27,3 +27,10 @@ touches: [crates/dsh-config, crates/dsh-cli]
 
 - Креды в файле разрешены, но файл с правами 0600: при загрузке проверить и предупредить, если права шире.
 - Пути: `dirs::config_dir()/dsh-rust`, данные — `dirs::data_dir()/dsh-rust`.
+
+## Итог (2026-12-08)
+Реализовано в `task/K-002-config`: `Config`/`ModelConfig`/`LlmConfig`/`ToolsConfig`/`PathsConfig`,
+загрузка TOML (deny_unknown_fields, точная строка ошибки) + env + дефолты, `DSH_RUST_HOME`,
+абсолютизация путей, маскирование секрета в Debug/Display/Serialize, предупреждение о правах файла,
+`dsh config show [--json]`. Проверки: 110 тестов workspace, clippy `-D warnings`, fmt — зелёные.
+Верификация в соло-режиме — CI + тесты (независимого verifier'а не было).
