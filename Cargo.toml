@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dsh-core", "crates/dsh-config", "crates/dsh-llm", "crates/dsh-tools", "crates/dsh-agent", "crates/dsh-cli"]
+members = ["crates/dsh-core", "crates/dsh-config", "crates/dsh-llm", "crates/dsh-tools", "crates/dsh-agent", "crates/dsh-session", "crates/dsh-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -38,3 +38,8 @@ bytes = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 tracing = "0.1"
 wiremock = "0.6"
+# Журнал сессии (K-006): потоковое чтение, хеши артефактов.
+async-stream = "0.3"
+sha2 = "0.10"
+hex = "0.4"
+time = { version = "0.3", features = ["formatting", "parsing"] }
