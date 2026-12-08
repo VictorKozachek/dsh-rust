@@ -12,6 +12,7 @@ dsh-agent = { path = "../dsh-agent" }
 dsh-config = { path = "../dsh-config" }
 dsh-core = { path = "../dsh-core" }
 dsh-llm = { path = "../dsh-llm" }
+dsh-kanban = { path = "../dsh-kanban" }
 dsh-memory = { path = "../dsh-memory" }
 dsh-preset = { path = "../dsh-preset" }
 dsh-session = { path = "../dsh-session" }

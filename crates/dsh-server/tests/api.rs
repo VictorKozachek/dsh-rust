@@ -911,3 +911,119 @@ async fn memory_promote_and_maintenance() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(maintenance["expired"], 0);
 }
+
+/// Канбан: доска, карточки, WIP-лимит на сервере, правила переходов.
+#[tokio::test]
+async fn kanban_claim_respects_wip_and_rules() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (status, board) = call(
+        router.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": "ws-1", "name": "проект", "wip_limit": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{board}");
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+
+    // Две карточки с критериями приёмки.
+    let mut card_ids = Vec::new();
+    for title in ["первая", "вторая"] {
+        let (status, card) = call(
+            router.clone(),
+            "POST",
+            &format!("/v1/boards/{board_id}/cards"),
+            Some(TOKEN),
+            Some(json!({
+                "title": title,
+                "scope": "crates/api",
+                "role": "worker",
+                "acceptance": ["тест проходит"]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{card}");
+        let id = card["card"]["id"].as_str().expect("id").to_owned();
+        // В ready.
+        let (status, _) = call(
+            router.clone(),
+            "POST",
+            &format!("/v1/cards/{id}/move"),
+            Some(TOKEN),
+            Some(json!({ "to": "ready", "actor": "manager" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        card_ids.push(id);
+    }
+
+    // Первый claim проходит, второй — упирается в WIP.
+    let (status, claimed) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/claim"),
+        Some(TOKEN),
+        Some(json!({ "role": "worker", "owner": "worker-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let claimed_id = claimed["card"]["id"].as_str().expect("id").to_owned();
+
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/claim"),
+        Some(TOKEN),
+        Some(json!({ "role": "worker", "owner": "worker-2" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "wip_limit");
+
+    // На ревью без закрытых критериев можно, но в done — нельзя.
+    let (status, _) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{claimed_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "review", "actor": "worker-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{claimed_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "done", "actor": "reviewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "kanban_rule");
+
+    // Закрываем критерий и завершаем.
+    let (status, _) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{claimed_id}/acceptance/0/complete"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, done) = call(
+        router,
+        "POST",
+        &format!("/v1/cards/{claimed_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "done", "actor": "reviewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["card"]["column"], "done");
+}

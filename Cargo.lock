@@ -468,6 +468,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsh-kanban"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "dsh-llm"
 version = "0.1.0"
 dependencies = [
@@ -525,6 +539,7 @@ dependencies = [
  "dsh-agent",
  "dsh-config",
  "dsh-core",
+ "dsh-kanban",
  "dsh-llm",
  "dsh-memory",
  "dsh-preset",

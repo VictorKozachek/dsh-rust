@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dsh_config::Config;
 use dsh_core::LlmProvider;
+use dsh_kanban::KanbanStore;
 use dsh_memory::MemoryStore;
 use dsh_preset::PresetStore;
 use dsh_tools::ToolRegistry;
@@ -164,6 +165,8 @@ pub struct AppState {
     pub presets: PresetStore,
     /// Память (SQLite + FTS5).
     pub memory: Arc<MemoryStore>,
+    /// Канбан (SQLite с транзакциями).
+    pub kanban: Arc<KanbanStore>,
 }
 
 impl AppState {
@@ -201,6 +204,12 @@ impl AppState {
             slots: Arc::new(Semaphore::new(4)),
             idempotency: Mutex::new(HashMap::new()),
             memory,
+            kanban: Arc::new(
+                KanbanStore::open(&data_dir.join("kanban.db")).unwrap_or_else(|error| {
+                    eprintln!("dsh-server: канбан недоступен, работаю в памяти: {error}");
+                    KanbanStore::open_in_memory().expect("канбан в ОЗУ должен открываться")
+                }),
+            ),
             workspaces: WorkspaceStore::new(data_dir.clone()),
             presets: PresetStore::new(data_dir.join("presets")),
         }
