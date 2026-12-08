@@ -1,4 +1,6 @@
-//! Инкрементальный парсер Server-Sent Events (SSE).
+//! # dsh-sse — инкрементальный парсер Server-Sent Events
+//!
+//! Общий крейт для провайдера LLM и клиента протокола.
 //!
 //! Провайдер получает поток байт, который может быть разрезан в произвольном месте — посреди строки,
 //! посреди UTF-8-символа. Парсер копит незавершённую строку и отдаёт события только целиком,
@@ -6,6 +8,9 @@
 //!
 //! Формат: поля `data`, `event`, `id`, комментарии (`:`), пустая строка — конец события
 //! (спецификация WHATWG HTML, раздел «Server-sent events»).
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 /// Одно завершённое SSE-событие.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,7 +44,7 @@ impl SseEvent {
 /// Разборщик SSE-потока.
 ///
 /// ```
-/// use dsh_llm::sse::SseParser;
+/// use dsh_sse::SseParser;
 ///
 /// let mut parser = SseParser::new();
 /// assert!(parser.push(b"data: {\"a\":1}").is_empty());

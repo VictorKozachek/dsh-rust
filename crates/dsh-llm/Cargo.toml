@@ -9,6 +9,7 @@ description = "Провайдеры LLM для dsh-rust: OpenAI-совмести
 
 [dependencies]
 dsh-core = { path = "../dsh-core" }
+dsh-sse = { path = "../dsh-sse" }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }

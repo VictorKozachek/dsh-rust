@@ -12,9 +12,11 @@ name = "dsh"
 path = "src/main.rs"
 
 [dependencies]
+futures-util = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 dsh-agent = { path = "../dsh-agent" }
+dsh-client = { path = "../dsh-client" }
 dsh-config = { path = "../dsh-config" }
 dsh-core = { path = "../dsh-core" }
 dsh-llm = { path = "../dsh-llm" }

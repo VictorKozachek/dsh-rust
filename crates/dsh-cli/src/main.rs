@@ -5,6 +5,7 @@
 //! различают обычную ошибку выполнения (1), отмену (130) и ошибку разбора аргументов (2, печатает `clap`).
 
 mod journal;
+mod remote;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -49,6 +50,14 @@ struct Cli {
     /// Подробный вывод: источник конфигурации, вызовы инструментов, расход токенов.
     #[arg(long, short = 'v', global = true)]
     verbose: bool,
+
+    /// Работать через демон: базовый URL (например, `http://127.0.0.1:7822`).
+    #[arg(long, global = true, value_name = "URL")]
+    remote: Option<String>,
+
+    /// Токен демона; по умолчанию — из файла `server/token` каталога данных.
+    #[arg(long, global = true, value_name = "TOKEN")]
+    token: Option<String>,
 
     /// Подкоманда.
     #[command(subcommand)]
@@ -134,6 +143,8 @@ async fn run(cli: Cli) -> Result<()> {
     let Cli {
         config,
         verbose,
+        remote,
+        token,
         command,
     } = cli;
 
@@ -158,6 +169,11 @@ async fn run(cli: Cli) -> Result<()> {
             model,
             max_steps,
         } => {
+            if let Some(base) = remote.as_deref() {
+                let loaded = load(&LoadOptions::from_process(config))?;
+                let token = resolve_token(token.as_deref(), &loaded.config)?;
+                return remote::run_turn(base, &token, None, &prompt, verbose).await;
+            }
             let loaded = load(&LoadOptions::from_process(config))?;
             print_warnings(&loaded);
             if verbose {
@@ -176,6 +192,11 @@ async fn run(cli: Cli) -> Result<()> {
             model,
             max_steps,
         } => {
+            if let Some(base) = remote.as_deref() {
+                let loaded = load(&LoadOptions::from_process(config))?;
+                let token = resolve_token(token.as_deref(), &loaded.config)?;
+                return remote::run_turn(base, &token, Some(&id), &prompt, verbose).await;
+            }
             let loaded = load(&LoadOptions::from_process(config))?;
             print_warnings(&loaded);
             if verbose {
@@ -190,6 +211,10 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Sessions { json } => {
             let loaded = load(&LoadOptions::from_process(config))?;
             print_warnings(&loaded);
+            if let Some(base) = remote.as_deref() {
+                let token = resolve_token(token.as_deref(), &loaded.config)?;
+                return remote::list_sessions(base, &token, json).await;
+            }
             list_sessions(&loaded.config, json).await
         }
     }
@@ -423,6 +448,22 @@ async fn list_sessions(config: &Config, json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Найти токен демона: явный флаг или файл `server/token`.
+fn resolve_token(explicit: Option<&str>, config: &Config) -> Result<String> {
+    if let Some(token) = explicit {
+        return Ok(token.to_owned());
+    }
+    let path = config.paths.server_dir.join("token");
+    std::fs::read_to_string(&path)
+        .map(|token| token.trim().to_owned())
+        .with_context(|| {
+            format!(
+                "токен не задан: укажите --token или положите его в {}",
+                path.display()
+            )
+        })
 }
 
 /// Новый идентификатор сессии: время + pid (монотонность на одной машине).

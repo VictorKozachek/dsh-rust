@@ -24,9 +24,8 @@
 pub mod assembler;
 pub mod mock;
 pub mod provider;
-pub mod sse;
 
 pub use assembler::ToolCallAccumulator;
+pub use dsh_sse::{SseEvent, SseParser};
 pub use mock::MockProvider;
 pub use provider::{DEFAULT_TIMEOUT_SECS, OpenAiCompatConfig, OpenAiCompatProvider};
-pub use sse::{SseEvent, SseParser};
