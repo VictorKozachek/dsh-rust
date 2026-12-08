@@ -4,15 +4,24 @@
 //! (`--config`, `--verbose`) и подкоманды. Ошибки собираются через `anyhow`, коды выхода
 //! различают обычную ошибку выполнения (1) и ошибку разбора аргументов (2, печатает `clap`).
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use dsh_agent::{Agent, AgentConfig, AgentEvent, AgentSink};
 use dsh_config::{Config, LoadOptions, LoadedConfig, load};
+use dsh_core::{CoreError, LlmProvider};
+use dsh_llm::OpenAiCompatProvider;
+use dsh_tools::{ListDir, ReadFile, ToolPolicy, ToolRegistry, WriteFile};
 
 /// Код выхода для ошибки выполнения.
 const EXIT_FAILURE: u8 = 1;
+
+/// Код выхода при отмене (Ctrl-C), как принято для CLI.
+const EXIT_CANCELLED: u8 = 130;
 
 /// Глобальные опции и подкоманда CLI `dsh`.
 #[derive(Debug, Parser)]
@@ -49,6 +58,19 @@ enum Command {
         #[command(subcommand)]
         action: ConfigCommand,
     },
+    /// Выполнить один ход агента по текстовому запросу.
+    Run {
+        /// Запрос пользователя.
+        prompt: String,
+
+        /// Модель; по умолчанию — из конфигурации.
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+
+        /// Предел шагов агента.
+        #[arg(long, value_name = "N", default_value_t = dsh_agent::DEFAULT_MAX_STEPS)]
+        max_steps: u32,
+    },
 }
 
 /// Действия подкоманды `dsh config`.
@@ -62,12 +84,25 @@ enum ConfigCommand {
     },
 }
 
+/// Отменяемая ошибка: отличаем Ctrl-C/отмену от обычного сбоя (код 130 против 1).
+#[derive(Debug)]
+struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ход отменён")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
 /// Выполнить разобранную команду.
 ///
 /// # Errors
 ///
-/// Возвращает ошибку, если конфигурация не читается или не проходит валидацию.
-fn run(cli: Cli) -> Result<()> {
+/// Возвращает ошибку, если конфигурация не читается, провайдер недоступен
+/// или ход агента завершился ошибкой.
+async fn run(cli: Cli) -> Result<()> {
     let Cli {
         config,
         verbose,
@@ -93,6 +128,119 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Run {
+            prompt,
+            model,
+            max_steps,
+        } => run_agent(config, verbose, prompt, model, max_steps).await,
+    }
+}
+
+/// Выполнить ход агента и напечатать ответ в stdout.
+async fn run_agent(
+    config_path: Option<PathBuf>,
+    verbose: bool,
+    prompt: String,
+    model: Option<String>,
+    max_steps: u32,
+) -> Result<()> {
+    let loaded = dsh_config::load(&LoadOptions::from_process(config_path))?;
+    print_warnings(&loaded);
+    let config = loaded.config;
+
+    let api_key = config.llm.api_key.expose().to_owned();
+    if api_key.is_empty() {
+        anyhow::bail!(
+            "не задан ключ API: укажите `llm.api_key` в конфигурации или переменную окружения \n             DSH_RUST_API_KEY (значение в лог не выводится)"
+        );
+    }
+
+    let model_name = model.unwrap_or_else(|| config.model.name.clone());
+    let provider = OpenAiCompatProvider::new(dsh_llm::OpenAiCompatConfig::new(
+        config.llm.base_url.clone(),
+        api_key,
+        model_name.clone(),
+    ))
+    .context("не удалось создать провайдера")?;
+
+    let policy = Arc::new(
+        ToolPolicy::with_options(
+            config.tools.workspace.clone(),
+            true,
+            config.tools.max_output_bytes,
+        )
+        .context("не удалось создать политику инструментов")?,
+    );
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(ReadFile::new(policy.clone())));
+    registry.register(Arc::new(WriteFile::new(policy.clone())));
+    registry.register(Arc::new(ListDir::new(policy)));
+
+    let mut agent_config = AgentConfig::new(model_name).with_max_steps(max_steps);
+    agent_config.temperature = Some(config.model.temperature);
+    agent_config.max_tokens = Some(config.model.max_tokens);
+
+    let provider: Arc<dyn LlmProvider> = Arc::new(provider);
+    let agent = Agent::new(
+        provider,
+        Arc::new(registry),
+        config.tools.workspace.clone(),
+        agent_config,
+    );
+
+    let mut messages = vec![dsh_core::Message::user(prompt)];
+    let mut sink = StdoutSink { verbose };
+
+    let outcome = agent
+        .run(&mut messages, &mut sink)
+        .await
+        .map_err(|error| match error {
+            CoreError::Cancelled => Cancelled.into(),
+            other => anyhow::anyhow!(other),
+        })?;
+
+    println!();
+    if verbose {
+        eprintln!(
+            "dsh: шагов {}, токенов {}",
+            outcome.steps, outcome.usage.total_tokens
+        );
+    }
+    Ok(())
+}
+
+/// Приёмник событий агента: текст — в stdout, служебное — в stderr.
+struct StdoutSink {
+    verbose: bool,
+}
+
+impl AgentSink for StdoutSink {
+    fn on_event(&mut self, event: AgentEvent) -> Result<(), CoreError> {
+        match event {
+            AgentEvent::TextDelta(text) => {
+                print!("{text}");
+                std::io::stdout().flush().map_err(|error| {
+                    CoreError::Provider(format!("не удалось вывести текст: {error}"))
+                })?;
+            }
+            AgentEvent::ToolCallStarted { name, arguments } if self.verbose => {
+                eprintln!("\n→ {name} {arguments}");
+            }
+            AgentEvent::ToolCallFinished { name, output } if self.verbose => {
+                let status = if output.is_error {
+                    "ошибка"
+                } else {
+                    "готово"
+                };
+                eprintln!("← {name}: {status}");
+            }
+            AgentEvent::ReasoningDelta(_)
+            | AgentEvent::StepStarted { .. }
+            | AgentEvent::TurnFinished { .. }
+            | AgentEvent::ToolCallStarted { .. }
+            | AgentEvent::ToolCallFinished { .. } => {}
+        }
+        Ok(())
     }
 }
 
@@ -147,9 +295,24 @@ fn main() -> ExitCode {
     // `arg_required_else_help` печатает help и выходит с кодом 2, если подкоманда не указана.
     let cli = Cli::parse();
 
-    match run(cli) {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("dsh: не удалось создать runtime: {error}");
+            return ExitCode::from(EXIT_FAILURE);
+        }
+    };
+
+    match runtime.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            if err.downcast_ref::<Cancelled>().is_some() {
+                eprintln!("dsh: {err}");
+                return ExitCode::from(EXIT_CANCELLED);
+            }
             eprintln!("dsh: {err:#}");
             ExitCode::from(EXIT_FAILURE)
         }
@@ -184,6 +347,24 @@ mod tests {
             help.contains("config"),
             "в help нет подкоманды config: {help}"
         );
+    }
+
+    #[test]
+    fn run_subcommand_parses_prompt_and_options() {
+        let cli = Cli::try_parse_from(["dsh", "run", "привет", "--model", "m", "--max-steps", "5"])
+            .expect("аргументы валидны");
+        match cli.command {
+            Command::Run {
+                prompt,
+                model,
+                max_steps,
+            } => {
+                assert_eq!(prompt, "привет");
+                assert_eq!(model.as_deref(), Some("m"));
+                assert_eq!(max_steps, 5);
+            }
+            _ => panic!("ожидали команду run"),
+        }
     }
 
     #[test]

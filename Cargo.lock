@@ -263,14 +263,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsh-agent"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dsh-core",
+ "dsh-llm",
+ "dsh-tools",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "dsh-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "dsh-agent",
  "dsh-config",
+ "dsh-core",
+ "dsh-llm",
+ "dsh-tools",
  "serde_json",
  "tempfile",
+ "tokio",
+ "wiremock",
 ]
 
 [[package]]

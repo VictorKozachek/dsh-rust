@@ -160,3 +160,69 @@ fn unknown_subcommand_exits_with_code_2() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!stderr(&output).is_empty());
 }
+
+#[test]
+fn run_without_api_key_exits_1_and_explains() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let empty = dir.path().join("empty.toml");
+    std::fs::write(&empty, "").expect("файл");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dsh"))
+        .args(["--config", empty.to_str().expect("utf-8"), "run", "привет"])
+        .env_remove("DSH_RUST_API_KEY")
+        .env("DSH_RUST_HOME", dir.path().join("home"))
+        .output()
+        .expect("запуск бинаря");
+
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(err.contains("ключ API"), "{err}");
+    assert!(err.contains("DSH_RUST_API_KEY"), "{err}");
+}
+
+/// Сквозной сценарий: CLI → провайдер → SSE-поток → stdout.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_streams_model_answer_to_stdout() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Демо \"}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"работает\"},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = format!(
+        "[llm]\nbase_url = \"{}\"\napi_key = \"test-key\"\n\n[tools]\nworkspace = \"{}\"\n",
+        server.uri(),
+        dir.path().display()
+    );
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(&config_path, config).expect("конфиг");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dsh"))
+        .args([
+            "--config",
+            config_path.to_str().expect("utf-8"),
+            "run",
+            "покажи демо",
+        ])
+        .env("DSH_RUST_HOME", dir.path().join("home"))
+        .output()
+        .expect("запуск бинаря");
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Демо работает"),
+        "stdout: {}",
+        stdout(&output)
+    );
+}
