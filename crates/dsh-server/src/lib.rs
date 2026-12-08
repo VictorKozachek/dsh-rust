@@ -132,6 +132,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/v1/capabilities/{id}",
             axum::routing::delete(routes::revoke_capability),
         )
+        .route(
+            "/v1/goals",
+            get(routes::list_goals).post(routes::create_goal),
+        )
+        .route("/v1/goals/{id}", get(routes::get_goal))
+        .route("/v1/goals/{id}/versions", post(routes::revise_goal))
+        .route("/v1/goals/{id}/approve", post(routes::approve_goal))
+        .route("/v1/goals/{id}/start", post(routes::start_goal))
+        .route("/v1/goals/{id}/pause", post(routes::pause_goal))
+        .route("/v1/goals/{id}/complete", post(routes::complete_goal))
+        .route("/v1/goals/{id}/plan", post(routes::set_goal_plan))
+        .route(
+            "/v1/goals/{id}/plan/{position}/complete",
+            post(routes::complete_goal_step),
+        )
         .route("/v1/sre/status", get(routes::sre_status))
         .route("/v1/incidents", get(routes::list_incidents))
         .route("/v1/incidents/{id}/ack", post(routes::ack_incident))

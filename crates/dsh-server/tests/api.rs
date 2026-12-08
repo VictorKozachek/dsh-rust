@@ -1881,3 +1881,125 @@ async fn incidents_lifecycle_through_api() {
     );
     assert!(status_json["metrics"]["cpu_cores"].as_u64().unwrap_or(0) >= 1);
 }
+
+/// Цели: версия, утверждение, «ПОЕХАЛИ», план.
+#[tokio::test]
+async fn goal_lifecycle_and_plan() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (status, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/goals",
+        Some(TOKEN),
+        Some(json!({
+            "workspace_id": "ws-1",
+            "title": "FSD",
+            "objective": "сервис ведёт работу сам",
+            "author": "human"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let goal_id = created["goal"]["id"].as_str().expect("id").to_owned();
+    assert_eq!(created["goal"]["status"], "draft");
+
+    // Старт без утверждения запрещён.
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/start"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "goal_rule");
+
+    // Правка создаёт версию 2, утверждённой остаётся 1.
+    let (status, revised) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/versions"),
+        Some(TOKEN),
+        Some(json!({ "objective": "уточнённая формулировка", "note": "уточнили" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{revised}");
+    assert_eq!(
+        revised["goal"]["versions"]
+            .as_array()
+            .expect("версии")
+            .len(),
+        2
+    );
+
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/approve"),
+        Some(TOKEN),
+        Some(json!({ "version": 2 })),
+    )
+    .await;
+
+    let (status, started) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/start"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["goal"]["status"], "started");
+    assert_eq!(started["goal"]["approved_version"], 2);
+
+    // План и отметка шага.
+    let (_, planned) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/plan"),
+        Some(TOKEN),
+        Some(json!({ "steps": [
+            { "title": "Спроектировать", "role": "architect" },
+            { "title": "Реализовать", "role": "worker" }
+        ]})),
+    )
+    .await;
+    assert_eq!(planned["goal"]["plan"].as_array().expect("план").len(), 2);
+
+    let (status, step) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/plan/0/complete"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{step}");
+    assert_eq!(step["goal"]["plan"][0]["done"], true);
+
+    // Завершение.
+    let (status, done) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/complete"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["goal"]["status"], "done");
+
+    let (_, list) = call(
+        router,
+        "GET",
+        "/v1/goals?workspace_id=ws-1",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(list["count"], 1);
+}
