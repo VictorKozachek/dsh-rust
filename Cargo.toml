@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dsh-core", "crates/dsh-config", "crates/dsh-cli"]
+members = ["crates/dsh-core", "crates/dsh-config", "crates/dsh-llm", "crates/dsh-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -31,3 +31,10 @@ tokio-util = "0.7"
 tempfile = "3"
 toml = "1"
 dirs = "7"
+# LLM-провайдер (K-003) и его тесты.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tracing = "0.1"
+wiremock = "0.6"
