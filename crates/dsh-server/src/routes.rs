@@ -2311,27 +2311,15 @@ fn goal_error(error: dsh_goal::GoalError) -> ApiError {
 /// Запрос импорта карточек из файловой доски.
 #[derive(Debug, Deserialize)]
 pub struct ImportCardsRequest {
-    /// Путь к каталогу карточек (например `<воркспейс>/.kanban`).
+    /// Путь к каталогу `.kanban` (или к самому каталогу карточек).
     pub path: String,
-}
-
-/// Результат импорта.
-#[derive(Debug, Default, Serialize)]
-pub struct ImportOutcome {
-    /// Сколько карточек создано.
-    pub imported: usize,
-    /// Сколько уже были (дедуп по внешнему id).
-    pub skipped: usize,
-    /// Сколько файлов не разобрано.
-    pub failed: usize,
-    /// Имена файлов с ошибками.
-    pub failed_files: Vec<String>,
 }
 
 /// `POST /v1/boards/{id}/import` — импортировать карточки из `.kanban/tasks|cards/*.md`.
 ///
-/// Понимает формат плагина `dsh-kanban` (`tasks/NNN.md`) и формат этого репозитория (`cards/K-XXX-*.md`):
-/// frontmatter `id/title/status/owner/role/branch`, тело — описание, чек-лист — критерии приёмки.
+/// Понимает формат плагина `dsh-kanban` (`tasks/NNN.md`) и формат этого репозитория
+/// (`cards/K-XXX-*.md`): frontmatter `id/title/status/owner/role/spec/tokens/branch/worktree/updated/note`,
+/// тело — описание, чек-лист — критерии приёмки. Идемпотентно по `external_id`: изменившиеся обновляются.
 pub async fn import_cards(
     State(state): State<Arc<AppState>>,
     Path(board_id): Path<String>,
@@ -2346,205 +2334,21 @@ pub async fn import_cards(
         ));
     }
 
-    let mut outcome = ImportOutcome::default();
-    let mut files: Vec<std::path::PathBuf> = Vec::new();
-    for sub in ["tasks", "cards", ""] {
-        let dir = if sub.is_empty() {
-            root.clone()
-        } else {
-            root.join(sub)
-        };
-        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
-            continue;
-        };
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let path = entry.path();
-            if path.extension().and_then(|value| value.to_str()) == Some("md") {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-
-    let store = state.kanban.clone();
-    for file in files {
-        let Ok(text) = tokio::fs::read_to_string(&file).await else {
-            outcome.failed += 1;
-            outcome.failed_files.push(file.display().to_string());
-            continue;
-        };
-        let from_subdir = file
-            .parent()
-            .and_then(|parent| parent.file_name())
-            .and_then(|name| name.to_str())
-            .map(|name| name == "tasks" || name == "cards")
-            .unwrap_or(false);
-        // Файлы вроде README/REVIEW в корне воркспейса — не карточки: молча пропускаем.
-        if !from_subdir && !text.trim_start().starts_with("---") {
-            continue;
-        }
-        let Some(parsed) = parse_card_file(&file, &text, from_subdir) else {
-            outcome.failed += 1;
-            outcome.failed_files.push(file.display().to_string());
-            continue;
-        };
-        let store = store.clone();
-        let board = board_id.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            store.import_card(
-                &board,
-                dsh_kanban::ImportCard {
-                    external_id: &parsed.external_id,
-                    title: &parsed.title,
-                    description: &parsed.description,
-                    role: parsed.role.as_deref(),
-                    column: parsed.column,
-                    acceptance: &parsed.acceptance,
-                    owner: parsed.owner.as_deref(),
-                    branch: parsed.branch.as_deref(),
-                    worktree: parsed.worktree.as_deref(),
-                    spec: parsed.spec.as_deref(),
-                    note: parsed.note.as_deref(),
-                    tokens: parsed.tokens,
-                },
-            )
-        })
-        .await
-        .map_err(|error| internal(format!("импорт карточки упал: {error}")))?;
-
-        match result {
-            Ok((_, true)) => outcome.imported += 1,
-            Ok((_, false)) => outcome.skipped += 1,
-            Err(_) => {
-                outcome.failed += 1;
-                outcome.failed_files.push(file.display().to_string());
-            }
-        }
-    }
-
+    let mut report = crate::kanban_sync::SyncReport::default();
+    crate::kanban_sync::sync_directory(&state.kanban, &board_id, &root, &mut report).await;
     Ok(Json(json!({
-        "imported": outcome.imported,
-        "skipped": outcome.skipped,
-        "failed": outcome.failed,
-        "failed_files": outcome.failed_files,
+        "imported": report.imported,
+        "updated": report.updated,
+        "skipped": report.unchanged,
+        "failed": report.failed,
+        "failed_files": report.failed_files,
     })))
 }
 
-/// Разобранная файловая карточка.
-struct ParsedCard {
-    external_id: String,
-    title: String,
-    description: String,
-    role: Option<String>,
-    column: dsh_kanban::Column,
-    acceptance: Vec<String>,
-    owner: Option<String>,
-    branch: Option<String>,
-    worktree: Option<String>,
-    spec: Option<String>,
-    note: Option<String>,
-    tokens: i64,
-}
-
-/// Разобрать markdown-карточку: frontmatter + тело.
-fn parse_card_file(path: &std::path::Path, text: &str, from_card_dir: bool) -> Option<ParsedCard> {
-    let text = text.replace("\r\n", "\n");
-    let mut lines = text.lines().peekable();
-    let mut fields: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut has_frontmatter = false;
-
-    if lines.peek().map(|line| line.trim()) == Some("---") {
-        has_frontmatter = true;
-        lines.next();
-        for line in lines.by_ref() {
-            let line = line.trim();
-            if line == "---" {
-                break;
-            }
-            if let Some((key, value)) = line.split_once(':') {
-                fields.insert(
-                    key.trim().to_lowercase(),
-                    value.trim().trim_matches('"').to_owned(),
-                );
-            }
-        }
-    }
-    let body: Vec<&str> = lines.collect();
-    // Файл из корня воркспейса (README, REVIEW, KANBAN) — не карточка, если нет frontmatter.
-    if !from_card_dir && !has_frontmatter {
-        return None;
-    }
-
-    let stem = path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default();
-    let external_id = fields
-        .get("id")
-        .cloned()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| stem.to_owned());
-    let title = fields
-        .get("title")
-        .cloned()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| stem.to_owned());
-
-    let status = fields
-        .get("status")
-        .map(String::as_str)
-        .unwrap_or("backlog");
-    let column = dsh_kanban::Column::parse(status).unwrap_or(dsh_kanban::Column::Backlog);
-    let role = fields
-        .get("role")
-        .cloned()
-        .filter(|value| !value.is_empty());
-
-    // Критерии приёмки — пункты чек-листа `- [ ]` / `- [x]` в теле.
-    let mut acceptance = Vec::new();
-    let mut description_lines = Vec::new();
-    for line in body {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("- [ ]")
-            || trimmed.starts_with("- [x]")
-            || trimmed.starts_with("- [X]")
-        {
-            let text = trimmed
-                .trim_start_matches("- [ ]")
-                .trim_start_matches("- [x]")
-                .trim_start_matches("- [X]")
-                .trim()
-                .to_owned();
-            if !text.is_empty() {
-                acceptance.push(text);
-            }
-            continue;
-        }
-        description_lines.push(line);
-    }
-
-    let title = format!("#{external_id} {title}");
-    let field = |key: &str| {
-        fields
-            .get(key)
-            .cloned()
-            .filter(|value| !value.trim().is_empty() && value != "null")
-    };
-    let tokens = field("tokens")
-        .and_then(|value| value.parse::<i64>().ok())
-        .unwrap_or(0);
-    Some(ParsedCard {
-        external_id,
-        title,
-        description: description_lines.join("\n").trim().to_owned(),
-        role,
-        column,
-        acceptance,
-        owner: field("owner"),
-        branch: field("branch"),
-        worktree: field("worktree"),
-        spec: field("spec"),
-        note: field("note"),
-        tokens,
-    })
+/// `POST /v1/sync` — принудительная автосинхронизация досок из `.kanban`.
+pub async fn sync_now(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let report = crate::kanban_sync::sync_all(&state)
+        .await
+        .map_err(|error| internal(format!("синхронизация упала: {error}")))?;
+    Ok(Json(json!(report)))
 }

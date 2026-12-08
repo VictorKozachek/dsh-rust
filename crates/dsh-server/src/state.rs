@@ -266,6 +266,8 @@ pub struct AppState {
     pub sre: Arc<Sre>,
     /// Цели с версиями и планом.
     pub goals: Arc<GoalStore>,
+    /// Корни для автосинхронизации досок (`DSH_PROJECTS_ROOT` или `$HOME/projects`).
+    pub sync_roots: Vec<PathBuf>,
 }
 
 impl AppState {
@@ -305,6 +307,7 @@ impl AppState {
             memory,
             capabilities: Capabilities::default(),
             sre: Arc::new(Sre::new(dsh_sre::Thresholds::default())),
+            sync_roots: Self::default_sync_roots(),
             goals: Arc::new(
                 GoalStore::open(&data_dir.join("goals.db")).unwrap_or_else(|error| {
                     eprintln!("dsh-server: цели недоступны, работаю в памяти: {error}");
@@ -426,6 +429,34 @@ impl AppState {
             .read_meta()
             .await
             .ok()
+    }
+
+    /// Корни, под которыми ищем проекты с досками `.kanban`.
+    ///
+    /// `DSH_PROJECTS_ROOT` — список через `:`; по умолчанию `$HOME/projects`, если он есть.
+    #[must_use]
+    pub fn sync_roots(&self) -> Vec<PathBuf> {
+        self.sync_roots.clone()
+    }
+
+    /// Значение корней по умолчанию.
+    #[must_use]
+    pub fn default_sync_roots() -> Vec<PathBuf> {
+        if let Ok(value) = std::env::var("DSH_PROJECTS_ROOT") {
+            let roots: Vec<PathBuf> = value
+                .split(':')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            if !roots.is_empty() {
+                return roots;
+            }
+        }
+        match dirs::home_dir().map(|home| home.join("projects")) {
+            Some(path) if path.is_dir() => vec![path],
+            _ => Vec::new(),
+        }
     }
 
     /// Текущее состояние сессии.

@@ -2275,3 +2275,62 @@ note: "Тестирование пройдено, 422 ok, 0 провалов."
     );
     assert_eq!(card["acceptance"].as_array().expect("критерии").len(), 2);
 }
+
+/// Автосинхронизация: проекты с .kanban находятся сами, доски создаются, карточки переезжают при изменении файла.
+#[tokio::test]
+async fn autosync_discovers_projects_and_follows_file_changes() {
+    let projects = tempfile::tempdir().expect("projects root");
+    let alpha = projects.path().join("alpha");
+    let beta = projects.path().join("beta");
+    for dir in [alpha.join(".kanban/tasks"), beta.join(".kanban/tasks")] {
+        std::fs::create_dir_all(&dir).expect("каталог");
+    }
+    std::fs::write(
+        alpha.join(".kanban/tasks/001.md"),
+        "---\nid: 001\ntitle: Первая\nstatus: todo\nrole: worker\nupdated: 2026-01-01T00:00:00Z\n---\n\n- [ ] тест\n",
+    )
+    .expect("карточка");
+    std::fs::write(
+        beta.join(".kanban/tasks/001.md"),
+        "---\nid: 001\ntitle: Другая первая\nstatus: merged\nupdated: 2026-01-02T00:00:00Z\n---\n",
+    )
+    .expect("карточка");
+    // README в корне проекта не должен становиться карточкой.
+    std::fs::write(alpha.join("README.md"), "# alpha\n").expect("readme");
+
+    let dir = tempfile::tempdir().expect("data");
+    let mut app_state = AppState::new(
+        test_config(dir.path()),
+        TOKEN.to_owned(),
+        Arc::new(MockProvider::new(vec![])),
+        Arc::new(ToolRegistry::new()),
+    );
+    app_state.sync_roots = vec![projects.path().to_path_buf()];
+    let state = Arc::new(app_state);
+    let router = build_router(state);
+
+    let (status, first) = call(router.clone(), "POST", "/v1/sync", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["projects"], 2, "{first}");
+    assert_eq!(first["boards_created"], 2);
+    assert_eq!(first["imported"], 2);
+    assert_eq!(first["failed"], 0);
+
+    // Повторный проход ничего не меняет.
+    let (_, second) = call(router.clone(), "POST", "/v1/sync", Some(TOKEN), None).await;
+    assert_eq!(second["imported"], 0, "{second}");
+    assert_eq!(second["updated"], 0);
+
+    // Файл изменился: карточка переезжает в другую колонку.
+    std::fs::write(
+        alpha.join(".kanban/tasks/001.md"),
+        "---\nid: 001\ntitle: Первая\nstatus: in-review\nrole: worker\nupdated: 2026-01-03T00:00:00Z\nnote: готово к ревью\n---\n\n- [x] тест\n",
+    )
+    .expect("правка");
+    let (_, third) = call(router.clone(), "POST", "/v1/sync", Some(TOKEN), None).await;
+    assert_eq!(third["updated"], 1, "{third}");
+
+    let (_, boards) = call(router, "GET", "/v1/boards", Some(TOKEN), None).await;
+    let boards = boards["boards"].as_array().expect("доски");
+    assert_eq!(boards.len(), 2, "по доске на проект: {boards:?}");
+}

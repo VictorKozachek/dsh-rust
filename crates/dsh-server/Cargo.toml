@@ -22,6 +22,7 @@ reqwest = { workspace = true }
 dsh-preset = { path = "../dsh-preset" }
 dsh-session = { path = "../dsh-session" }
 dsh-workspace = { path = "../dsh-workspace" }
+dirs = { workspace = true }
 dsh-tools = { path = "../dsh-tools" }
 anyhow = { workspace = true }
 async-stream = { workspace = true }

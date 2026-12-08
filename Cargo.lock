@@ -576,6 +576,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "dirs",
  "dsh-agent",
  "dsh-channel",
  "dsh-config",
