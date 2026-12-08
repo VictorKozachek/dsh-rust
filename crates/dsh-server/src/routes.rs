@@ -831,3 +831,198 @@ fn preset_error(error: dsh_preset::PresetError) -> ApiError {
         other => internal(other),
     }
 }
+
+/// Запрос поиска по памяти.
+#[derive(Debug, Deserialize)]
+pub struct MemorySearchRequest {
+    /// Текст запроса.
+    pub query: String,
+    /// Пространства имён.
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+    /// Виды записей.
+    #[serde(default)]
+    pub kinds: Vec<dsh_memory::EntryKind>,
+    /// Сколько результатов.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Включать черновики.
+    #[serde(default)]
+    pub include_drafts: bool,
+}
+
+/// `POST /v1/memory/search` — поиск по памяти.
+pub async fn memory_search(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<MemorySearchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.memory.clone();
+    let query = dsh_memory::SearchQuery {
+        query: request.query,
+        namespaces: request.namespaces,
+        kinds: request.kinds,
+        limit: request.limit.unwrap_or(10),
+        include_drafts: request.include_drafts,
+    };
+    let hits = tokio::task::spawn_blocking(move || store.search(&query))
+        .await
+        .map_err(|error| internal(format!("поиск упал: {error}")))?
+        .map_err(memory_error)?;
+
+    let items: Vec<Value> = hits
+        .into_iter()
+        .enumerate()
+        .map(|(rank, hit)| {
+            json!({
+                "id": hit.entry.id,
+                "title": hit.entry.title,
+                "snippet": hit.snippet,
+                "score": hit.score,
+                "rank": rank + 1,
+                "kind": hit.entry.kind,
+                "status": hit.entry.status,
+                "namespace": hit.entry.namespace,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items, "count": items.len() })))
+}
+
+/// Запрос записи в память.
+#[derive(Debug, Deserialize)]
+pub struct MemoryWriteRequest {
+    /// Пространство имён (по умолчанию `shared`).
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Вид записи.
+    pub kind: dsh_memory::EntryKind,
+    /// Заголовок.
+    pub title: String,
+    /// Текст.
+    pub text: String,
+    /// Класс.
+    #[serde(default)]
+    pub class: Option<dsh_memory::EntryClass>,
+    /// Автор (по умолчанию `model`).
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Уверенность.
+    #[serde(default)]
+    pub confidence: Option<f32>,
+    /// Источники.
+    #[serde(default)]
+    pub sources: Vec<dsh_memory::EntrySource>,
+}
+
+/// `POST /v1/memory/entries` — записать в память (всегда черновик).
+pub async fn memory_write(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<MemoryWriteRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let namespace = request.namespace.unwrap_or_else(|| "shared".to_owned());
+    let class = request.class.unwrap_or(match request.kind {
+        dsh_memory::EntryKind::Decision => dsh_memory::EntryClass::Decisions,
+        dsh_memory::EntryKind::CodeNote => dsh_memory::EntryClass::Cards,
+        _ => dsh_memory::EntryClass::Facts,
+    });
+    let entry = dsh_memory::NewEntry {
+        namespace,
+        kind: request.kind,
+        title: request.title,
+        text: request.text,
+        class,
+        author: request.author.unwrap_or_else(|| "model".to_owned()),
+        confidence: request.confidence.unwrap_or(0.5),
+        sources: request.sources,
+    };
+    let store = state.memory.clone();
+    let (stored, created) = tokio::task::spawn_blocking(move || store.write(entry))
+        .await
+        .map_err(|error| internal(format!("запись упала: {error}")))?
+        .map_err(memory_error)?;
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(json!({ "created": created, "entry": stored })),
+    ))
+}
+
+/// `GET /v1/memory/entries/{id}` — запись по идентификатору.
+pub async fn memory_get(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.memory.clone();
+    let entry = tokio::task::spawn_blocking(move || store.get(&id))
+        .await
+        .map_err(|error| internal(format!("чтение упало: {error}")))?
+        .map_err(memory_error)?
+        .ok_or_else(|| ApiError::not_found("запись памяти не найдена".to_owned()))?;
+    Ok(Json(json!({ "entry": entry })))
+}
+
+/// Запрос верификации.
+#[derive(Debug, Deserialize)]
+pub struct VerifyRequest {
+    /// Кто верифицирует: `human`, `reviewer:*`, `verifier:*`, `tester:*`.
+    pub verified_by: String,
+}
+
+/// `POST /v1/memory/entries/{id}/verify` — подтвердить запись.
+pub async fn memory_verify(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<VerifyRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.memory.clone();
+    let entry = tokio::task::spawn_blocking(move || store.verify(&id, &request.verified_by))
+        .await
+        .map_err(|error| internal(format!("верификация упала: {error}")))?
+        .map_err(memory_error)?;
+    Ok(Json(json!({ "entry": entry })))
+}
+
+/// Запрос инвалидации.
+#[derive(Debug, Deserialize)]
+pub struct InvalidateRequest {
+    /// Причина устаревания.
+    pub reason: String,
+}
+
+/// `POST /v1/memory/entries/{id}/invalidate` — пометить запись устаревшей.
+pub async fn memory_invalidate(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<InvalidateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.memory.clone();
+    let entry = tokio::task::spawn_blocking(move || store.invalidate(&id, &request.reason))
+        .await
+        .map_err(|error| internal(format!("инвалидация упала: {error}")))?
+        .map_err(memory_error)?;
+    Ok(Json(json!({ "entry": entry })))
+}
+
+/// `GET /v1/memory/stats` — сводка по памяти.
+pub async fn memory_stats(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let store = state.memory.clone();
+    let stats = tokio::task::spawn_blocking(move || store.stats())
+        .await
+        .map_err(|error| internal(format!("статистика упала: {error}")))?
+        .map_err(memory_error)?;
+    Ok(Json(json!(stats)))
+}
+
+/// Ошибки памяти → HTTP.
+fn memory_error(error: dsh_memory::MemoryError) -> ApiError {
+    match error {
+        dsh_memory::MemoryError::NotFound(detail) => ApiError::not_found(detail),
+        dsh_memory::MemoryError::Invalid(detail) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_memory", detail)
+        }
+        other => internal(other),
+    }
+}
