@@ -1543,3 +1543,115 @@ async fn channel_message_reaches_agent_context() {
     );
     assert!(text.contains("сообщение от"), "{text}");
 }
+
+/// Политика роли: запрещённый инструмент не исполняется, ход продолжается.
+#[tokio::test]
+async fn preset_policy_blocks_tool_without_stopping_turn() {
+    use dsh_core::ToolCall;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("каталог");
+
+    let requested = ToolCall::from_raw(
+        "call_1",
+        "write_file",
+        r#"{"path":"a.txt","content":"нельзя"}"#,
+    )
+    .expect("вызов");
+    let tool_step = vec![
+        LlmEvent::ToolCallDelta {
+            index: 0,
+            id: Some(requested.id.clone()),
+            name: Some(requested.name.clone()),
+            args_delta: requested.raw_arguments.clone(),
+        },
+        LlmEvent::Done {
+            reason: FinishReason::ToolCalls,
+            usage: LlmUsage::new(1, 1, 2),
+        },
+    ];
+    let mut app_state = test_config(dir.path());
+    app_state.tools.workspace = workspace.clone();
+    let provider: Arc<dyn dsh_core::LlmProvider> = Arc::new(MockProvider::new(vec![
+        tool_step,
+        text_step("готово без записи"),
+    ]));
+    let state = Arc::new(AppState::new(app_state, TOKEN.to_owned(), provider, {
+        let policy = Arc::new(
+            dsh_tools::ToolPolicy::with_options(workspace.clone(), true, 64 * 1024)
+                .expect("политика"),
+        );
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(dsh_tools::WriteFile::new(policy.clone())));
+        registry.register(Arc::new(dsh_tools::ReadFile::new(policy)));
+        Arc::new(registry)
+    }));
+    let router = build_router(state);
+
+    // Пресет, который разрешает только чтение.
+    let (_, preset) = call(
+        router.clone(),
+        "POST",
+        "/v1/presets",
+        Some(TOKEN),
+        Some(json!({
+            "name": "readonly",
+            "spec": { "tools_allow": ["read_file"] }
+        })),
+    )
+    .await;
+    let preset_id = preset["preset"]["id"].as_str().expect("id").to_owned();
+
+    let (_, session) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "preset_id": preset_id })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+
+    let (status, _) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "запиши файл" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    for _ in 0..100 {
+        let (_, session) = call(
+            router.clone(),
+            "GET",
+            &format!("/v1/sessions/{session_id}"),
+            Some(TOKEN),
+            None,
+        )
+        .await;
+        if session["lifecycle"] == "idle" && session["last_seq"].as_u64().unwrap_or(0) >= 5 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Файл не создан, но ход завершён и модель получила отказ.
+    assert!(
+        !workspace.join("a.txt").exists(),
+        "файл не должен появиться"
+    );
+    let (_, messages) = call(
+        router,
+        "GET",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let text = serde_json::to_string(&messages["messages"]).expect("json");
+    assert!(text.contains("policy_denied"), "{text}");
+    assert!(text.contains("готово без записи"), "{text}");
+}

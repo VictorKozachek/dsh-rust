@@ -15,6 +15,7 @@ dsh-llm = { path = "../dsh-llm" }
 dsh-channel = { path = "../dsh-channel" }
 dsh-kanban = { path = "../dsh-kanban" }
 dsh-memory = { path = "../dsh-memory" }
+dsh-policy = { path = "../dsh-policy" }
 dsh-preset = { path = "../dsh-preset" }
 dsh-session = { path = "../dsh-session" }
 dsh-workspace = { path = "../dsh-workspace" }

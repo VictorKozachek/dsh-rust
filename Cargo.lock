@@ -400,6 +400,7 @@ dependencies = [
  "async-trait",
  "dsh-core",
  "dsh-llm",
+ "dsh-policy",
  "dsh-tools",
  "serde_json",
  "tempfile",
@@ -528,6 +529,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsh-policy"
+version = "0.1.0"
+dependencies = [
+ "dsh-preset",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "dsh-preset"
 version = "0.1.0"
 dependencies = [
@@ -555,6 +566,7 @@ dependencies = [
  "dsh-kanban",
  "dsh-llm",
  "dsh-memory",
+ "dsh-policy",
  "dsh-preset",
  "dsh-session",
  "dsh-tools",

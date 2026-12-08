@@ -121,6 +121,12 @@ pub async fn run_turn(
         None => None,
     };
 
+    // Политика роли: запрещённые инструменты не показываются модели, их вызов не останавливает ход.
+    let policy = Arc::new(match &preset {
+        Some(preset) => dsh_policy::Policy::from_preset(&preset.spec),
+        None => dsh_policy::Policy::allow_all(),
+    });
+
     let mut agent_config = AgentConfig::new(model);
     if let Some(preset) = &preset {
         if let Some(temperature) = preset.spec.temperature {
@@ -144,7 +150,8 @@ pub async fn run_turn(
         state.tools.clone(),
         state.config.tools.workspace.clone(),
         agent_config,
-    );
+    )
+    .with_policy(policy);
 
     let mut sink = JournalSink {
         tx: tx.clone(),

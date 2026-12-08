@@ -10,6 +10,7 @@ description = "Агентский цикл dsh-rust: шаги модели, вы
 [dependencies]
 dsh-core = { path = "../dsh-core" }
 dsh-llm = { path = "../dsh-llm" }
+dsh-policy = { path = "../dsh-policy" }
 dsh-tools = { path = "../dsh-tools" }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
