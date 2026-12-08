@@ -408,6 +408,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsh-channel"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "dsh-cli"
 version = "0.1.0"
 dependencies = [
@@ -537,6 +549,7 @@ dependencies = [
  "async-trait",
  "axum",
  "dsh-agent",
+ "dsh-channel",
  "dsh-config",
  "dsh-core",
  "dsh-kanban",

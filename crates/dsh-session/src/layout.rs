@@ -41,6 +41,9 @@ pub struct SessionMeta {
     /// Роль сессии в воркспейсе.
     #[serde(default)]
     pub role: Option<String>,
+    /// Уникальное имя сессии в воркспейсе (ADR-0008): `@analyst`, `worker-1`.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Человеческий заголовок.
     #[serde(default)]
     pub title: Option<String>,
@@ -267,6 +270,7 @@ mod tests {
             truncated_tail: false,
             workspace_id: None,
             role: None,
+            name: None,
             title: None,
             preset_id: None,
             preset_version: None,

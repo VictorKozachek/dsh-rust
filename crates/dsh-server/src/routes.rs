@@ -111,6 +111,9 @@ pub struct CreateSessionRequest {
     /// Создать ещё один экземпляр роли даже при наличии живого.
     #[serde(default)]
     pub force: bool,
+    /// Уникальное имя сессии в воркспейсе (`@name`).
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 /// Ответ создания сессии.
@@ -170,6 +173,22 @@ pub async fn create_session(
             .ok_or_else(|| ApiError::not_found(format!("воркспейс `{workspace_id}` не найден")))?;
     }
 
+    if let Some(name) = &request.name {
+        validate_name(name)?;
+        if let Some(workspace_id) = &request.workspace_id
+            && state
+                .find_session_by_name(workspace_id, name)
+                .await
+                .is_some()
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "name_taken",
+                format!("имя `{name}` уже занято в этом воркспейсе"),
+            ));
+        }
+    }
+
     // Переиспользование роли: одна живая сессия на пару (воркспейс, роль).
     if !request.force
         && let (Some(workspace_id), Some(role)) = (&request.workspace_id, &request.role)
@@ -215,6 +234,7 @@ pub async fn create_session(
         truncated_tail: false,
         workspace_id: request.workspace_id.clone(),
         role: request.role.clone(),
+        name: request.name.clone(),
         title: request.title.clone(),
         preset_id: preset.as_ref().map(|version| version.preset_id.clone()),
         preset_version: preset.as_ref().map(|version| version.version),
@@ -1321,6 +1341,32 @@ pub async fn claim_card(
     }
 }
 
+/// Проверить имя сессии: `^[a-z][a-z0-9-]{1,31}$` и не зарезервировано.
+fn validate_name(name: &str) -> Result<(), ApiError> {
+    const RESERVED: &[&str] = &["system", "board", "memory", "all", "here"];
+    let valid = name.len() >= 2
+        && name.len() <= 32
+        && name.starts_with(|character: char| character.is_ascii_lowercase())
+        && name.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        });
+    if !valid {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_name",
+            "имя: строчные латинские буквы, цифры и `-`, 2..32 символа, начинается с буквы",
+        ));
+    }
+    if RESERVED.contains(&name) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_name",
+            format!("имя `{name}` зарезервировано"),
+        ));
+    }
+    Ok(())
+}
+
 /// Ошибки канбана → HTTP.
 fn kanban_error(error: dsh_kanban::KanbanError) -> ApiError {
     match error {
@@ -1462,4 +1508,254 @@ pub async fn stream_board_events(
     };
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+/// Запрос создания канала.
+#[derive(Debug, Deserialize)]
+pub struct CreateChannelRequest {
+    /// Воркспейс.
+    pub workspace_id: String,
+    /// Имя канала (`#review` или произвольное).
+    pub name: String,
+    /// Вид канала.
+    #[serde(default)]
+    pub kind: Option<dsh_channel::ChannelKind>,
+    /// Участники.
+    #[serde(default)]
+    pub members: Vec<String>,
+}
+
+/// `POST /v1/channels` — создать канал.
+pub async fn create_channel(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<CreateChannelRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let store = state.channels.clone();
+    let kind = request.kind.unwrap_or(dsh_channel::ChannelKind::Group);
+    let channel = tokio::task::spawn_blocking(move || {
+        store.create_channel(&request.workspace_id, &request.name, kind, &request.members)
+    })
+    .await
+    .map_err(|error| internal(format!("создание канала упало: {error}")))?
+    .map_err(channel_error)?;
+    Ok((StatusCode::CREATED, Json(json!({ "channel": channel }))))
+}
+
+/// Параметры списка каналов.
+#[derive(Debug, Deserialize)]
+pub struct ChannelsQuery {
+    /// Воркспейс.
+    pub workspace_id: String,
+}
+
+/// `GET /v1/channels` — каналы воркспейса.
+pub async fn list_channels(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ChannelsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.channels.clone();
+    let channels = tokio::task::spawn_blocking(move || store.list_channels(&query.workspace_id))
+        .await
+        .map_err(|error| internal(format!("список каналов упал: {error}")))?
+        .map_err(channel_error)?;
+    Ok(Json(
+        json!({ "channels": channels, "count": channels.len() }),
+    ))
+}
+
+/// Запрос отправки в канал.
+#[derive(Debug, Deserialize)]
+pub struct PostChannelMessage {
+    /// Отправитель (сессия).
+    pub from: String,
+    /// Текст.
+    pub body: String,
+    /// Ссылки.
+    #[serde(default)]
+    pub refs: Vec<String>,
+}
+
+/// `POST /v1/channels/{id}/messages` — отправить сообщение.
+pub async fn post_channel_message(
+    State(state): State<Arc<AppState>>,
+    Path(channel_id): Path<String>,
+    Json(request): Json<PostChannelMessage>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let store = state.channels.clone();
+    let message = tokio::task::spawn_blocking(move || {
+        store.post_message(&channel_id, &request.from, &request.body, &request.refs)
+    })
+    .await
+    .map_err(|error| internal(format!("отправка упала: {error}")))?
+    .map_err(channel_error)?;
+    Ok((StatusCode::CREATED, Json(json!({ "message": message }))))
+}
+
+/// Параметры сообщений канала.
+#[derive(Debug, Deserialize)]
+pub struct ChannelMessagesQuery {
+    /// Начать после этого `seq`.
+    #[serde(default)]
+    pub since: Option<i64>,
+    /// Сколько вернуть.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// `GET /v1/channels/{id}/messages` — сообщения канала.
+pub async fn list_channel_messages(
+    State(state): State<Arc<AppState>>,
+    Path(channel_id): Path<String>,
+    Query(query): Query<ChannelMessagesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.channels.clone();
+    let since = query.since.unwrap_or(0);
+    let limit = query.limit.unwrap_or(50).min(200);
+    let messages = tokio::task::spawn_blocking(move || store.messages(&channel_id, since, limit))
+        .await
+        .map_err(|error| internal(format!("чтение сообщений упало: {error}")))?
+        .map_err(channel_error)?;
+    Ok(Json(
+        json!({ "messages": messages, "count": messages_count(&messages) }),
+    ))
+}
+
+/// Длина списка сообщений (для читаемости ответа).
+fn messages_count(messages: &[dsh_channel::Message]) -> usize {
+    messages.len()
+}
+
+/// `GET /v1/inbox/{session}` — непрочитанные сообщения сессии.
+pub async fn get_inbox(
+    State(state): State<Arc<AppState>>,
+    Path(session): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.channels.clone();
+    let items = tokio::task::spawn_blocking(move || store.inbox(&session))
+        .await
+        .map_err(|error| internal(format!("чтение входящих упало: {error}")))?
+        .map_err(channel_error)?;
+    Ok(Json(json!({ "items": items, "count": items.len() })))
+}
+
+/// Запрос подтверждения доставки.
+#[derive(Debug, Deserialize)]
+pub struct AckRequest {
+    /// Сообщение.
+    pub message_id: String,
+    /// Статус: `delivered` или `read`.
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// `POST /v1/inbox/{session}/ack` — подтвердить доставку/прочтение.
+pub async fn ack_inbox(
+    State(state): State<Arc<AppState>>,
+    Path(session): Path<String>,
+    Json(request): Json<AckRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let status = match request.status.as_deref() {
+        Some("read") => dsh_channel::DeliveryStatus::Read,
+        _ => dsh_channel::DeliveryStatus::Delivered,
+    };
+    let store = state.channels.clone();
+    tokio::task::spawn_blocking(move || store.acknowledge(&request.message_id, &session, status))
+        .await
+        .map_err(|error| internal(format!("подтверждение упало: {error}")))?
+        .map_err(channel_error)?;
+    Ok(Json(json!({ "acknowledged": true })))
+}
+
+/// Запрос отправки по имени.
+#[derive(Debug, Deserialize)]
+pub struct SendByNameRequest {
+    /// Воркспейс (нужен для резолвинга имени).
+    pub workspace_id: String,
+    /// Отправитель.
+    pub from: String,
+    /// Имя адресата (`analyst` или `@analyst`).
+    pub to: String,
+    /// Текст.
+    pub body: String,
+    /// Ссылки.
+    #[serde(default)]
+    pub refs: Vec<String>,
+}
+
+/// `POST /v1/messages` — отправить сообщение по имени сессии.
+pub async fn send_message_by_name(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SendByNameRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let name = request.to.trim_start_matches('@');
+    let target = state
+        .find_session_by_name(&request.workspace_id, name)
+        .await
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "name_not_found",
+                format!("сессия `{name}` не найдена в воркспейсе"),
+            )
+        })?;
+
+    let store = state.channels.clone();
+    let workspace_id = request.workspace_id.clone();
+    let from = request.from.clone();
+    let to_id = target.id.clone();
+    let body = request.body.clone();
+    let refs = request.refs.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let channel = store.direct_channel(&workspace_id, &from, &to_id)?;
+        store.post_message(&channel.id, &from, &body, &refs)
+    })
+    .await
+    .map_err(|error| internal(format!("отправка по имени упала: {error}")))?
+    .map_err(channel_error)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "message": result, "to_session": target.id })),
+    ))
+}
+
+/// `GET /v1/names/{name}` — резолвинг имени сессии в воркспейсе.
+pub async fn resolve_name(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Query(query): Query<ChannelsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let target = state
+        .find_session_by_name(&query.workspace_id, &name)
+        .await
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "name_not_found",
+                format!("сессия `{name}` не найдена"),
+            )
+        })?;
+    Ok(Json(json!({ "name": name, "session_id": target.id })))
+}
+
+/// Ошибки каналов → HTTP.
+fn channel_error(error: dsh_channel::ChannelError) -> ApiError {
+    match error {
+        dsh_channel::ChannelError::NotFound(detail) => ApiError::not_found(detail),
+        dsh_channel::ChannelError::Rule(detail) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "channel_rule", detail)
+        }
+        dsh_channel::ChannelError::RateLimited { retry_after_ms } => ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "channel_rate_limited",
+            "слишком много сообщений",
+        )
+        .with(json!({ "retry_after_ms": retry_after_ms })),
+        dsh_channel::ChannelError::LoopDetected { a, b } => ApiError::new(
+            StatusCode::CONFLICT,
+            "loop_detected",
+            format!("петля сообщений между {a} и {b}"),
+        ),
+        other => internal(other),
+    }
 }
