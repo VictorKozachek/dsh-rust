@@ -226,3 +226,74 @@ async fn run_streams_model_answer_to_stdout() {
         stdout(&output)
     );
 }
+
+/// Сквозной сценарий M1: модель просит инструмент, тот читает файл, затем финальный ответ.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_executes_tool_call_from_stream_and_finishes() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let tool_body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+        "\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],",
+        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let text_body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"готово\"},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":3,\"total_tokens\":23}}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    // Первый по приоритету матчер: запрос, в котором уже есть tool-результат.
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(wiremock::matchers::body_string_contains(
+            "\"role\":\"tool\"",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_string(text_body))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(tool_body))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("a.txt"), "содержимое файла\n").expect("файл");
+    let config = format!(
+        "[llm]\nbase_url = \"{}\"\napi_key = \"test-key\"\n\n[tools]\nworkspace = \"{}\"\n",
+        server.uri(),
+        dir.path().display()
+    );
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(&config_path, config).expect("конфиг");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dsh"))
+        .args([
+            "--config",
+            config_path.to_str().expect("utf-8"),
+            "run",
+            "прочитай a.txt",
+        ])
+        .env("DSH_RUST_HOME", dir.path().join("home"))
+        .output()
+        .expect("запуск бинаря");
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("готово"),
+        "stdout: {}",
+        stdout(&output)
+    );
+    let requests = server.received_requests().await.expect("запросы");
+    assert_eq!(requests.len(), 2, "ожидали два шага модели");
+    let second = String::from_utf8_lossy(&requests[1].body);
+    assert!(
+        second.contains("содержимое файла"),
+        "во втором запросе должен быть результат инструмента: {second}"
+    );
+}
