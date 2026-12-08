@@ -5,15 +5,18 @@
 //! а не набор `if` внутри инструментов (ADR-0001 §4).
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::RwLock;
 
 use dsh_core::ToolError;
 
 /// Политика доступа инструментов к файловой системе.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ToolPolicy {
     root: PathBuf,
     allow_write: bool,
     max_output_bytes: usize,
+    /// Дополнительные корни, выданные capability с TTL (ADR-0015 §4).
+    extra_roots: RwLock<Vec<PathBuf>>,
 }
 
 impl ToolPolicy {
@@ -49,6 +52,7 @@ impl ToolPolicy {
             root: canonical,
             allow_write,
             max_output_bytes: max_output_bytes.max(1),
+            extra_roots: RwLock::new(Vec::new()),
         })
     }
 
@@ -68,6 +72,30 @@ impl ToolPolicy {
     #[must_use]
     pub fn max_output_bytes(&self) -> usize {
         self.max_output_bytes
+    }
+
+    /// Добавить разрешённые корни (capability). Пути канонизируются; несуществующие игнорируются.
+    pub fn add_extra_roots(&self, roots: &[PathBuf]) {
+        let mut guard = self
+            .extra_roots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for root in roots {
+            if let Ok(canonical) = std::fs::canonicalize(root)
+                && !guard.contains(&canonical)
+            {
+                guard.push(canonical);
+            }
+        }
+    }
+
+    /// Текущие дополнительные корни.
+    #[must_use]
+    pub fn extra_roots(&self) -> Vec<PathBuf> {
+        self.extra_roots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Разрешить путь существующего файла или каталога.
@@ -124,9 +152,11 @@ impl ToolPolicy {
         Ok(parent_abs.join(file_name))
     }
 
-    /// Проверить, что путь лежит внутри корня.
+    /// Проверить, что путь лежит внутри корня или выданного capability-корня.
     fn ensure_inside(&self, canonical: &Path, original: &str) -> Result<(), ToolError> {
-        if canonical.starts_with(&self.root) {
+        let extra = self.extra_roots();
+        if canonical.starts_with(&self.root) || extra.iter().any(|root| canonical.starts_with(root))
+        {
             Ok(())
         } else {
             Err(ToolError::Denied(format!(
@@ -144,6 +174,14 @@ impl ToolPolicy {
         }
         let candidate = Path::new(path);
         if candidate.is_absolute() {
+            // Абсолютный путь допустим только внутри выданного capability-корня.
+            // Канонизируем: на macOS `/var` — симлинк на `/private/var`, и корни хранятся каноническими.
+            let canonical =
+                std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+            let extra = self.extra_roots();
+            if extra.iter().any(|root| canonical.starts_with(root)) {
+                return Ok(canonical);
+            }
             return Err(ToolError::Denied(format!(
                 "ожидается путь относительно воркспейса, получен абсолютный: {path}"
             )));
@@ -162,6 +200,17 @@ impl ToolPolicy {
             }
         }
         Ok(candidate.to_path_buf())
+    }
+}
+
+impl Clone for ToolPolicy {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            allow_write: self.allow_write,
+            max_output_bytes: self.max_output_bytes,
+            extra_roots: RwLock::new(self.extra_roots()),
+        }
     }
 }
 
@@ -240,6 +289,28 @@ mod tests {
             "{resolved:?} должен быть внутри {root:?}"
         );
         assert!(resolved.parent().expect("родительский каталог").exists());
+    }
+
+    #[test]
+    fn extra_roots_allow_outside_paths() {
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("shared.txt"), "общий").expect("файл");
+        let dir = tempfile::tempdir().expect("workspace");
+        let policy = ToolPolicy::new(dir.path()).expect("политика");
+
+        // До capability — отказ.
+        assert!(matches!(
+            policy.resolve_existing("shared.txt"),
+            Err(ToolError::NotFound(_))
+        ));
+
+        // После выдачи корня — доступ по абсолютному пути и по относительному из корня.
+        policy.add_extra_roots(&[outside.path().to_path_buf()]);
+        assert!(policy.extra_roots().len() == 1);
+        let resolved = policy
+            .resolve_existing(outside.path().to_str().expect("utf8"))
+            .expect("capability-корень");
+        assert!(resolved.is_absolute());
     }
 
     #[test]

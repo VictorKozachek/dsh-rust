@@ -1655,3 +1655,168 @@ async fn preset_policy_blocks_tool_without_stopping_turn() {
     assert!(text.contains("policy_denied"), "{text}");
     assert!(text.contains("готово без записи"), "{text}");
 }
+
+/// Capability: доступ к чужому корню выдаётся с TTL и отзывается.
+#[tokio::test]
+async fn capability_grants_access_outside_workspace() {
+    use dsh_core::ToolCall;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&workspace).expect("каталог");
+    std::fs::create_dir_all(&shared).expect("каталог");
+    std::fs::write(shared.join("secret.txt"), "общий ресурс").expect("файл");
+
+    let shared_file = shared.join("secret.txt");
+    let args = serde_json::json!({ "path": shared_file.to_string_lossy() }).to_string();
+    let requested = ToolCall::from_raw("call_1", "read_file", &args).expect("вызов");
+
+    let tool_step = || {
+        vec![
+            LlmEvent::ToolCallDelta {
+                index: 0,
+                id: Some(requested.id.clone()),
+                name: Some(requested.name.clone()),
+                args_delta: requested.raw_arguments.clone(),
+            },
+            LlmEvent::Done {
+                reason: FinishReason::ToolCalls,
+                usage: LlmUsage::new(1, 1, 2),
+            },
+        ]
+    };
+    let steps = vec![
+        tool_step(),
+        text_step("доступ закрыт"),
+        tool_step(),
+        text_step("доступ есть"),
+    ];
+
+    let mut config = test_config(dir.path());
+    config.tools.workspace = workspace.clone();
+    let provider: Arc<dyn dsh_core::LlmProvider> = Arc::new(MockProvider::new(steps));
+    let state = Arc::new(AppState::new(config, TOKEN.to_owned(), provider, {
+        let policy = Arc::new(
+            dsh_tools::ToolPolicy::with_options(workspace.clone(), true, 64 * 1024)
+                .expect("политика"),
+        );
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(dsh_tools::ReadFile::new(policy)));
+        Arc::new(registry)
+    }));
+    let router = build_router(state);
+
+    let (_, workspace_json) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": workspace })),
+    )
+    .await;
+    let workspace_id = workspace_json["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // Сессия в воркспейсе.
+    let (_, session) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker" })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+
+    // Без capability — отказ.
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "прочитай общий файл" })),
+    )
+    .await;
+    wait_idle(&router, &session_id).await;
+    let (_, messages) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let text = serde_json::to_string(&messages["messages"]).expect("json");
+    assert!(text.contains("ошибка инструмента"), "{text}");
+
+    // Выдаём capability на общий каталог.
+    let (status, capability) = call(
+        router.clone(),
+        "POST",
+        "/v1/capabilities",
+        Some(TOKEN),
+        Some(json!({
+            "workspace_id": workspace_id,
+            "paths": [shared.to_string_lossy()],
+            "ttl_secs": 60
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{capability}");
+    let capability_id = capability["capability"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // Повторный ход: файл читается.
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "ещё раз" })),
+    )
+    .await;
+    wait_idle(&router, &session_id).await;
+    let (_, messages) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let text = serde_json::to_string(&messages["messages"]).expect("json");
+    assert!(text.contains("общий ресурс"), "{text}");
+
+    // Отзыв.
+    let request = Request::builder()
+        .method("DELETE")
+        .uri(format!("/v1/capabilities/{capability_id}"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .expect("запрос");
+    let response = router.oneshot(request).await.expect("ответ");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Дождаться, пока сессия освободится после хода.
+async fn wait_idle(router: &Router, session_id: &str) {
+    for _ in 0..100 {
+        let (_, session) = call(
+            router.clone(),
+            "GET",
+            &format!("/v1/sessions/{session_id}"),
+            Some(TOKEN),
+            None,
+        )
+        .await;
+        if session["lifecycle"] == "idle" && session["last_seq"].as_u64().unwrap_or(0) > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}

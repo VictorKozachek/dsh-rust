@@ -145,9 +145,26 @@ pub async fn run_turn(
     if agent_config.max_tokens.is_none() {
         agent_config.max_tokens = Some(state.config.model.max_tokens);
     }
+    // Capability с TTL: доступ к чужим корням выдаётся этой сессии на время аренды.
+    let workspace_id = meta.as_ref().and_then(|meta| meta.workspace_id.clone());
+    let extra_roots = match &workspace_id {
+        Some(workspace_id) => state.capabilities.active_paths(workspace_id).await,
+        None => Vec::new(),
+    };
+    let tools = match crate::build_registry(&state.config, state.memory.clone(), &extra_roots) {
+        Ok(registry) => Arc::new(registry),
+        Err(error) => {
+            tracing_error(
+                &session_id,
+                &format!("не удалось собрать инструменты: {error}"),
+            );
+            state.tools.clone()
+        }
+    };
+
     let agent = Agent::new(
         state.provider.clone(),
-        state.tools.clone(),
+        tools,
         state.config.tools.workspace.clone(),
         agent_config,
     )

@@ -124,6 +124,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/names/{name}", get(routes::resolve_name))
         .route("/v1/orders", post(routes::create_order))
         .route("/v1/orders/{id}/report", post(routes::create_report))
+        .route(
+            "/v1/capabilities",
+            get(routes::list_capabilities).post(routes::grant_capability),
+        )
+        .route(
+            "/v1/capabilities/{id}",
+            axum::routing::delete(routes::revoke_capability),
+        )
         .route("/v1/cards/{id}", get(routes::get_card))
         .route("/v1/cards/{id}/move", post(routes::move_card))
         .route("/v1/cards/{id}/nack", post(routes::nack_card))
@@ -148,6 +156,36 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// Собрать реестр инструментов: файлы воркспейса + память, плюс выданные capability-корни.
+///
+/// # Errors
+///
+/// Ошибка политики инструментов (недоступный корень воркспейса).
+pub fn build_registry(
+    config: &Config,
+    memory: Arc<dsh_memory::MemoryStore>,
+    extra_roots: &[std::path::PathBuf],
+) -> anyhow::Result<ToolRegistry> {
+    let policy = Arc::new(ToolPolicy::with_options(
+        config.tools.workspace.clone(),
+        true,
+        config.tools.max_output_bytes,
+    )?);
+    if !extra_roots.is_empty() {
+        policy.add_extra_roots(extra_roots);
+    }
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(ReadFile::new(policy.clone())));
+    registry.register(Arc::new(WriteFile::new(policy.clone())));
+    registry.register(Arc::new(ListDir::new(policy)));
+    registry.register(Arc::new(MemoryWrite::new(memory.clone(), "shared")));
+    registry.register(Arc::new(MemorySearch::new(
+        memory,
+        vec!["shared".to_owned()],
+    )));
+    Ok(registry)
+}
+
 /// Запустить демон: собрать подсистемы, починить журналы и слушать адрес.
 ///
 /// # Errors
@@ -164,22 +202,8 @@ pub async fn serve_with(config: Config, token: String, addr: SocketAddr) -> anyh
         config.model.name.clone(),
     ))?;
 
-    let policy = Arc::new(ToolPolicy::with_options(
-        config.tools.workspace.clone(),
-        true,
-        config.tools.max_output_bytes,
-    )?);
     let memory = AppState::open_memory(&config);
-    let mut registry = ToolRegistry::new();
-    registry.register(Arc::new(ReadFile::new(policy.clone())));
-    registry.register(Arc::new(WriteFile::new(policy.clone())));
-    registry.register(Arc::new(ListDir::new(policy)));
-    // Инструменты памяти: модель пишет черновики и ищет по подтверждённым записям.
-    registry.register(Arc::new(MemoryWrite::new(memory.clone(), "shared")));
-    registry.register(Arc::new(MemorySearch::new(
-        memory.clone(),
-        vec!["shared".to_owned()],
-    )));
+    let registry = build_registry(&config, memory.clone(), &[])?;
 
     let state = Arc::new(AppState::with_memory(
         config,
@@ -188,6 +212,10 @@ pub async fn serve_with(config: Config, token: String, addr: SocketAddr) -> anyh
         Arc::new(registry),
         memory,
     ));
+
+    if let Err(error) = state::seed_role_presets(&state).await {
+        eprintln!("dsh-server: не удалось создать ролевые пресеты: {error}");
+    }
 
     // TTL: устаревшие записи уходят в stale при старте (и по запросу maintenance).
     if let Ok(expired) = state.memory.expire_by_ttl()
