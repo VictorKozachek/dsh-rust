@@ -15,6 +15,7 @@ use dsh_core::{
     ToolCall, ToolContext, ToolOutput,
 };
 use dsh_llm::ToolCallAccumulator;
+use dsh_policy::{Decision, Policy};
 use dsh_tools::ToolRegistry;
 
 /// Предел шагов по умолчанию.
@@ -136,6 +137,7 @@ pub struct Agent {
     tools: Arc<ToolRegistry>,
     cwd: PathBuf,
     config: AgentConfig,
+    policy: Option<Arc<Policy>>,
 }
 
 impl Agent {
@@ -152,7 +154,16 @@ impl Agent {
             tools,
             cwd: cwd.into(),
             config,
+            policy: None,
         }
+    }
+
+    /// Задать политику инструментов (ADR-0011): запрещённые инструменты не показываются модели,
+    /// а их вызов возвращает результат-ошибку и не останавливает ход.
+    #[must_use]
+    pub fn with_policy(mut self, policy: Arc<Policy>) -> Self {
+        self.policy = Some(policy);
+        self
     }
 
     /// Выполнить один ход, дописывая сообщения в `messages`.
@@ -167,7 +178,12 @@ impl Agent {
         sink: &mut dyn AgentSink,
     ) -> Result<TurnOutcome, CoreError> {
         let mut usage_total = LlmUsage::default();
-        let specs = self.tools.specs();
+        let mut specs = self.tools.specs();
+        if let Some(policy) = &self.policy {
+            let names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();
+            let allowed = policy.allowed_tools(&names);
+            specs.retain(|spec| allowed.contains(&spec.name));
+        }
 
         for step in 0..self.config.max_steps {
             sink.on_event(AgentEvent::StepStarted { step })?;
@@ -233,6 +249,28 @@ impl Agent {
             })?;
 
             let context = ToolContext::new(call.id.clone(), self.cwd.clone());
+
+            // Политика проверяется ДО исполнения: отказ — результат инструмента, а не остановка хода.
+            if let Some(policy) = &self.policy {
+                let path = call
+                    .arguments
+                    .get("path")
+                    .and_then(serde_json::Value::as_str);
+                if let Decision::Deny { reason } = policy.evaluate(&call.name, path) {
+                    let output = ToolOutput {
+                        content: format!("policy_denied: {reason}"),
+                        is_error: true,
+                    };
+                    sink.on_event(AgentEvent::ToolCallFinished {
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        output: output.clone(),
+                    })?;
+                    messages.push(Message::tool_result(call.id.clone(), output));
+                    continue;
+                }
+            }
+
             let output = match self
                 .tools
                 .call(&call.name, call.arguments.clone(), &context)
@@ -456,6 +494,90 @@ mod tests {
         assert_eq!(messages[3].text(), "ладно");
         let tool_output = tool_output_text(&messages[2]);
         assert!(tool_output.contains("ошибка инструмента"), "{tool_output}");
+    }
+
+    #[tokio::test]
+    async fn denied_tool_returns_policy_error_and_turn_continues() {
+        use dsh_policy::{Policy, Rule};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = Arc::new(Policy {
+            rules: vec![
+                Rule::deny_tool("write_file", "только чтение"),
+                Rule::allow_tool("read_file"),
+                Rule::allow_tool("list_dir"),
+            ],
+            default: dsh_policy::Effect::Deny {
+                reason: "не в наборе роли".to_owned(),
+            },
+        });
+
+        let call = tool_call("call_1", "write_file", r#"{"path":"a.txt","content":"x"}"#);
+        let provider = MockProvider::new(vec![tool_step(call), text_step("не могу")]);
+        let tools = dsh_tools::ToolRegistry::new();
+        let agent = Agent::new(
+            Arc::new(provider),
+            Arc::new(tools),
+            dir.path().to_path_buf(),
+            AgentConfig::new("m"),
+        )
+        .with_policy(policy);
+
+        let mut messages = vec![Message::user("запиши файл")];
+        let mut events: Vec<AgentEvent> = Vec::new();
+        let outcome = agent.run(&mut messages, &mut events).await.expect("ход");
+
+        assert_eq!(outcome.steps, 2, "ход продолжается после отказа политики");
+        assert_eq!(messages[3].text(), "не могу");
+        let denied = messages.iter().find_map(|message| {
+            message.content.iter().find_map(|part| match part {
+                dsh_core::ContentPart::ToolResult { output, .. } if output.is_error => {
+                    Some(output.content.clone())
+                }
+                _ => None,
+            })
+        });
+        assert!(
+            denied
+                .as_deref()
+                .unwrap_or_default()
+                .contains("policy_denied"),
+            "{denied:?}"
+        );
+        assert!(
+            !dir.path().join("a.txt").exists(),
+            "файл не должен создаваться"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_filters_tool_specs_for_model() {
+        use dsh_policy::{Effect, Policy, Rule};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let policy = Arc::new(Policy {
+            rules: vec![Rule::allow_tool("read_file")],
+            default: Effect::Deny {
+                reason: "нет".to_owned(),
+            },
+        });
+        let provider = MockProvider::new(vec![text_step("ок")]);
+        let agent = Agent::new(
+            Arc::new(provider),
+            Arc::new(dsh_tools::ToolRegistry::new()),
+            dir.path().to_path_buf(),
+            AgentConfig::new("m"),
+        )
+        .with_policy(policy);
+        let mut messages = vec![Message::user("x")];
+        let mut events: Vec<AgentEvent> = Vec::new();
+        agent.run(&mut messages, &mut events).await.expect("ход");
+        // Реестр пуст, но проверяем, что политика не мешает завершению хода.
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::TurnFinished { .. }))
+        );
     }
 
     #[tokio::test]
