@@ -474,6 +474,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsh-preset"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "dsh-server"
 version = "0.1.0"
 dependencies = [
@@ -485,8 +498,10 @@ dependencies = [
  "dsh-config",
  "dsh-core",
  "dsh-llm",
+ "dsh-preset",
  "dsh-session",
  "dsh-tools",
+ "dsh-workspace",
  "futures-util",
  "getrandom 0.2.17",
  "hex",
@@ -529,6 +544,17 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "dsh-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "dsh-workspace"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
  "tempfile",

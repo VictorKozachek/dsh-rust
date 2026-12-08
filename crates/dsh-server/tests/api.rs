@@ -489,3 +489,140 @@ async fn oversized_body_is_rejected() {
     .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+/// Воркспейсы: создание, вложенность, эффективная политика, дерево.
+#[tokio::test]
+async fn workspaces_tree_and_policy() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    let direction = project.join("backend");
+    std::fs::create_dir_all(&direction).expect("каталоги");
+
+    let (status, root) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{root}");
+    let root_id = root["workspace"]["id"].as_str().expect("id").to_owned();
+
+    let (status, child) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": direction, "parent_id": root_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{child}");
+
+    let (status, tree) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/workspaces/{root_id}/tree"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(tree["count"], 2);
+
+    let child_id = child["workspace"]["id"].as_str().expect("id").to_owned();
+    let (_, details) = call(
+        router,
+        "GET",
+        &format!("/v1/workspaces/{child_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(details["effective_policy"]["allow_write"], true);
+}
+
+/// Воркспейс вне родителя отклоняется.
+#[tokio::test]
+async fn workspace_outside_parent_is_rejected() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&project).expect("каталог");
+    std::fs::create_dir_all(&outside).expect("каталог");
+
+    let (_, root) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let root_id = root["workspace"]["id"].as_str().expect("id").to_owned();
+
+    let (status, body) = call(
+        router,
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": outside, "parent_id": root_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_workspace");
+}
+
+/// Пресеты: создание, версия, неизменяемость старой версии.
+#[tokio::test]
+async fn presets_are_versioned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (status, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/presets",
+        Some(TOKEN),
+        Some(json!({ "name": "worker", "spec": { "model": "deepseek-chat", "temperature": 0.2 } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["preset"]["id"].as_str().expect("id").to_owned();
+    assert_eq!(created["version"]["version"], 1);
+
+    let (status, added) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/presets/{id}/versions"),
+        Some(TOKEN),
+        Some(json!({ "model": "deepseek-reasoner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    assert_eq!(added["version"]["version"], 2);
+
+    let (_, old) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/presets/{id}/versions/1"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(old["version"]["spec"]["model"], "deepseek-chat");
+
+    let (status, missing) = call(
+        router,
+        "GET",
+        &format!("/v1/presets/{id}/versions/9"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+}

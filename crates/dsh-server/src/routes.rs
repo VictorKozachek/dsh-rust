@@ -565,3 +565,180 @@ fn activity_name(activity: Activity) -> &'static str {
 /// Явно неиспользуемый импорт для документирования контракта сообщений.
 #[allow(dead_code)]
 fn _message_shape(_message: &Message) {}
+
+/// Запрос создания воркспейса.
+#[derive(Debug, Deserialize)]
+pub struct CreateWorkspaceRequest {
+    /// Путь к каталогу проекта.
+    pub path: String,
+    /// Родительский воркспейс.
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// Имя.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Назначение.
+    #[serde(default)]
+    pub kind: Option<dsh_workspace::WorkspaceKind>,
+}
+
+/// `POST /v1/workspaces` — добавить воркспейс (идемпотентно по пути).
+pub async fn create_workspace(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<CreateWorkspaceRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (workspace, created) = state
+        .workspaces
+        .add(dsh_workspace::AddWorkspace {
+            parent_id: request.parent_id,
+            path: std::path::PathBuf::from(request.path),
+            name: request.name,
+            kind: request.kind,
+            policy: None,
+        })
+        .await
+        .map_err(workspace_error)?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(json!({ "created": created, "workspace": workspace })),
+    ))
+}
+
+/// `GET /v1/workspaces` — список воркспейсов.
+pub async fn list_workspaces(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let workspaces = state.workspaces.list().await.map_err(workspace_error)?;
+    Ok(Json(
+        json!({ "workspaces": workspaces, "count": workspaces.len() }),
+    ))
+}
+
+/// `GET /v1/workspaces/{id}` — воркспейс с эффективной политикой.
+pub async fn get_workspace(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state
+        .workspaces
+        .get(&id)
+        .await
+        .map_err(workspace_error)?
+        .ok_or_else(|| ApiError::not_found(format!("воркспейс `{id}` не найден")))?;
+    let policy = state
+        .workspaces
+        .effective_policy(&id)
+        .await
+        .map_err(workspace_error)?;
+    Ok(Json(
+        json!({ "workspace": workspace, "effective_policy": policy }),
+    ))
+}
+
+/// `GET /v1/workspaces/{id}/tree` — поддерево воркспейса.
+pub async fn workspace_tree(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let tree = state.workspaces.tree(&id).await.map_err(workspace_error)?;
+    Ok(Json(json!({ "workspaces": tree, "count": tree.len() })))
+}
+
+/// `POST /v1/workspaces/{id}/archive` — архивировать лист.
+pub async fn archive_workspace(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state
+        .workspaces
+        .archive(&id)
+        .await
+        .map_err(workspace_error)?;
+    Ok(Json(json!({ "workspace": workspace })))
+}
+
+/// Запрос создания пресета.
+#[derive(Debug, Deserialize)]
+pub struct CreatePresetRequest {
+    /// Имя пресета.
+    pub name: String,
+    /// Снимок параметров.
+    #[serde(default)]
+    pub spec: dsh_preset::PresetSpec,
+}
+
+/// `POST /v1/presets` — создать пресет (версия 1).
+pub async fn create_preset(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<CreatePresetRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (preset, version) = state
+        .presets
+        .create(&request.name, request.spec)
+        .await
+        .map_err(preset_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "preset": preset, "version": version })),
+    ))
+}
+
+/// `GET /v1/presets` — список пресетов.
+pub async fn list_presets(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let presets = state.presets.list().await.map_err(preset_error)?;
+    Ok(Json(json!({ "presets": presets, "count": presets.len() })))
+}
+
+/// `POST /v1/presets/{id}/versions` — новая версия пресета.
+pub async fn add_preset_version(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(spec): Json<dsh_preset::PresetSpec>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let version = state
+        .presets
+        .add_version(&id, spec)
+        .await
+        .map_err(preset_error)?;
+    Ok((StatusCode::CREATED, Json(json!({ "version": version }))))
+}
+
+/// `GET /v1/presets/{id}/versions/{version}` — конкретная версия.
+pub async fn get_preset_version(
+    State(state): State<Arc<AppState>>,
+    Path((id, version)): Path<(String, u32)>,
+) -> Result<Json<Value>, ApiError> {
+    let version = state
+        .presets
+        .version(&id, version)
+        .await
+        .map_err(preset_error)?;
+    Ok(Json(json!({ "version": version })))
+}
+
+/// Ошибки воркспейсов → HTTP.
+fn workspace_error(error: dsh_workspace::WorkspaceError) -> ApiError {
+    match error {
+        dsh_workspace::WorkspaceError::NotFound(detail) => ApiError::not_found(detail),
+        dsh_workspace::WorkspaceError::InvalidPath(detail)
+        | dsh_workspace::WorkspaceError::Tree(detail)
+        | dsh_workspace::WorkspaceError::Policy(detail) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_workspace", detail)
+        }
+        other => internal(other),
+    }
+}
+
+/// Ошибки пресетов → HTTP.
+fn preset_error(error: dsh_preset::PresetError) -> ApiError {
+    match error {
+        dsh_preset::PresetError::NotFound(detail) => ApiError::not_found(detail),
+        dsh_preset::PresetError::Invalid(detail) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid_preset", detail)
+        }
+        other => internal(other),
+    }
+}

@@ -56,6 +56,28 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/sessions/{id}/cancel", post(routes::cancel_turn))
         .route("/v1/sessions/{id}/events", get(routes::stream_events))
+        .route(
+            "/v1/workspaces",
+            get(routes::list_workspaces).post(routes::create_workspace),
+        )
+        .route("/v1/workspaces/{id}", get(routes::get_workspace))
+        .route("/v1/workspaces/{id}/tree", get(routes::workspace_tree))
+        .route(
+            "/v1/workspaces/{id}/archive",
+            post(routes::archive_workspace),
+        )
+        .route(
+            "/v1/presets",
+            get(routes::list_presets).post(routes::create_preset),
+        )
+        .route(
+            "/v1/presets/{id}/versions",
+            post(routes::add_preset_version),
+        )
+        .route(
+            "/v1/presets/{id}/versions/{version}",
+            get(routes::get_preset_version),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,
