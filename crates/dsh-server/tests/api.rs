@@ -2200,3 +2200,78 @@ async fn import_repository_cards() {
         "критерии приёмки переносятся из чек-листа карточки"
     );
 }
+
+/// Импорт в формате боевых досок: owner, spec, tokens, branch, worktree, note, updated.
+#[tokio::test]
+async fn import_rich_card_fields_from_real_format() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tasks = dir.path().join(".kanban/tasks");
+    std::fs::create_dir_all(&tasks).expect("каталог");
+    std::fs::write(
+        tasks.join("062.md"),
+        r#"---
+id: "062"
+title: "Пресеты ролей: самолечение при старте"
+status: merged
+owner: session-9de97340-dfd7-46ba-9c14-7f8ff0722289
+role: dispatcher
+spec: "005"
+tokens: 719587955
+branch: "task/062"
+worktree: "/tmp/worktrees/062"
+updated: 2026-11-02T18:05:17Z
+note: "Тестирование пройдено, 422 ok, 0 провалов."
+---
+
+## Задача
+
+Плагин регистрирует пресеты при старте.
+
+- [x] регистрация четырёх ролей
+- [ ] чистый HOME проверен
+"#,
+    )
+    .expect("карточка");
+
+    let router = app(dir.path(), vec![]);
+    let (_, board) = call(
+        router.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": "ws-1", "name": "dsh-kanban" })),
+    )
+    .await;
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+    let (status, outcome) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/import"),
+        Some(TOKEN),
+        Some(json!({ "path": dir.path().join(".kanban").to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{outcome}");
+    assert_eq!(outcome["imported"], 1);
+
+    let (_, cards) = call(
+        router,
+        "GET",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let card = &cards["cards"][0];
+    assert_eq!(card["column"], "merged");
+    assert_eq!(card["role"], "dispatcher");
+    assert_eq!(card["spec"], "005");
+    assert_eq!(card["branch"], "task/062");
+    assert_eq!(card["worktree"], "/tmp/worktrees/062");
+    assert_eq!(card["tokens"], 719_587_955);
+    assert!(
+        card["note"].as_str().unwrap_or_default().contains("422 ok"),
+        "{card}"
+    );
+    assert_eq!(card["acceptance"].as_array().expect("критерии").len(), 2);
+}
