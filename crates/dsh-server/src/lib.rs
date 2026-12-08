@@ -103,6 +103,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(routes::list_cards).post(routes::create_card),
         )
         .route("/v1/boards/{id}/claim", post(routes::claim_card))
+        .route(
+            "/v1/boards/{id}/maintenance",
+            post(routes::board_maintenance),
+        )
+        .route("/v1/boards/{id}/aging", get(routes::board_aging))
+        .route("/v1/boards/{id}/events", get(routes::stream_board_events))
+        .route("/v1/cards/{id}/renew", post(routes::renew_card))
         .route("/v1/cards/{id}", get(routes::get_card))
         .route("/v1/cards/{id}/move", post(routes::move_card))
         .route("/v1/cards/{id}/nack", post(routes::nack_card))

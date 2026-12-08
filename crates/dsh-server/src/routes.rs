@@ -1342,3 +1342,124 @@ fn kanban_error(error: dsh_kanban::KanbanError) -> ApiError {
         other => internal(other),
     }
 }
+
+/// `POST /v1/cards/{id}/renew` — продлить аренду карточки.
+pub async fn renew_card(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.kanban.clone();
+    let card = tokio::task::spawn_blocking(move || store.renew_lease(&id))
+        .await
+        .map_err(|error| internal(format!("аренда упала: {error}")))?
+        .map_err(kanban_error)?;
+    Ok(Json(json!({ "card": card })))
+}
+
+/// Запрос обслуживания доски.
+#[derive(Debug, Deserialize)]
+pub struct MaintenanceRequest {
+    /// TTL аренды, ms (по умолчанию 10 минут).
+    #[serde(default)]
+    pub lease_ttl_ms: Option<i64>,
+    /// Порог пинга гейта, ms (по умолчанию 90 минут).
+    #[serde(default)]
+    pub gate_ping_ms: Option<i64>,
+    /// Порог передачи гейта, ms (по умолчанию 3 часа).
+    #[serde(default)]
+    pub gate_reassign_ms: Option<i64>,
+    /// Порог инцидента гейта, ms (по умолчанию сутки).
+    #[serde(default)]
+    pub gate_incident_ms: Option<i64>,
+}
+
+/// `POST /v1/boards/{id}/maintenance` — освободить истёкшие аренды и выдать события SLA.
+pub async fn board_maintenance(
+    State(state): State<Arc<AppState>>,
+    Path(board_id): Path<String>,
+    Json(request): Json<MaintenanceRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.kanban.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let released =
+            store.expire_leases(&board_id, request.lease_ttl_ms.unwrap_or(10 * 60 * 1000))?;
+        let sla = store.check_sla(
+            &board_id,
+            request.gate_ping_ms.unwrap_or(90 * 60 * 1000),
+            request.gate_reassign_ms.unwrap_or(3 * 60 * 60 * 1000),
+            request.gate_incident_ms.unwrap_or(24 * 60 * 60 * 1000),
+        )?;
+        Ok::<_, dsh_kanban::KanbanError>((released, sla))
+    })
+    .await
+    .map_err(|error| internal(format!("обслуживание доски упало: {error}")))?
+    .map_err(kanban_error)?;
+
+    Ok(Json(json!({
+        "released": outcome.0,
+        "sla": outcome.1.iter().map(|(card_id, level)| json!({ "card_id": card_id, "event": level })).collect::<Vec<_>>(),
+    })))
+}
+
+/// `GET /v1/boards/{id}/aging` — возраст карточек на ревью.
+pub async fn board_aging(
+    State(state): State<Arc<AppState>>,
+    Path(board_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.kanban.clone();
+    let aging = tokio::task::spawn_blocking(move || store.gate_aging(&board_id))
+        .await
+        .map_err(|error| internal(format!("aging упал: {error}")))?
+        .map_err(kanban_error)?;
+    Ok(Json(json!({
+        "aging": aging
+            .into_iter()
+            .map(|(card_id, age_ms)| json!({ "card_id": card_id, "age_ms": age_ms }))
+            .collect::<Vec<_>>(),
+    })))
+}
+
+/// Параметры потока событий доски.
+#[derive(Debug, Deserialize)]
+pub struct BoardEventsQuery {
+    /// Начать после этого `seq`.
+    #[serde(default)]
+    pub since: Option<i64>,
+}
+
+/// `GET /v1/boards/{id}/events` — SSE-поток событий доски.
+pub async fn stream_board_events(
+    State(state): State<Arc<AppState>>,
+    Path(board_id): Path<String>,
+    Query(query): Query<BoardEventsQuery>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok());
+    let mut since = last_event_id.or(query.since).unwrap_or(0);
+    let store = state.kanban.clone();
+
+    let stream = async_stream::stream! {
+        loop {
+            let store = store.clone();
+            let board = board_id.clone();
+            let batch = tokio::task::spawn_blocking(move || store.events(&board, since, 100))
+                .await
+                .unwrap_or_else(|_| Ok(Vec::new()))
+                .unwrap_or_default();
+            for event in batch {
+                since = event.seq;
+                let data = serde_json::to_string(&event).unwrap_or_default();
+                yield Ok(Event::default()
+                    .id(event.seq.to_string())
+                    .event(event.event_type)
+                    .data(data));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}

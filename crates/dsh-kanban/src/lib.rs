@@ -16,6 +16,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+/// Сколько раз карточку можно взять в работу до dead-letter.
+pub const MAX_ATTEMPTS: usize = 3;
+
+/// Событие доски (для SSE).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardEvent {
+    /// Монотонный номер события на доске.
+    pub seq: i64,
+    /// Карточка (если событие про карточку).
+    pub card_id: Option<String>,
+    /// Тип события.
+    pub event_type: String,
+    /// Кто инициатор.
+    pub actor: String,
+    /// Полезная нагрузка JSON.
+    pub payload: String,
+    /// Время события, ms UNIX.
+    pub created_at_ms: i64,
+}
+
 /// Ошибка канбана.
 #[derive(Debug, thiserror::Error)]
 pub enum KanbanError {
@@ -160,6 +180,12 @@ pub struct Card {
     pub created_at_ms: i64,
     /// Время обновления, ms UNIX.
     pub updated_at_ms: i64,
+    /// Сколько раз карточку брали в работу.
+    pub attempts: u32,
+    /// Когда взята в работу (аренда), ms UNIX.
+    pub leased_at_ms: Option<i64>,
+    /// Когда ушла на ревью, ms UNIX (для SLA гейта).
+    pub review_started_at_ms: Option<i64>,
     /// Критерии приёмки.
     pub acceptance: Vec<Acceptance>,
     /// Зависимости (id карточек).
@@ -216,7 +242,10 @@ CREATE TABLE IF NOT EXISTS cards (
     branch TEXT,
     blocked_reason TEXT,
     created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    leased_at_ms INTEGER,
+    review_started_at_ms INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS card_acceptance (
@@ -279,6 +308,14 @@ impl KanbanStore {
 
     fn from_connection(connection: Connection) -> Result<Self, KanbanError> {
         connection.execute_batch(SCHEMA)?;
+        // Миграции старых баз: добавляем колонки, если их ещё нет.
+        for statement in [
+            "ALTER TABLE cards ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE cards ADD COLUMN leased_at_ms INTEGER",
+            "ALTER TABLE cards ADD COLUMN review_started_at_ms INTEGER",
+        ] {
+            let _ = connection.execute(statement, []);
+        }
         Ok(Self {
             conn: Mutex::new(connection),
         })
@@ -517,7 +554,9 @@ impl KanbanStore {
             connection.execute(
                 "UPDATE cards
                     SET column_key = ?1, owner = ?2, version = version + 1, updated_at_ms = ?3,
-                        blocked_reason = CASE WHEN ?1 = 'blocked' THEN blocked_reason ELSE NULL END
+                        blocked_reason = CASE WHEN ?1 = 'blocked' THEN blocked_reason ELSE NULL END,
+                        leased_at_ms = CASE WHEN ?1 = 'in-progress' THEN ?3 ELSE NULL END,
+                        review_started_at_ms = CASE WHEN ?1 = 'review' THEN ?3 ELSE NULL END
                   WHERE id = ?4",
                 params![to.as_str(), owner, now_ms(), id],
             )?;
@@ -581,7 +620,9 @@ impl KanbanStore {
             };
             connection.execute(
                 "UPDATE cards
-                    SET column_key = 'in-progress', owner = ?1, version = version + 1, updated_at_ms = ?2
+                    SET column_key = 'in-progress', owner = ?1, version = version + 1,
+                        updated_at_ms = ?2, leased_at_ms = ?2, attempts = attempts + 1,
+                        review_started_at_ms = NULL
                   WHERE id = ?3",
                 params![owner, now_ms(), card_id],
             )?;
@@ -652,6 +693,227 @@ impl KanbanStore {
         )?;
         self.load_card(&connection, card_id)?
             .ok_or_else(|| KanbanError::NotFound(card_id.to_owned()))
+    }
+
+    /// Продлить аренду карточки, которая в работе.
+    ///
+    /// # Errors
+    ///
+    /// [`KanbanError::Rule`], если карточка не в работе.
+    pub fn renew_lease(&self, id: &str) -> Result<Card, KanbanError> {
+        let connection = self.lock();
+        let card = self
+            .load_card(&connection, id)?
+            .ok_or_else(|| KanbanError::NotFound(id.to_owned()))?;
+        if card.column != Column::InProgress {
+            return Err(KanbanError::Rule(
+                "продлить аренду можно только у карточки в работе".to_owned(),
+            ));
+        }
+        connection.execute(
+            "UPDATE cards SET leased_at_ms = ?1, updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms(), id],
+        )?;
+        self.record_event(
+            &connection,
+            &card.board_id,
+            Some(id),
+            "card.lease_renewed",
+            "api",
+            "{}",
+        )?;
+        self.load_card(&connection, id)?
+            .ok_or_else(|| KanbanError::NotFound(id.to_owned()))
+    }
+
+    /// Освободить карточки с истёкшей арендой.
+    ///
+    /// Карточка возвращается в `ready`, `attempts` уже увеличен при клейме. После
+    /// [`MAX_ATTEMPTS`] попыток карточка уходит в `blocked` (dead-letter): автоматика её больше не берёт.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn expire_leases(
+        &self,
+        board_id: &str,
+        lease_ttl_ms: i64,
+    ) -> Result<Vec<Card>, KanbanError> {
+        let connection = self.lock();
+        connection.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<Vec<Card>, KanbanError> {
+            let now = now_ms();
+            let mut released = Vec::new();
+            let mut statement = connection.prepare(
+                "SELECT id FROM cards
+                  WHERE board_id = ?1 AND column_key = 'in-progress'
+                    AND leased_at_ms IS NOT NULL AND leased_at_ms <= ?2",
+            )?;
+            let ids = statement
+                .query_map(params![board_id, now - lease_ttl_ms], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+
+            for id in ids {
+                let card = self
+                    .load_card(&connection, &id)?
+                    .ok_or_else(|| KanbanError::NotFound(id.clone()))?;
+                if card.attempts as usize > MAX_ATTEMPTS {
+                    connection.execute(
+                        "UPDATE cards SET column_key = 'blocked', owner = NULL, leased_at_ms = NULL,
+                                          blocked_reason = 'превышено число попыток',
+                                          version = version + 1, updated_at_ms = ?1
+                          WHERE id = ?2",
+                        params![now, id],
+                    )?;
+                    self.record_event(
+                        &connection,
+                        board_id,
+                        Some(&id),
+                        "card.dead_letter",
+                        "scheduler",
+                        &serde_json::json!({ "attempts": card.attempts }).to_string(),
+                    )?;
+                } else {
+                    connection.execute(
+                        "UPDATE cards SET column_key = 'ready', owner = NULL, leased_at_ms = NULL,
+                                          version = version + 1, updated_at_ms = ?1
+                          WHERE id = ?2",
+                        params![now, id],
+                    )?;
+                    self.record_event(
+                        &connection,
+                        board_id,
+                        Some(&id),
+                        "card.lease_expired",
+                        "scheduler",
+                        &serde_json::json!({ "attempts": card.attempts }).to_string(),
+                    )?;
+                }
+                if let Some(card) = self.load_card(&connection, &id)? {
+                    released.push(card);
+                }
+            }
+            Ok(released)
+        })();
+        finish_transaction(&connection, result)
+    }
+
+    /// Возраст карточек на ревью: кандидаты на эскалацию (ADR-0004 §SLA).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn gate_aging(&self, board_id: &str) -> Result<Vec<(String, i64)>, KanbanError> {
+        let connection = self.lock();
+        self.gate_aging_inner(&connection, board_id)
+    }
+
+    /// Возраст карточек на ревью без повторного захвата блокировки.
+    fn gate_aging_inner(
+        &self,
+        connection: &Connection,
+        board_id: &str,
+    ) -> Result<Vec<(String, i64)>, KanbanError> {
+        let now = now_ms();
+        let mut statement = connection.prepare(
+            "SELECT id, review_started_at_ms FROM cards
+              WHERE board_id = ?1 AND column_key = 'review' AND review_started_at_ms IS NOT NULL
+              ORDER BY review_started_at_ms",
+        )?;
+        let rows = statement
+            .query_map(params![board_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, started)| (id, now - started))
+            .collect())
+    }
+
+    /// Создать события SLA по старению гейтов: пинг, передача, инцидент.
+    ///
+    /// Пороговые значения передаются явно, чтобы поведение было тестируемым без ожидания часов.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn check_sla(
+        &self,
+        board_id: &str,
+        ping_ms: i64,
+        reassign_ms: i64,
+        incident_ms: i64,
+    ) -> Result<Vec<(String, &'static str)>, KanbanError> {
+        let connection = self.lock();
+        let mut produced = Vec::new();
+        for (card_id, age) in self.gate_aging_inner(&connection, board_id)? {
+            let level = if age >= incident_ms {
+                "gate.incident"
+            } else if age >= reassign_ms {
+                "gate.reassign"
+            } else if age >= ping_ms {
+                "gate.ping"
+            } else {
+                continue;
+            };
+            // Не дублируем событие того же уровня: проверяем последнее событие карточки.
+            let last: Option<String> = connection
+                .query_row(
+                    "SELECT type FROM card_events WHERE card_id = ?1 AND type LIKE 'gate.%'
+                      ORDER BY seq DESC LIMIT 1",
+                    params![card_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if last.as_deref() == Some(level) {
+                continue;
+            }
+            self.record_event(
+                &connection,
+                board_id,
+                Some(&card_id),
+                level,
+                "scheduler",
+                &serde_json::json!({ "age_ms": age }).to_string(),
+            )?;
+            produced.push((card_id.clone(), level));
+        }
+        Ok(produced)
+    }
+
+    /// События доски начиная с `since` (для SSE).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn events(
+        &self,
+        board_id: &str,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<CardEvent>, KanbanError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT seq, card_id, type, actor, payload, created_at_ms FROM card_events
+              WHERE board_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+        )?;
+        let events = statement
+            .query_map(params![board_id, since, limit as i64], |row| {
+                Ok(CardEvent {
+                    seq: row.get(0)?,
+                    card_id: row.get(1)?,
+                    event_type: row.get(2)?,
+                    actor: row.get(3)?,
+                    payload: row.get(4)?,
+                    created_at_ms: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(events)
     }
 
     /// Сколько карточек занимают WIP-слоты.
@@ -776,7 +1038,7 @@ impl KanbanStore {
             .query_row(
                 "SELECT id, board_id, column_key, position, title, description, owner, role,
                         priority, version, session_id, branch, blocked_reason,
-                        created_at_ms, updated_at_ms
+                        created_at_ms, updated_at_ms, attempts, leased_at_ms, review_started_at_ms
                    FROM cards WHERE id = ?1",
                 params![id],
                 |row| {
@@ -796,6 +1058,9 @@ impl KanbanStore {
                         row.get::<_, Option<String>>(12)?,
                         row.get::<_, i64>(13)?,
                         row.get::<_, i64>(14)?,
+                        row.get::<_, i64>(15)?,
+                        row.get::<_, Option<i64>>(16)?,
+                        row.get::<_, Option<i64>>(17)?,
                     ))
                 },
             )
@@ -816,6 +1081,9 @@ impl KanbanStore {
             blocked_reason,
             created_at_ms,
             updated_at_ms,
+            attempts,
+            leased_at_ms,
+            review_started_at_ms,
         )) = row
         else {
             return Ok(None);
@@ -855,6 +1123,9 @@ impl KanbanStore {
             blocked_reason,
             created_at_ms,
             updated_at_ms,
+            attempts: attempts as u32,
+            leased_at_ms,
+            review_started_at_ms,
             acceptance,
             depends,
         }))
@@ -1096,5 +1367,123 @@ mod tests {
         assert_eq!(nacked.column, Column::Ready);
         assert!(nacked.owner.is_none());
         assert_eq!(store.wip_used(&board.id).expect("wip"), 0);
+    }
+}
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+
+    fn setup() -> (KanbanStore, Board) {
+        let store = KanbanStore::open_in_memory().expect("база");
+        let board = store.create_board("ws-1", "проект", 3).expect("доска");
+        (store, board)
+    }
+
+    fn ready_card(store: &KanbanStore, board_id: &str, title: &str) -> Card {
+        let card = store
+            .create_card(NewCard {
+                board_id: board_id.to_owned(),
+                title: title.to_owned(),
+                description: String::new(),
+                role: Some("worker".to_owned()),
+                priority: 0,
+                acceptance: vec!["готово".to_owned()],
+                depends: Vec::new(),
+                session_id: None,
+                branch: None,
+            })
+            .expect("карточка");
+        store
+            .move_card(&card.id, Column::Ready, "manager", None)
+            .expect("ready")
+    }
+
+    #[test]
+    fn expired_lease_returns_card_to_ready() {
+        let (store, board) = setup();
+        let card = ready_card(&store, &board.id, "работа");
+        let claimed = store
+            .claim_next(&board.id, "worker", "worker-1")
+            .expect("claim")
+            .expect("карточка");
+        assert_eq!(claimed.attempts, 1);
+
+        // Аренда «истекла»: TTL = 0.
+        let released = store.expire_leases(&board.id, 0).expect("истечение");
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].column, Column::Ready);
+        assert!(released[0].owner.is_none());
+
+        // Сигнатура в БД подтверждает.
+        let fresh = store.get_card(&card.id).expect("чтение").expect("есть");
+        assert_eq!(fresh.column, Column::Ready);
+    }
+
+    #[test]
+    fn attempts_above_limit_go_to_dead_letter() {
+        let (store, board) = setup();
+        let card = ready_card(&store, &board.id, "проблемная");
+
+        for _ in 0..=MAX_ATTEMPTS {
+            let claimed = store
+                .claim_next(&board.id, "worker", "worker-1")
+                .expect("claim")
+                .expect("карточка");
+            assert_eq!(claimed.id, card.id);
+            store.expire_leases(&board.id, 0).expect("истечение");
+        }
+
+        let stored = store.get_card(&card.id).expect("чтение").expect("есть");
+        assert_eq!(stored.column, Column::Blocked);
+        assert_eq!(
+            stored.blocked_reason.as_deref(),
+            Some("превышено число попыток")
+        );
+    }
+
+    #[test]
+    fn sla_events_are_emitted_once_per_level() {
+        let (store, board) = setup();
+        let card = ready_card(&store, &board.id, "на ревью");
+        store
+            .claim_next(&board.id, "worker", "worker-1")
+            .expect("claim");
+        store
+            .move_card(&card.id, Column::Review, "worker-1", None)
+            .expect("review");
+
+        // Порог пина — 0: сразу срабатывает.
+        let produced = store
+            .check_sla(&board.id, 0, 10_000_000, 20_000_000)
+            .expect("sla");
+        assert_eq!(produced.len(), 1);
+        assert_eq!(produced[0].1, "gate.ping");
+
+        // Повтор не дублирует событие того же уровня.
+        let again = store
+            .check_sla(&board.id, 0, 10_000_000, 20_000_000)
+            .expect("sla");
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn events_are_streamed_by_seq() {
+        let (store, board) = setup();
+        let card = ready_card(&store, &board.id, "события");
+        let first_batch = store.events(&board.id, 0, 100).expect("события");
+        assert!(
+            first_batch
+                .iter()
+                .any(|event| event.event_type == "card.created")
+        );
+
+        let last_seq = first_batch.last().expect("событие").seq;
+        store
+            .move_card(&card.id, Column::InProgress, "worker-1", None)
+            .expect("в работу");
+        let fresh = store.events(&board.id, last_seq, 100).expect("события");
+        assert_eq!(fresh.len(), 1);
+        assert!(fresh[0].event_type.contains("moved"));
     }
 }
