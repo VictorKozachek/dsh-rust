@@ -2066,3 +2066,244 @@ fn sre_error(error: dsh_sre::SreError) -> ApiError {
         dsh_sre::SreError::NotFound(detail) => ApiError::not_found(detail),
     }
 }
+
+/// Запрос создания цели.
+#[derive(Debug, Deserialize)]
+pub struct CreateGoalRequest {
+    /// Воркспейс.
+    pub workspace_id: String,
+    /// Название.
+    pub title: String,
+    /// Формулировка.
+    pub objective: String,
+    /// Автор.
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+/// `POST /v1/goals` — создать цель (черновик, версия 1).
+pub async fn create_goal(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<CreateGoalRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let store = state.goals.clone();
+    let goal = tokio::task::spawn_blocking(move || {
+        store.create(
+            &request.workspace_id,
+            &request.title,
+            &request.objective,
+            request.author.as_deref().unwrap_or("human"),
+        )
+    })
+    .await
+    .map_err(|error| internal(format!("создание цели упало: {error}")))?
+    .map_err(goal_error)?;
+    Ok((StatusCode::CREATED, Json(json!({ "goal": goal }))))
+}
+
+/// Параметры списка целей.
+#[derive(Debug, Deserialize)]
+pub struct GoalsQuery {
+    /// Воркспейс.
+    pub workspace_id: String,
+}
+
+/// `GET /v1/goals` — цели воркспейса.
+pub async fn list_goals(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<GoalsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.goals.clone();
+    let goals = tokio::task::spawn_blocking(move || store.list(&query.workspace_id))
+        .await
+        .map_err(|error| internal(format!("список целей упал: {error}")))?
+        .map_err(goal_error)?;
+    Ok(Json(json!({ "goals": goals, "count": goals.len() })))
+}
+
+/// `GET /v1/goals/{id}` — цель.
+pub async fn get_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.goals.clone();
+    let goal_id = id.clone();
+    let goal = tokio::task::spawn_blocking(move || store.get(&goal_id))
+        .await
+        .map_err(|error| internal(format!("чтение цели упало: {error}")))?
+        .map_err(goal_error)?
+        .ok_or_else(|| ApiError::not_found(format!("цель `{id}` не найдена")))?;
+    Ok(Json(json!({ "goal": goal })))
+}
+
+/// Запрос новой версии формулировки.
+#[derive(Debug, Deserialize)]
+pub struct ReviseGoalRequest {
+    /// Новая формулировка.
+    pub objective: String,
+    /// Что изменилось.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// Автор.
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+/// `POST /v1/goals/{id}/versions` — новая версия формулировки.
+pub async fn revise_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<ReviseGoalRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.goals.clone();
+    let goal = tokio::task::spawn_blocking(move || {
+        store.revise(
+            &id,
+            &request.objective,
+            request.note.as_deref(),
+            request.author.as_deref().unwrap_or("human"),
+        )
+    })
+    .await
+    .map_err(|error| internal(format!("правка цели упала: {error}")))?
+    .map_err(goal_error)?;
+    Ok(Json(json!({ "goal": goal })))
+}
+
+/// Запрос утверждения версии.
+#[derive(Debug, Deserialize)]
+pub struct ApproveGoalRequest {
+    /// Версия.
+    pub version: u32,
+    /// Кто утверждает.
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+/// `POST /v1/goals/{id}/approve` — утвердить версию.
+pub async fn approve_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<ApproveGoalRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.goals.clone();
+    let goal = tokio::task::spawn_blocking(move || {
+        store.approve(
+            &id,
+            request.version,
+            request.actor.as_deref().unwrap_or("human"),
+        )
+    })
+    .await
+    .map_err(|error| internal(format!("утверждение цели упало: {error}")))?
+    .map_err(goal_error)?;
+    Ok(Json(json!({ "goal": goal })))
+}
+
+/// `POST /v1/goals/{id}/start` — «ПОЕХАЛИ»: начать работу по утверждённой версии.
+pub async fn start_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.goals.clone();
+    let goal = tokio::task::spawn_blocking(move || store.start(&id))
+        .await
+        .map_err(|error| internal(format!("старт цели упал: {error}")))?
+        .map_err(goal_error)?;
+    Ok(Json(json!({ "goal": goal })))
+}
+
+/// Запрос паузы.
+#[derive(Debug, Deserialize)]
+pub struct PauseGoalRequest {
+    /// Причина.
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// `POST /v1/goals/{id}/pause` — приостановить.
+pub async fn pause_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<PauseGoalRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.goals.clone();
+    let goal = tokio::task::spawn_blocking(move || store.pause(&id, &request.reason))
+        .await
+        .map_err(|error| internal(format!("пауза цели упала: {error}")))?
+        .map_err(goal_error)?;
+    Ok(Json(json!({ "goal": goal })))
+}
+
+/// `POST /v1/goals/{id}/complete` — завершить цель.
+pub async fn complete_goal(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.goals.clone();
+    let goal = tokio::task::spawn_blocking(move || store.complete(&id))
+        .await
+        .map_err(|error| internal(format!("завершение цели упало: {error}")))?
+        .map_err(goal_error)?;
+    Ok(Json(json!({ "goal": goal })))
+}
+
+/// Запрос плана.
+#[derive(Debug, Deserialize)]
+pub struct SetPlanRequest {
+    /// Шаги: заголовок и роль.
+    pub steps: Vec<PlanStepRequest>,
+}
+
+/// Шаг плана в запросе.
+#[derive(Debug, Deserialize)]
+pub struct PlanStepRequest {
+    /// Заголовок.
+    pub title: String,
+    /// Роль.
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+/// `POST /v1/goals/{id}/plan` — задать план.
+pub async fn set_goal_plan(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<SetPlanRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.goals.clone();
+    let steps: Vec<(String, Option<String>)> = request
+        .steps
+        .into_iter()
+        .map(|step| (step.title, step.role))
+        .collect();
+    let goal = tokio::task::spawn_blocking(move || store.set_plan(&id, &steps))
+        .await
+        .map_err(|error| internal(format!("план цели упал: {error}")))?
+        .map_err(goal_error)?;
+    Ok(Json(json!({ "goal": goal })))
+}
+
+/// `POST /v1/goals/{id}/plan/{position}/complete` — отметить шаг плана.
+pub async fn complete_goal_step(
+    State(state): State<Arc<AppState>>,
+    Path((id, position)): Path<(String, usize)>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.goals.clone();
+    let goal = tokio::task::spawn_blocking(move || store.complete_step(&id, position))
+        .await
+        .map_err(|error| internal(format!("шаг плана упал: {error}")))?
+        .map_err(goal_error)?;
+    Ok(Json(json!({ "goal": goal })))
+}
+
+/// Ошибки целей → HTTP.
+fn goal_error(error: dsh_goal::GoalError) -> ApiError {
+    match error {
+        dsh_goal::GoalError::NotFound(detail) => ApiError::not_found(detail),
+        dsh_goal::GoalError::Rule(detail) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "goal_rule", detail)
+        }
+        other => internal(other),
+    }
+}

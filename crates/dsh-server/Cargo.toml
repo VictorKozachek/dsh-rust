@@ -16,6 +16,7 @@ dsh-channel = { path = "../dsh-channel" }
 dsh-kanban = { path = "../dsh-kanban" }
 dsh-memory = { path = "../dsh-memory" }
 dsh-policy = { path = "../dsh-policy" }
+dsh-goal = { path = "../dsh-goal" }
 dsh-sre = { path = "../dsh-sre" }
 reqwest = { workspace = true }
 dsh-preset = { path = "../dsh-preset" }

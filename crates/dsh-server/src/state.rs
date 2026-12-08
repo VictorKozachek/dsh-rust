@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use dsh_channel::ChannelStore;
 use dsh_config::Config;
 use dsh_core::LlmProvider;
+use dsh_goal::GoalStore;
 use dsh_kanban::KanbanStore;
 use dsh_memory::MemoryStore;
 use dsh_preset::PresetStore;
@@ -263,6 +264,8 @@ pub struct AppState {
     pub capabilities: Capabilities,
     /// SRE-контур: метрики и инциденты.
     pub sre: Arc<Sre>,
+    /// Цели с версиями и планом.
+    pub goals: Arc<GoalStore>,
 }
 
 impl AppState {
@@ -302,6 +305,12 @@ impl AppState {
             memory,
             capabilities: Capabilities::default(),
             sre: Arc::new(Sre::new(dsh_sre::Thresholds::default())),
+            goals: Arc::new(
+                GoalStore::open(&data_dir.join("goals.db")).unwrap_or_else(|error| {
+                    eprintln!("dsh-server: цели недоступны, работаю в памяти: {error}");
+                    GoalStore::open_in_memory().expect("цели в ОЗУ должны открываться")
+                }),
+            ),
             channels: Arc::new(
                 ChannelStore::open(&data_dir.join("channels.db")).unwrap_or_else(|error| {
                     eprintln!("dsh-server: каналы недоступны, работаю в памяти: {error}");

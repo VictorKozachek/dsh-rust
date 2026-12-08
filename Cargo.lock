@@ -487,6 +487,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dsh-goal"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "dsh-kanban"
 version = "0.1.0"
 dependencies = [
@@ -569,6 +580,7 @@ dependencies = [
  "dsh-channel",
  "dsh-config",
  "dsh-core",
+ "dsh-goal",
  "dsh-kanban",
  "dsh-llm",
  "dsh-memory",
