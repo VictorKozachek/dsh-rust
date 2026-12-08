@@ -33,6 +33,7 @@ http-body-util = { workspace = true }
 tempfile = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 wiremock = { workspace = true }
+async-trait = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [[bin]]

@@ -327,6 +327,7 @@ pub struct PostMessageRequest {
 pub async fn post_message(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<PostMessageRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if request.content.trim().is_empty() {
@@ -341,6 +342,43 @@ pub async fn post_message(
         return Err(ApiError::not_found(format!("сессия `{id}` не найдена")));
     }
     state.ensure_runtime(&id).await;
+
+    // Идемпотентность: повтор с тем же ключом не создаёт второй ход (ADR-0002 §5).
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    if let Some(key) = &idempotency_key {
+        let known = state.idempotency.lock().await;
+        if let Some(found) = known.get(key)
+            && found.session_id == id
+        {
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "accepted": true,
+                    "session_id": found.session_id,
+                    "turn_id": found.turn_id,
+                    "queue_position": 1,
+                    "idempotent": true,
+                })),
+            ));
+        }
+    }
+
+    // Слоты: сверх лимита одновременных ходов — честный отказ с задержкой (ADR-0007 §4).
+    let permit = match state.slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "server_busy",
+                "достигнут лимит одновременных ходов",
+            )
+            .with(json!({ "retry_after_ms": 2_000 })));
+        }
+    };
+
     let turn_id = format!(
         "t-{}-{}",
         now_ms(),
@@ -355,6 +393,17 @@ pub async fn post_message(
         );
     }
 
+    if let Some(key) = idempotency_key {
+        state.idempotency.lock().await.insert(
+            key,
+            crate::state::IdempotentTurn {
+                session_id: id.clone(),
+                turn_id: turn_id.clone(),
+                at: std::time::SystemTime::now(),
+            },
+        );
+    }
+
     let state_for_task = state.clone();
     let id_for_task = id.clone();
     let turn_for_task = turn_id.clone();
@@ -365,6 +414,7 @@ pub async fn post_message(
             turn_for_task,
             request.content,
             cancel,
+            permit,
         )
         .await;
     });
@@ -404,24 +454,54 @@ pub async fn stream_events(
     let mut since = last_event_id.or(query.after_seq).unwrap_or(0);
 
     let reader = open_reader(&state, &id).await?;
+    let mut live = state.bus.subscribe(&id).await;
     let stream = async_stream::stream! {
         loop {
+            // 1. Догоняем журнал: он источник правды и воспроизводится при реконнекте.
             let batch = reader
                 .read_range(since.saturating_add(1), u64::MAX)
                 .await
                 .unwrap_or_default();
-            let mut produced = 0usize;
             for envelope in batch.into_iter().take(200) {
                 since = envelope.seq;
-                produced += 1;
                 let data = serde_json::to_string(&envelope).unwrap_or_default();
                 yield Ok(Event::default()
                     .id(envelope.seq.to_string())
                     .event(event_name(&envelope))
                     .data(data));
             }
-            if produced == 0 {
-                tokio::time::sleep(Duration::from_millis(250)).await;
+
+            // 2. Ждём либо новое событие журнала, либо живой дельты стрима.
+            tokio::select! {
+                received = live.recv() => {
+                    match received {
+                        Ok(crate::state::LiveEvent::TextDelta(delta)) => {
+                            let data = json!({
+                                "seq": since,
+                                "type": "text_delta",
+                                "delta": delta,
+                            });
+                            yield Ok(Event::default()
+                                .event("text_delta")
+                                .data(data.to_string()));
+                        }
+                        Ok(crate::state::LiveEvent::ReasoningDelta(delta)) => {
+                            let data = json!({
+                                "seq": since,
+                                "type": "reasoning_delta",
+                                "delta": delta,
+                            });
+                            yield Ok(Event::default()
+                                .event("reasoning_delta")
+                                .data(data.to_string()));
+                        }
+                        Err(_) => {
+                            // Подписчик отстал или канал закрыт: ждём следующего опроса журнала.
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
     };
