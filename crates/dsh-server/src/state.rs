@@ -316,6 +316,14 @@ impl AppState {
         None
     }
 
+    /// Заголовок сессии по идентификатору.
+    pub async fn session_meta(&self, id: &str) -> Option<dsh_session::SessionMeta> {
+        dsh_session::SessionPaths::new(self.session_dir(id))
+            .read_meta()
+            .await
+            .ok()
+    }
+
     /// Текущее состояние сессии.
     pub async fn runtime(&self, id: &str) -> Option<SessionRuntime> {
         self.sessions.lock().await.get(id).cloned()
