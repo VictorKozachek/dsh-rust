@@ -14,11 +14,18 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+dsh-agent = { path = "../dsh-agent" }
 dsh-config = { path = "../dsh-config" }
+dsh-core = { path = "../dsh-core" }
+dsh-llm = { path = "../dsh-llm" }
+dsh-tools = { path = "../dsh-tools" }
 serde_json = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+wiremock = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,8 +1,8 @@
 ---
 id: K-005
 title: Агентский цикл с tool-calling + команда `dsh run`
-status: backlog
-owner: -
+status: done
+owner: lead (solo)
 depends: [K-001, K-002, K-003, K-004, K-006]
 touches: [crates/dsh-core/src/agent, crates/dsh-cli/src/commands/run.rs]
 ---
@@ -32,3 +32,17 @@ touches: [crates/dsh-core/src/agent, crates/dsh-cli/src/commands/run.rs]
 - Журнал (K-006) можно подключать через трейт `SessionStore`; для интеграционного теста — `InMemoryStore`.
 - Стриминг в stdout: `tokio::io::stdout()` + `flush` после каждой дельты.
 - Лимит шагов по умолчанию 32, конфигурируемый.
+
+## Итог (2026-12-08)
+Крейт `dsh-agent`: `Agent::run(messages, sink)` — шаги модели, исполнение инструментов, лимит шагов
+(`CoreError::MaxSteps`), ошибки инструментов как результат (`is_error`) без падения цикла,
+события `AgentEvent` (StepStarted/TextDelta/ReasoningDelta/ToolCallStarted/Finished/TurnFinished),
+`TurnOutcome {reason, steps, usage}`. Отмена — ошибка приёмника (`CoreError::Cancelled`).
+
+CLI: `dsh run <prompt> [--model] [--max-steps]` — стримит текст в stdout, tool-calls в stderr при `--verbose`,
+коды выхода 0/1/130. Провайдер и реестр собираются из конфигурации (base_url, ключ из `Secret::expose()`,
+workspace из `tools.workspace`).
+
+Тесты: 5 unit цикла (текст, tool-call → второй шаг, неизвестный инструмент, лимит шагов, отмена) +
+2 интеграционных CLI, включая **сквозной сценарий CLI → провайдер → SSE → stdout** на wiremock.
+Всего в workspace 168 тестов.
