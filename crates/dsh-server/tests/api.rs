@@ -1027,3 +1027,96 @@ async fn kanban_claim_respects_wip_and_rules() {
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(done["card"]["column"], "done");
 }
+
+/// Канбан: обслуживание доски освобождает истёкшие аренды и отдаёт события.
+#[tokio::test]
+async fn board_maintenance_releases_lease_and_streams_events() {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (_, board) = call(
+        router.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": "ws-1", "name": "проект", "wip_limit": 3 })),
+    )
+    .await;
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+
+    let (_, card) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        Some(json!({ "title": "работа", "role": "worker", "acceptance": ["готово"] })),
+    )
+    .await;
+    let card_id = card["card"]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{card_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "ready", "actor": "manager" })),
+    )
+    .await;
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/claim"),
+        Some(TOKEN),
+        Some(json!({ "role": "worker", "owner": "worker-1" })),
+    )
+    .await;
+
+    // TTL = 0: аренда сразу истекла, карточка вернулась в ready.
+    let (status, maintenance) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/maintenance"),
+        Some(TOKEN),
+        Some(json!({ "lease_ttl_ms": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{maintenance}");
+    assert_eq!(maintenance["released"][0]["column"], "ready");
+
+    // Карточка после обслуживания — снова в ready.
+    let (_, card) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/cards/{card_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(card["card"]["column"], "ready");
+
+    // SSE доски отдаёт события.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/boards/{board_id}/events"))
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let frame = tokio::time::timeout(Duration::from_secs(3), body.frame())
+        .await
+        .expect("фрейм вовремя")
+        .expect("фрейм есть")
+        .expect("валиден");
+    let text = String::from_utf8_lossy(&frame.into_data().expect("данные")).into_owned();
+    assert!(
+        text.contains("card.created") || text.contains("card."),
+        "{text}"
+    );
+}
