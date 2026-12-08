@@ -67,6 +67,12 @@ impl SessionWriter {
                     created_at_ms: now_ms(),
                     format_version: FORMAT_VERSION,
                     truncated_tail: false,
+                    workspace_id: None,
+                    role: None,
+                    title: None,
+                    preset_id: None,
+                    preset_version: None,
+                    archived_at_ms: None,
                 };
                 paths.write_meta(&meta).await?;
                 meta
@@ -89,6 +95,28 @@ impl SessionWriter {
             fsync_every: DEFAULT_FSYNC_EVERY,
             pending_writes: 0,
         })
+    }
+
+    /// Открыть сессию с готовым заголовком (воркспейс, роль, пресет).
+    ///
+    /// Если `meta.json` уже есть, заголовок не перезаписывается: правка метаданных — отдельная операция.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки ввода-вывода при создании каталога или записи заголовка.
+    pub async fn open_with_meta(
+        root: impl AsRef<Path>,
+        meta: SessionMeta,
+    ) -> Result<Self, SessionError> {
+        let paths = SessionPaths::new(root.as_ref());
+        tokio::fs::create_dir_all(paths.root()).await?;
+        tokio::fs::create_dir_all(paths.artifacts()).await?;
+        if !paths.meta().exists() {
+            paths.write_meta(&meta).await?;
+        }
+        let mut writer = Self::open(paths.root(), &meta.id, &meta.model).await?;
+        writer.meta = paths.read_meta().await?;
+        Ok(writer)
     }
 
     /// Задать пределы ротации (для тестов и тонкой настройки).

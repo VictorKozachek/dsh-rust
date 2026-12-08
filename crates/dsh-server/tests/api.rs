@@ -626,3 +626,122 @@ async fn presets_are_versioned() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
 }
+
+/// Роль-центричные сессии: повторный create возвращает живую сессию роли, force создаёт новую.
+#[tokio::test]
+async fn role_session_is_reused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let (first_status, first) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker" })),
+    )
+    .await;
+    assert_eq!(first_status, StatusCode::CREATED, "{first}");
+    let first_id = first["id"].as_str().expect("id").to_owned();
+
+    let (second_status, second) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker" })),
+    )
+    .await;
+    assert_eq!(second_status, StatusCode::OK, "{second}");
+    assert_eq!(second["id"], first_id, "роль переиспользуется");
+
+    let (third_status, third) = call(
+        router,
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "force": true })),
+    )
+    .await;
+    assert_eq!(third_status, StatusCode::CREATED);
+    assert_ne!(third["id"], first_id, "force создаёт новый экземпляр");
+}
+
+/// Сессия из пресета фиксирует версию и модель пресета.
+#[tokio::test]
+async fn session_from_preset_pins_version_and_model() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (_, preset) = call(
+        router.clone(),
+        "POST",
+        "/v1/presets",
+        Some(TOKEN),
+        Some(json!({ "name": "worker", "spec": { "model": "deepseek-reasoner" } })),
+    )
+    .await;
+    let preset_id = preset["preset"]["id"].as_str().expect("id").to_owned();
+
+    let (status, session) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "preset_id": preset_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    assert_eq!(session["model"], "deepseek-reasoner");
+
+    let id = session["id"].as_str().expect("id").to_owned();
+    let (_, details) = call(
+        router,
+        "GET",
+        &format!("/v1/sessions/{id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(details["model"], "deepseek-reasoner");
+}
+
+/// Ролевые пресеты создаются один раз и идемпотентно.
+#[tokio::test]
+async fn role_presets_are_seeded_idempotently() {
+    use dsh_server::state::{AppState, ROLE_PRESETS, seed_role_presets};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let provider: Arc<dyn dsh_core::LlmProvider> = Arc::new(MockProvider::new(vec![]));
+    let state = AppState::new(
+        test_config(dir.path()),
+        TOKEN.to_owned(),
+        provider,
+        Arc::new(ToolRegistry::new()),
+    );
+
+    seed_role_presets(&state).await.expect("сидирование");
+    seed_role_presets(&state).await.expect("повтор");
+
+    let presets = state.presets.list().await.expect("список");
+    assert_eq!(presets.len(), ROLE_PRESETS.len());
+    let names: Vec<&str> = presets.iter().map(|preset| preset.name.as_str()).collect();
+    assert!(names.contains(&"analyst"));
+    assert!(names.contains(&"worker"));
+    assert!(names.contains(&"reviewer"));
+}

@@ -207,6 +207,42 @@ impl AppState {
         sessions.entry(id.to_owned()).or_default().clone()
     }
 
+    /// Найти живую сессию роли в воркспейсе (ADR-0012: переиспользование по умолчанию).
+    ///
+    /// Сканирует заголовки сессий на диске: живых сессий десятки, а не тысячи, потому что
+    /// сессии-роли переиспользуются, а архивные в поиск не попадают.
+    pub async fn find_session_by_role(
+        &self,
+        workspace_id: &str,
+        role: &str,
+    ) -> Option<dsh_session::SessionMeta> {
+        let mut entries = tokio::fs::read_dir(self.sessions_dir()).await.ok()?;
+        let mut found: Option<dsh_session::SessionMeta> = None;
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let paths = dsh_session::SessionPaths::new(entry.path());
+            let Ok(meta) = paths.read_meta().await else {
+                continue;
+            };
+            if meta.archived_at_ms.is_some()
+                || meta.workspace_id.as_deref() != Some(workspace_id)
+                || meta.role.as_deref() != Some(role)
+            {
+                continue;
+            }
+            // Берём самую свежую сессию роли.
+            let newer = found
+                .as_ref()
+                .is_none_or(|current| meta.created_at_ms > current.created_at_ms);
+            if newer {
+                found = Some(meta);
+            }
+        }
+        found
+    }
+
     /// Текущее состояние сессии.
     pub async fn runtime(&self, id: &str) -> Option<SessionRuntime> {
         self.sessions.lock().await.get(id).cloned()
@@ -312,6 +348,61 @@ pub async fn load_or_create_token(path: &Path) -> std::io::Result<String> {
             Ok(token)
         }
     }
+}
+
+/// Встроенные ролевые пресеты (ADR-0015 §2): имя → (персона, разрешённые инструменты).
+pub const ROLE_PRESETS: &[(&str, &str, &[&str])] = &[
+    (
+        "analyst",
+        "Аналитик: разбирает концепт, задаёт вопросы, пишет документы и выводы. Ничего не ломает.",
+        &["read_file", "list_dir", "write_file"],
+    ),
+    (
+        "manager",
+        "Менеджер: держит цель и доску, нарезает карточки, следит за сроками и блокерами.",
+        &["read_file", "list_dir", "write_file"],
+    ),
+    (
+        "orchestrator",
+        "Оркестратор: распределяет работу внутри воркспейса, следит за слотами и зависимостями.",
+        &["read_file", "list_dir"],
+    ),
+    (
+        "worker",
+        "Исполнитель: пишет код и конфиги в воркспейсе, запускает проверки, не пушит и не мержит.",
+        &["read_file", "write_file", "list_dir"],
+    ),
+    (
+        "reviewer",
+        "Ревьюер: читает диффы и файлы, ищет дефекты и нарушения контрактов. Только чтение.",
+        &["read_file", "list_dir"],
+    ),
+    (
+        "tester",
+        "Тестер: проверяет поведение по критериям приёмки, фиксирует воспроизводимые сценарии. Только чтение.",
+        &["read_file", "list_dir"],
+    ),
+];
+
+/// Создать недостающие ролевые пресеты (идемпотентно: существующие не трогаются).
+///
+/// # Errors
+///
+/// Ошибки хранилища пресетов.
+pub async fn seed_role_presets(state: &AppState) -> Result<(), dsh_preset::PresetError> {
+    let existing = state.presets.list().await?;
+    for (name, persona, tools) in ROLE_PRESETS {
+        if existing.iter().any(|preset| preset.name == *name) {
+            continue;
+        }
+        let spec = dsh_preset::PresetSpec {
+            persona: Some((*persona).to_owned()),
+            tools_allow: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+            ..dsh_preset::PresetSpec::default()
+        };
+        state.presets.create(name, spec).await?;
+    }
+    Ok(())
 }
 
 /// Починить все журналы на диске (незакрытые ходы после падения).
