@@ -1,7 +1,7 @@
 ---
 id: K-023
 title: Библиотека ролевых пресетов (analyst/manager/orchestrator/worker/reviewer/tester)
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-013, K-014]
 touches: [crates/dsh-preset, presets/]

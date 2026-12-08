@@ -1,7 +1,7 @@
 ---
 id: K-022
 title: Каналы между сессиями и доставка в inbox
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-010, K-021]
 touches: [crates/dsh-server, crates/dsh-session]

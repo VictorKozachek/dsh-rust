@@ -1,7 +1,7 @@
 ---
 id: K-042
 title: Цели: модель, дерево, версии и согласование с человеком
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-025, K-041]
 touches: [crates/dsh-goal, crates/dsh-server]

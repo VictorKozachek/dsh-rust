@@ -1,7 +1,7 @@
 ---
 id: K-021
 title: Имена сессий и адресация по имени
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-010]
 touches: [crates/dsh-server, crates/dsh-session]

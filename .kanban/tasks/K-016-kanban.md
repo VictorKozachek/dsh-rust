@@ -1,7 +1,7 @@
 ---
 id: K-016
 title: Канбан: доски, карточки, WIP-валидация, claim по роли
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-015]
 touches: [crates/dsh-kanban, crates/dsh-server]

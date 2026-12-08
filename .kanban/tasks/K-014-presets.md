@@ -1,7 +1,7 @@
 ---
 id: K-014
 title: Пресеты сессий: версии, применение, создание сессии из пресета
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-013]
 touches: [crates/dsh-preset, crates/dsh-server]

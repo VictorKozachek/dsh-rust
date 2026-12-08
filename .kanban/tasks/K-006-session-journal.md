@@ -1,7 +1,7 @@
 ---
 id: K-006
 title: Журнал сессии: сегменты, потоковое чтение, чекпоинты, бюджеты памяти
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-001]
 touches: [crates/dsh-session]

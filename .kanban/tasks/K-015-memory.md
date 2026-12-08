@@ -1,7 +1,7 @@
 ---
 id: K-015
 title: Память: записи, FTS5-поиск, верификация, API `/v1/memory`
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-010]
 touches: [crates/dsh-memory, crates/dsh-server]

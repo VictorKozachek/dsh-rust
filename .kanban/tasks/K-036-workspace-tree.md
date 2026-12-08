@@ -1,7 +1,7 @@
 ---
 id: K-036
 title: Дерево воркспейсов: parent_id, вложенные пути, наследование политики
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-013]
 touches: [crates/dsh-workspace, crates/dsh-server]
