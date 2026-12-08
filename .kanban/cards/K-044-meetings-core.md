@@ -1,6 +1,6 @@
 ---
 id: K-044
-title: Встречи: комнаты, токены, приглашения, присутствие и события (адаптер медиаплатформы)
+title: Встречи: комнаты, токены LiveKit, приглашения и вебхуки присутствия
 status: backlog
 owner: -
 depends: [K-010, K-041]
@@ -9,18 +9,17 @@ touches: [crates/dsh-meeting, crates/dsh-server]
 
 ## Цель
 
-ADR-0018: наш слой встреч не зависит от медиаплатформы. Сервис выдаёт комнату и токен через адаптер
-(LiveKit / Jitsi / P2P-сигналинг), ведёт присутствие, приглашения и события.
+ADR-0018: наш сервис владеет комнатами, токенами, приглашениями и присутствием; медиа — внешний LiveKit.
+Реализация — через трейт `MediaAdapter` (чтобы смена платформы не трогала протокол).
 
 ## Критерии приёмки
 
 - [ ] `POST /v1/meetings {purpose, session_id?, participants[], ttl_secs}` → `{meeting_id, join_url, tokens[]}`.
-- [ ] Трейт `MediaAdapter`: `create_room`, `issue_token(identity, grants)`, `close_room`, `health`; реализации под выбранную платформу.
-- [ ] Имя комнаты — наш идентификатор (`dsh-<purpose>-<ulid>`), не пользовательский ввод.
-- [ ] TTL: срок жизни токена + запись в реестре встреч; принудительное завершение — через API платформы, если есть.
-- [ ] Присутствие: `POST /v1/meetings/{id}/presence {identity, joined|left}` (клиент сообщает; где платформа даёт события — дублируем).
+- [ ] Имя комнаты `dsh-<purpose>-<ulid>`; `MediaAdapter { create_room, issue_token, close_room, health }`.
+- [ ] JWT LiveKit: `roomJoin`, `room`, `canPublish`, `canSubscribe`, `canPublishSources` (`screen_share|camera|microphone`), `ttl`; роли publisher/viewer; `api_key`/`api_secret` только в credentials.
+- [ ] TTL: срок токена + `departure_timeout`; реестр встреч закрывает комнату; пустые комнаты не копятся.
+- [ ] Вебхуки LiveKit (`room_started`, `room_finished`, `participant_joined`, `participant_left`) с проверкой подписи; клиентский fallback `POST /v1/meetings/{id}/presence`.
 - [ ] События `meeting.created|joined|left|ended`; по завершении — `meeting {duration, participants}` в журнал сессии (без медиа).
 - [ ] Приглашение по каналам ADR-0016 (email/dsh-remote/UI) со ссылкой и TTL; отзыв ссылки.
-- [ ] Health: `GET /v1/health` отражает медиаплатформу; проверка = синтетическая комната и подключение, а не ping порта.
-- [ ] Секреты подписи токенов — только в credentials-слое.
-- [ ] Тест: невалидный/истёкший токен не пускает; комната закрывается по TTL; присутствие отражает вход/выход.
+- [ ] Health: `GET /v1/health` отражает LiveKit; проверка = синтетическая комната и реальное подключение, а не ping порта.
+- [ ] Тест: истёкший токен не пускает; viewer не может публиковать; комната закрывается по TTL.
