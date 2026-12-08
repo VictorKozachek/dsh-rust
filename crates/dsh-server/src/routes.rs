@@ -1051,3 +1051,294 @@ pub async fn memory_promote(
         .map_err(memory_error)?;
     Ok(Json(json!({ "entry": entry })))
 }
+
+/// Запрос создания доски.
+#[derive(Debug, Deserialize)]
+pub struct CreateBoardRequest {
+    /// Воркспейс.
+    pub workspace_id: String,
+    /// Имя.
+    pub name: String,
+    /// WIP-лимит (по умолчанию 3).
+    #[serde(default)]
+    pub wip_limit: Option<usize>,
+}
+
+/// `POST /v1/boards` — создать доску.
+pub async fn create_board(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<CreateBoardRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let store = state.kanban.clone();
+    let board = tokio::task::spawn_blocking(move || {
+        store.create_board(
+            &request.workspace_id,
+            &request.name,
+            request.wip_limit.unwrap_or(3),
+        )
+    })
+    .await
+    .map_err(|error| internal(format!("создание доски упало: {error}")))?
+    .map_err(kanban_error)?;
+    Ok((StatusCode::CREATED, Json(json!({ "board": board }))))
+}
+
+/// Параметры списка досок.
+#[derive(Debug, Deserialize)]
+pub struct BoardsQuery {
+    /// Фильтр по воркспейсу.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+/// `GET /v1/boards` — список досок.
+pub async fn list_boards(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<BoardsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.kanban.clone();
+    let workspace = query.workspace_id.clone();
+    let boards = tokio::task::spawn_blocking(move || store.list_boards(workspace.as_deref()))
+        .await
+        .map_err(|error| internal(format!("список досок упал: {error}")))?
+        .map_err(kanban_error)?;
+    Ok(Json(json!({ "boards": boards, "count": boards.len() })))
+}
+
+/// `GET /v1/boards/{id}` — доска с карточками.
+pub async fn get_board(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.kanban.clone();
+    let board_id = id.clone();
+    let (board, cards) = tokio::task::spawn_blocking(move || {
+        let board = store.get_board(&board_id)?;
+        let cards = store.list_cards(&board_id, None)?;
+        Ok::<_, dsh_kanban::KanbanError>((board, cards))
+    })
+    .await
+    .map_err(|error| internal(format!("чтение доски упало: {error}")))?
+    .map_err(kanban_error)?;
+    let board = board.ok_or_else(|| ApiError::not_found(format!("доска `{id}` не найдена")))?;
+    Ok(Json(json!({ "board": board, "cards": cards })))
+}
+
+/// Запрос создания карточки.
+#[derive(Debug, Deserialize)]
+pub struct CreateCardRequest {
+    /// Заголовок.
+    pub title: String,
+    /// Описание.
+    #[serde(default)]
+    pub description: String,
+    /// Роль.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Приоритет.
+    #[serde(default)]
+    pub priority: i64,
+    /// Критерии приёмки.
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+    /// Зависимости.
+    #[serde(default)]
+    pub depends: Vec<String>,
+    /// Сессия-исполнитель.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Ветка.
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+/// `POST /v1/boards/{id}/cards` — создать карточку в `backlog`.
+pub async fn create_card(
+    State(state): State<Arc<AppState>>,
+    Path(board_id): Path<String>,
+    Json(request): Json<CreateCardRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let store = state.kanban.clone();
+    let card = tokio::task::spawn_blocking(move || {
+        store.create_card(dsh_kanban::NewCard {
+            board_id,
+            title: request.title,
+            description: request.description,
+            role: request.role,
+            priority: request.priority,
+            acceptance: request.acceptance,
+            depends: request.depends,
+            session_id: request.session_id,
+            branch: request.branch,
+        })
+    })
+    .await
+    .map_err(|error| internal(format!("создание карточки упало: {error}")))?
+    .map_err(kanban_error)?;
+    Ok((StatusCode::CREATED, Json(json!({ "card": card }))))
+}
+
+/// Параметры списка карточек.
+#[derive(Debug, Deserialize)]
+pub struct CardsQuery {
+    /// Фильтр по колонке.
+    #[serde(default)]
+    pub column: Option<String>,
+}
+
+/// `GET /v1/boards/{id}/cards` — карточки доски.
+pub async fn list_cards(
+    State(state): State<Arc<AppState>>,
+    Path(board_id): Path<String>,
+    Query(query): Query<CardsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let column = match query.column.as_deref() {
+        Some(value) => Some(dsh_kanban::Column::parse(value).map_err(kanban_error)?),
+        None => None,
+    };
+    let store = state.kanban.clone();
+    let cards = tokio::task::spawn_blocking(move || store.list_cards(&board_id, column))
+        .await
+        .map_err(|error| internal(format!("список карточек упал: {error}")))?
+        .map_err(kanban_error)?;
+    Ok(Json(json!({ "cards": cards, "count": cards.len() })))
+}
+
+/// `GET /v1/cards/{id}` — карточка.
+pub async fn get_card(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.kanban.clone();
+    let card_id = id.clone();
+    let card = tokio::task::spawn_blocking(move || store.get_card(&card_id))
+        .await
+        .map_err(|error| internal(format!("чтение карточки упало: {error}")))?
+        .map_err(kanban_error)?
+        .ok_or_else(|| ApiError::not_found(format!("карточка `{id}` не найдена")))?;
+    Ok(Json(json!({ "card": card })))
+}
+
+/// Запрос перемещения карточки.
+#[derive(Debug, Deserialize)]
+pub struct MoveCardRequest {
+    /// Целевая колонка.
+    pub to: String,
+    /// Кто перемещает.
+    #[serde(default = "default_actor")]
+    pub actor: String,
+    /// Ожидаемая версия (оптимистичная блокировка).
+    #[serde(default)]
+    pub version: Option<u32>,
+}
+
+/// Актор по умолчанию.
+fn default_actor() -> String {
+    "api".to_owned()
+}
+
+/// `POST /v1/cards/{id}/move` — переместить карточку с проверкой правил.
+pub async fn move_card(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<MoveCardRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let to = dsh_kanban::Column::parse(&request.to).map_err(kanban_error)?;
+    let store = state.kanban.clone();
+    let card = tokio::task::spawn_blocking(move || {
+        store.move_card(&id, to, &request.actor, request.version)
+    })
+    .await
+    .map_err(|error| internal(format!("перемещение упало: {error}")))?
+    .map_err(kanban_error)?;
+    Ok(Json(json!({ "card": card })))
+}
+
+/// Запрос NACK.
+#[derive(Debug, Deserialize)]
+pub struct NackRequest {
+    /// Причина возврата.
+    pub reason: String,
+    /// Кто возвращает.
+    #[serde(default = "default_actor")]
+    pub actor: String,
+}
+
+/// `POST /v1/cards/{id}/nack` — вернуть карточку в `ready` с причиной.
+pub async fn nack_card(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(request): Json<NackRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.kanban.clone();
+    let card =
+        tokio::task::spawn_blocking(move || store.nack(&id, &request.reason, &request.actor))
+            .await
+            .map_err(|error| internal(format!("nack упал: {error}")))?
+            .map_err(kanban_error)?;
+    Ok(Json(json!({ "card": card })))
+}
+
+/// `POST /v1/cards/{id}/acceptance/{position}/complete` — закрыть критерий приёмки.
+pub async fn complete_acceptance(
+    State(state): State<Arc<AppState>>,
+    Path((id, position)): Path<(String, usize)>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.kanban.clone();
+    let card = tokio::task::spawn_blocking(move || store.complete_acceptance(&id, position))
+        .await
+        .map_err(|error| internal(format!("критерий упал: {error}")))?
+        .map_err(kanban_error)?;
+    Ok(Json(json!({ "card": card })))
+}
+
+/// Запрос claim.
+#[derive(Debug, Deserialize)]
+pub struct ClaimRequest {
+    /// Роль, для которой берём работу.
+    pub role: String,
+    /// Кто берёт.
+    #[serde(default = "default_actor")]
+    pub owner: String,
+}
+
+/// `POST /v1/boards/{id}/claim` — атомарно взять следующую работу для роли.
+pub async fn claim_card(
+    State(state): State<Arc<AppState>>,
+    Path(board_id): Path<String>,
+    Json(request): Json<ClaimRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let store = state.kanban.clone();
+    let card = tokio::task::spawn_blocking(move || {
+        store.claim_next(&board_id, &request.role, &request.owner)
+    })
+    .await
+    .map_err(|error| internal(format!("claim упал: {error}")))?
+    .map_err(kanban_error)?;
+    match card {
+        Some(card) => Ok((StatusCode::OK, Json(json!({ "card": card })))),
+        None => Ok((StatusCode::NO_CONTENT, Json(json!({ "card": null })))),
+    }
+}
+
+/// Ошибки канбана → HTTP.
+fn kanban_error(error: dsh_kanban::KanbanError) -> ApiError {
+    match error {
+        dsh_kanban::KanbanError::NotFound(detail) => ApiError::not_found(detail),
+        dsh_kanban::KanbanError::WipLimit(limit) => ApiError::new(
+            StatusCode::CONFLICT,
+            "wip_limit",
+            format!("достигнут WIP-лимит ({limit})"),
+        ),
+        dsh_kanban::KanbanError::VersionConflict { expected, actual } => ApiError::new(
+            StatusCode::CONFLICT,
+            "version_conflict",
+            format!("карточка изменена: ожидали версию {expected}, в базе {actual}"),
+        )
+        .with(json!({ "expected": expected, "actual": actual })),
+        dsh_kanban::KanbanError::Rule(detail) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "kanban_rule", detail)
+        }
+        other => internal(other),
+    }
+}

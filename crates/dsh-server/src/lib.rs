@@ -94,6 +94,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/memory/stats", get(routes::memory_stats))
         .route("/v1/memory/maintenance", post(routes::memory_maintenance))
         .route(
+            "/v1/boards",
+            get(routes::list_boards).post(routes::create_board),
+        )
+        .route("/v1/boards/{id}", get(routes::get_board))
+        .route(
+            "/v1/boards/{id}/cards",
+            get(routes::list_cards).post(routes::create_card),
+        )
+        .route("/v1/boards/{id}/claim", post(routes::claim_card))
+        .route("/v1/cards/{id}", get(routes::get_card))
+        .route("/v1/cards/{id}/move", post(routes::move_card))
+        .route("/v1/cards/{id}/nack", post(routes::nack_card))
+        .route(
+            "/v1/cards/{id}/acceptance/{position}/complete",
+            post(routes::complete_acceptance),
+        )
+        .route(
             "/v1/memory/entries/{id}/promote",
             post(routes::memory_promote),
         )
