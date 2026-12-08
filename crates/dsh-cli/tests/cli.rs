@@ -455,3 +455,119 @@ async fn resume_continues_existing_session() {
         "история должна попасть в запрос: {last_request}"
     );
 }
+
+/// CLI как клиент протокола: `--remote` работает через демон (здесь — wiremock).
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_run_streams_events_from_daemon() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/sessions"))
+        .and(header("authorization", "Bearer secret"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": "s-1", "model": "m", "lifecycle": "idle", "activity": "idle", "last_seq": 0
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/sessions/s-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "s-1", "model": "m", "lifecycle": "idle", "activity": "idle", "last_seq": 0
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/sessions/s-1/messages"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+            "accepted": true, "session_id": "s-1", "turn_id": "t-1"
+        })))
+        .mount(&server)
+        .await;
+
+    let sse = concat!(
+        "id: 1\nevent: turn_started\ndata: {\"seq\":1,\"time\":\"2026-12-08T00:00:00Z\",",
+        "\"event\":{\"type\":\"turn_started\",\"turn_id\":\"t-1\"}}\n\n",
+        "id: 2\nevent: assistant_message\ndata: {\"seq\":2,\"time\":\"2026-12-08T00:00:01Z\",",
+        "\"event\":{\"type\":\"assistant_message\",\"turn_id\":\"t-1\",\"step\":0,",
+        "\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ответ демона\"}]}}}\n\n",
+        "id: 3\nevent: turn_finished\ndata: {\"seq\":3,\"time\":\"2026-12-08T00:00:02Z\",",
+        "\"event\":{\"type\":\"turn_finished\",\"turn_id\":\"t-1\",\"reason\":\"completed\",",
+        "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}}\n\n",
+    );
+    Mock::given(method("GET"))
+        .and(path("/v1/sessions/s-1/events"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = Command::new(env!("CARGO_BIN_EXE_dsh"))
+        .args([
+            "run",
+            "--remote",
+            &server.uri(),
+            "--token",
+            "secret",
+            "привет",
+        ])
+        .env("DSH_RUST_HOME", dir.path().join("home"))
+        .output()
+        .expect("запуск");
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(
+        stdout(&output).contains("ответ демона"),
+        "stdout: {}",
+        stdout(&output)
+    );
+    assert!(
+        stderr(&output).contains("s-1"),
+        "в stderr должен быть id сессии: {}",
+        stderr(&output)
+    );
+}
+
+/// `--remote` для списка сессий.
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_sessions_lists_from_daemon() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/sessions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "sessions": [
+                {"id": "s-1", "model": "m", "lifecycle": "idle", "activity": "done", "last_seq": 7}
+            ],
+            "count": 1
+        })))
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let output = Command::new(env!("CARGO_BIN_EXE_dsh"))
+        .args([
+            "sessions",
+            "--remote",
+            &server.uri(),
+            "--token",
+            "secret",
+            "--json",
+        ])
+        .env("DSH_RUST_HOME", dir.path().join("home"))
+        .output()
+        .expect("запуск");
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("s-1"), "{}", stdout(&output));
+}

@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use crate::assembler::ToolCallAccumulator;
-use crate::sse::{SseEvent, SseParser};
+use dsh_sse::{SseEvent, SseParser};
 
 /// Таймаут запроса по умолчанию, секунды.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
