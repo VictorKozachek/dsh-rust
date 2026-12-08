@@ -9,3 +9,6 @@
 .env.*
 !.env.example
 .worktrees/
+
+# данные локального демона для доски
+.dsh-data/

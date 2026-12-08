@@ -2334,3 +2334,64 @@ async fn autosync_discovers_projects_and_follows_file_changes() {
     let boards = boards["boards"].as_array().expect("доски");
     assert_eq!(boards.len(), 2, "по доске на проект: {boards:?}");
 }
+
+/// Доска с loopback получает cookie с токеном, и API работает без заголовка Authorization.
+#[tokio::test]
+async fn board_page_sets_loopback_cookie() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/board")
+                .header("host", "127.0.0.1:7822")
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with("dsh_token="))
+        .expect("cookie с токеном")
+        .to_owned();
+    let token = cookie
+        .split(';')
+        .next()
+        .and_then(|pair| pair.split_once('='))
+        .map(|(_, value)| value.to_owned())
+        .expect("значение cookie");
+    assert_eq!(token, TOKEN);
+
+    // С cookie API доступен без заголовка.
+    let with_cookie = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/boards")
+                .header("cookie", format!("dsh_token={token}"))
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert_eq!(with_cookie.status(), StatusCode::OK);
+
+    // Без cookie и заголовка — 401.
+    let anonymous = router
+        .oneshot(
+            Request::builder()
+                .uri("/v1/boards")
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
