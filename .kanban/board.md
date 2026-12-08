@@ -71,8 +71,11 @@ WIP-лимит: **3** карточки в `in-progress`. Сводку обнов
 
 Боевые уроки эксплуатации DSH 07–08.12.2026: [dsh-lessons.md](../docs/dsh-lessons.md),
 [DSH-LESSONS-FOR-RUST.md](../docs/DSH-LESSONS-FOR-RUST.md), разбор —
-[production-lessons-analysis.md](../docs/notes/production-lessons-analysis.md). Из них выросли ADR-0010…0012
-и поправки к ADR-0002/0004/0006/0007/0008/0009.
+[production-lessons-analysis.md](../docs/notes/production-lessons-analysis.md). Из них выросли ADR-0010…0014
+и поправки к ADR-0002/0004/0006/0007/0008/0009/0012.
+
+Живой приём новых наблюдений: [lessons-inbox.md](../docs/notes/lessons-inbox.md) (L-001…L-022, два открытых:
+health-реестр интеграций и точки расширения UI). Правило триажа — в AGENTS.md.
 
 ## Решения, зафиксированные человеком
 
