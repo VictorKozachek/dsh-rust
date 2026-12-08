@@ -36,6 +36,23 @@ pub struct CardEvent {
     pub created_at_ms: i64,
 }
 
+/// Описание импортируемой карточки.
+#[derive(Debug, Clone)]
+pub struct ImportCard<'a> {
+    /// Внешний идентификатор (`K-015`, `009`).
+    pub external_id: &'a str,
+    /// Заголовок.
+    pub title: &'a str,
+    /// Описание.
+    pub description: &'a str,
+    /// Роль-исполнитель.
+    pub role: Option<&'a str>,
+    /// Колонка, в которую кладём карточку.
+    pub column: Column,
+    /// Критерии приёмки.
+    pub acceptance: &'a [String],
+}
+
 /// Ошибка канбана.
 #[derive(Debug, thiserror::Error)]
 pub enum KanbanError {
@@ -78,8 +95,14 @@ pub enum Column {
     /// В работе у конкретного исполнителя.
     InProgress,
     /// На ревью.
+    #[serde(rename = "in-review")]
     Review,
-    /// Завершено.
+    /// На тестировании (проверка независимым прогоном).
+    Testing,
+    /// Готово к слиянию.
+    ReadyToMerge,
+    /// Завершено (влито).
+    #[serde(rename = "merged")]
     Done,
     /// Заблокировано.
     Blocked,
@@ -93,8 +116,10 @@ impl Column {
             Self::Backlog => "backlog",
             Self::Ready => "ready",
             Self::InProgress => "in-progress",
-            Self::Review => "review",
-            Self::Done => "done",
+            Self::Review => "in-review",
+            Self::Testing => "testing",
+            Self::ReadyToMerge => "ready-to-merge",
+            Self::Done => "merged",
             Self::Blocked => "blocked",
         }
     }
@@ -107,11 +132,13 @@ impl Column {
     pub fn parse(value: &str) -> Result<Self, KanbanError> {
         match value {
             "backlog" => Ok(Self::Backlog),
-            "ready" => Ok(Self::Ready),
-            "in-progress" => Ok(Self::InProgress),
-            "review" => Ok(Self::Review),
-            "done" => Ok(Self::Done),
-            "blocked" => Ok(Self::Blocked),
+            "todo" | "ready" | "нужно-сделать" => Ok(Self::Ready),
+            "in-progress" | "wip" | "doing" | "в-работе" => Ok(Self::InProgress),
+            "in-review" | "review" | "ревью" | "на-ревью" => Ok(Self::Review),
+            "testing" | "test" | "verify" | "на-проверке" => Ok(Self::Testing),
+            "ready-to-merge" | "ready_to_merge" | "ready-for-merge" => Ok(Self::ReadyToMerge),
+            "merged" | "done" | "влито" | "слито" => Ok(Self::Done),
+            "blocked" | "hold" | "заблокировано" => Ok(Self::Blocked),
             other => Err(KanbanError::Rule(format!("неизвестная колонка: {other}"))),
         }
     }
@@ -119,7 +146,25 @@ impl Column {
     /// Учитывается ли колонка в WIP-лимите.
     #[must_use]
     pub fn counts_for_wip(self) -> bool {
-        matches!(self, Self::InProgress | Self::Review)
+        matches!(
+            self,
+            Self::InProgress | Self::Review | Self::Testing | Self::ReadyToMerge
+        )
+    }
+
+    /// Человеческая подпись для доски (как в плагине `dsh-kanban`).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Backlog => "Бэклог",
+            Self::Ready => "Нужно сделать",
+            Self::InProgress => "В работе",
+            Self::Review => "На ревью",
+            Self::Testing => "testing",
+            Self::ReadyToMerge => "Готово к слиянию",
+            Self::Done => "Влито",
+            Self::Blocked => "Заблокировано",
+        }
     }
 }
 
@@ -186,6 +231,8 @@ pub struct Card {
     pub leased_at_ms: Option<i64>,
     /// Когда ушла на ревью, ms UNIX (для SLA гейта).
     pub review_started_at_ms: Option<i64>,
+    /// Внешний идентификатор из файла карточки (`K-015`, `009`), если импортирована.
+    pub external_id: Option<String>,
     /// Критерии приёмки.
     pub acceptance: Vec<Acceptance>,
     /// Зависимости (id карточек).
@@ -245,7 +292,8 @@ CREATE TABLE IF NOT EXISTS cards (
     updated_at_ms INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     leased_at_ms INTEGER,
-    review_started_at_ms INTEGER
+    review_started_at_ms INTEGER,
+    external_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS card_acceptance (
@@ -313,6 +361,7 @@ impl KanbanStore {
             "ALTER TABLE cards ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE cards ADD COLUMN leased_at_ms INTEGER",
             "ALTER TABLE cards ADD COLUMN review_started_at_ms INTEGER",
+            "ALTER TABLE cards ADD COLUMN external_id TEXT",
         ] {
             let _ = connection.execute(statement, []);
         }
@@ -479,6 +528,87 @@ impl KanbanStore {
             .ok_or_else(|| KanbanError::NotFound(id))
     }
 
+    /// Импортировать карточку из файла доски в указанную колонку (идемпотентно по `external_id`).
+    ///
+    /// Импорт нужен для перехода с файловой доски плагина `dsh-kanban` (`.kanban/tasks/*.md`)
+    /// на сервис: карточка переносится вместе со статусом, ролью и критериями.
+    ///
+    /// # Errors
+    ///
+    /// [`KanbanError::NotFound`] если доски нет; [`KanbanError::Rule`] при пустом заголовке.
+    pub fn import_card(
+        &self,
+        board_id: &str,
+        spec: ImportCard<'_>,
+    ) -> Result<(Card, bool), KanbanError> {
+        let ImportCard {
+            external_id,
+            title,
+            description,
+            role,
+            column,
+            acceptance,
+        } = spec;
+        if title.trim().is_empty() {
+            return Err(KanbanError::Rule("пустой заголовок карточки".to_owned()));
+        }
+        let connection = self.lock();
+        if self.board_ref(&connection, board_id)?.is_none() {
+            return Err(KanbanError::NotFound(board_id.to_owned()));
+        }
+        let existing: Option<String> = connection
+            .query_row(
+                "SELECT id FROM cards WHERE board_id = ?1 AND external_id = ?2",
+                params![board_id, external_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            let card = self
+                .load_card(&connection, &id)?
+                .ok_or_else(|| KanbanError::NotFound(id))?;
+            return Ok((card, false));
+        }
+
+        let id = format!("card-{}-{}", now_ms(), suffix());
+        connection.execute(
+            "INSERT INTO cards (
+                id, board_id, column_key, position, title, description, owner, role, priority,
+                version, session_id, branch, blocked_reason, created_at_ms, updated_at_ms,
+                external_id
+             ) VALUES (?1, ?2, ?3, 0, ?4, ?5, NULL, ?6, 0, 1, NULL, NULL, NULL, ?7, ?7, ?8)",
+            params![
+                id,
+                board_id,
+                column.as_str(),
+                title,
+                description,
+                role,
+                now_ms(),
+                external_id
+            ],
+        )?;
+        for (position, text) in acceptance.iter().enumerate() {
+            connection.execute(
+                "INSERT OR IGNORE INTO card_acceptance (card_id, position, text, done)
+                 VALUES (?1, ?2, ?3, 0)",
+                params![id, position as i64, text],
+            )?;
+        }
+        self.record_event(
+            &connection,
+            board_id,
+            Some(&id),
+            "card.imported",
+            "importer",
+            "{}",
+        )?;
+        let card = self
+            .load_card(&connection, &id)?
+            .ok_or_else(|| KanbanError::NotFound(id))?;
+        Ok((card, true))
+    }
+
     /// Карточки доски (опционально — только указанной колонки).
     ///
     /// # Errors
@@ -556,7 +686,7 @@ impl KanbanStore {
                     SET column_key = ?1, owner = ?2, version = version + 1, updated_at_ms = ?3,
                         blocked_reason = CASE WHEN ?1 = 'blocked' THEN blocked_reason ELSE NULL END,
                         leased_at_ms = CASE WHEN ?1 = 'in-progress' THEN ?3 ELSE NULL END,
-                        review_started_at_ms = CASE WHEN ?1 = 'review' THEN ?3 ELSE NULL END
+                        review_started_at_ms = CASE WHEN ?1 = 'in-review' THEN ?3 ELSE NULL END
                   WHERE id = ?4",
                 params![to.as_str(), owner, now_ms(), id],
             )?;
@@ -607,7 +737,7 @@ impl KanbanStore {
                         AND NOT EXISTS (
                               SELECT 1 FROM card_deps d
                                 JOIN cards dep ON dep.id = d.depends_on
-                               WHERE d.card_id = c.id AND dep.column_key != 'done')
+                               WHERE d.card_id = c.id AND dep.column_key != 'merged')
                       ORDER BY c.priority DESC, c.created_at_ms
                       LIMIT 1",
                     params![board_id, role],
@@ -820,7 +950,7 @@ impl KanbanStore {
         let now = now_ms();
         let mut statement = connection.prepare(
             "SELECT id, review_started_at_ms FROM cards
-              WHERE board_id = ?1 AND column_key = 'review' AND review_started_at_ms IS NOT NULL
+              WHERE board_id = ?1 AND column_key = 'in-review' AND review_started_at_ms IS NOT NULL
               ORDER BY review_started_at_ms",
         )?;
         let rows = statement
@@ -932,7 +1062,7 @@ impl KanbanStore {
         board_id: &str,
     ) -> Result<usize, KanbanError> {
         let count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM cards WHERE board_id = ?1 AND column_key IN ('in-progress', 'review')",
+            "SELECT COUNT(*) FROM cards WHERE board_id = ?1 AND column_key IN ('in-progress', 'in-review', 'testing', 'ready-to-merge')",
             params![board_id],
             |row| row.get(0),
         )?;
@@ -951,7 +1081,12 @@ impl KanbanStore {
             (Column::Ready, Column::InProgress) => true,
             (Column::InProgress, Column::Review) => true,
             (Column::Review, Column::InProgress) => true,
+            (Column::Review, Column::Testing) => true,
             (Column::Review, Column::Done) => true,
+            (Column::Testing, Column::ReadyToMerge) => true,
+            (Column::Testing, Column::InProgress) => true,
+            (Column::ReadyToMerge, Column::Done) => true,
+            (Column::ReadyToMerge, Column::InProgress) => true,
             (Column::InProgress, Column::Ready) => true,
             (Column::Blocked, Column::Ready) => true,
             (_, Column::Blocked) => card.column != Column::Done && card.column != Column::Backlog,
@@ -1038,7 +1173,8 @@ impl KanbanStore {
             .query_row(
                 "SELECT id, board_id, column_key, position, title, description, owner, role,
                         priority, version, session_id, branch, blocked_reason,
-                        created_at_ms, updated_at_ms, attempts, leased_at_ms, review_started_at_ms
+                        created_at_ms, updated_at_ms, attempts, leased_at_ms,
+                        review_started_at_ms, external_id
                    FROM cards WHERE id = ?1",
                 params![id],
                 |row| {
@@ -1061,6 +1197,7 @@ impl KanbanStore {
                         row.get::<_, i64>(15)?,
                         row.get::<_, Option<i64>>(16)?,
                         row.get::<_, Option<i64>>(17)?,
+                        row.get::<_, Option<String>>(18)?,
                     ))
                 },
             )
@@ -1084,6 +1221,7 @@ impl KanbanStore {
             attempts,
             leased_at_ms,
             review_started_at_ms,
+            external_id,
         )) = row
         else {
             return Ok(None);
@@ -1126,6 +1264,7 @@ impl KanbanStore {
             attempts: attempts as u32,
             leased_at_ms,
             review_started_at_ms,
+            external_id,
             acceptance,
             depends,
         }))
