@@ -1,7 +1,7 @@
 ---
 id: K-010
 title: Демон `dsh serve`: протокол v1, асинхронные сессии, планировщик
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-002, K-005, K-006]
 touches: [crates/dsh-server, crates/dsh-client]

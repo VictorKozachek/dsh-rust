@@ -1,7 +1,7 @@
 ---
 id: K-007
 title: `dsh sessions` и `dsh resume`, журналирование хода в CLI
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-005, K-006]
 touches: [crates/dsh-cli]

@@ -1,7 +1,7 @@
 ---
 id: K-004
 title: Инструменты read_file / write_file / list_dir + path-policy
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-001]
 touches: [crates/dsh-tools]

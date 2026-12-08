@@ -1,7 +1,7 @@
 ---
 id: K-037
 title: Вертикаль: наряды (WorkOrder) и отчёты (Report) по рёбрам дерева
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-036, K-022]
 touches: [crates/dsh-channel, crates/dsh-server]

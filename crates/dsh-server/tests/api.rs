@@ -2132,14 +2132,17 @@ async fn import_cards_from_kanban_files() {
     assert_eq!(review["column"], "in-review");
 }
 
-/// Реальные карточки этого репозитория (.kanban/cards) импортируются и раскладываются по колонкам.
+/// Реальные карточки этого репозитория (.kanban/tasks) импортируются и раскладываются по колонкам.
 #[tokio::test]
 async fn import_repository_cards() {
     let cards_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../.kanban")
         .canonicalize()
         .expect("каталог .kanban");
-    assert!(cards_dir.join("cards").is_dir(), "ожидались .kanban/cards");
+    assert!(
+        cards_dir.join("tasks").is_dir() || cards_dir.join("cards").is_dir(),
+        "ожидались .kanban/tasks или .kanban/cards"
+    );
 
     let dir = tempfile::tempdir().expect("tempdir");
     let router = app(dir.path(), vec![]);

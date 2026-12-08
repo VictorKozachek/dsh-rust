@@ -1,7 +1,7 @@
 ---
 id: K-011
 title: `dsh-client` (Rust) и работа CLI через демон (`--remote`)
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-010]
 touches: [crates/dsh-client, crates/dsh-cli]

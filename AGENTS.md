@@ -72,7 +72,7 @@ cargo test --workspace
 
 ## Формат карточек
 
-Файл `.kanban/cards/K-XXX-<slug>.md`:
+Файл `.kanban/tasks/K-XXX-<slug>.md`:
 
 ```md
 ---

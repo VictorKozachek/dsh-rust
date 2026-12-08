@@ -1,7 +1,7 @@
 ---
 id: K-005
 title: Агентский цикл с tool-calling + команда `dsh run`
-status: done
+status: merged
 owner: lead (solo)
 depends: [K-001, K-002, K-003, K-004, K-006]
 touches: [crates/dsh-core/src/agent, crates/dsh-cli/src/commands/run.rs]
