@@ -28,3 +28,6 @@ serde_json = "1"
 thiserror = "2"
 # `CancellationToken` живёт в `tokio_util::sync` без фич: `rt` тянул бы tokio/rt и futures-util.
 tokio-util = "0.7"
+tempfile = "3"
+toml = "1"
+dirs = "7"

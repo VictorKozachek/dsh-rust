@@ -2,36 +2,17 @@
 //!
 //! Точка входа пользователя: разбор аргументов (`clap` derive), глобальные флаги
 //! (`--config`, `--verbose`) и подкоманды. Ошибки собираются через `anyhow`, коды выхода
-//! различают «не реализовано» (2) и обычную ошибку (1).
+//! различают обычную ошибку выполнения (1) и ошибку разбора аргументов (2, печатает `clap`).
 
-use std::fmt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use dsh_config::{Config, LoadOptions, LoadedConfig, load};
 
 /// Код выхода для ошибки выполнения.
 const EXIT_FAILURE: u8 = 1;
-
-/// Код выхода для ещё не реализованной возможности (совпадает с кодом ошибок разбора аргументов).
-const EXIT_NOT_IMPLEMENTED: u8 = 2;
-
-/// Возможность, запланированная в следующих карточках (K-002 и далее).
-#[derive(Debug)]
-struct NotImplemented(&'static str);
-
-impl fmt::Display for NotImplemented {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "`{}` не реализовано в этой версии (запланировано в K-002)",
-            self.0
-        )
-    }
-}
-
-impl std::error::Error for NotImplemented {}
 
 /// Глобальные опции и подкоманда CLI `dsh`.
 #[derive(Debug, Parser)]
@@ -46,11 +27,11 @@ impl std::error::Error for NotImplemented {}
     disable_help_subcommand = true
 )]
 struct Cli {
-    /// Путь к файлу конфигурации (по умолчанию — стандартные пути, см. K-002).
+    /// Путь к файлу конфигурации (по умолчанию — `$DSH_RUST_CONFIG` или стандартный путь).
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
 
-    /// Подробный вывод: подробнее логи и диагностика.
+    /// Подробный вывод: источник конфигурации и предупреждения.
     #[arg(long, short = 'v', global = true)]
     verbose: bool,
 
@@ -74,14 +55,18 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
     /// Показать итоговую конфигурацию (файл + env + дефолты).
-    Show,
+    Show {
+        /// Машинный вывод: JSON с маскированным секретом.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Выполнить разобранную команду.
 ///
 /// # Errors
 ///
-/// Возвращает ошибку, если команда ещё не реализована или выполнение не удалось.
+/// Возвращает ошибку, если конфигурация не читается или не проходит валидацию.
 fn run(cli: Cli) -> Result<()> {
     let Cli {
         config,
@@ -89,18 +74,72 @@ fn run(cli: Cli) -> Result<()> {
         command,
     } = cli;
 
-    if verbose {
-        // Диагностика включается в K-002 вместе с `tracing`.
-        eprintln!("dsh: verbose-режим включён");
-    }
-    if let Some(path) = config.as_deref() {
-        eprintln!("dsh: конфигурация из {}", path.display());
-    }
-
     match command {
         Command::Config {
-            action: ConfigCommand::Show,
-        } => Err(NotImplemented("dsh config show").into()),
+            action: ConfigCommand::Show { json },
+        } => {
+            let loaded = load(&LoadOptions::from_process(config))?;
+            print_warnings(&loaded);
+            if verbose {
+                match loaded.source.as_deref() {
+                    Some(path) => eprintln!("dsh: конфигурация из {}", path.display()),
+                    None => eprintln!("dsh: файл конфигурации не найден, используются дефолты"),
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&loaded.config)?);
+            } else {
+                print_human(&loaded.config);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Напечатать предупреждения загрузки в stderr, не прерывая работу.
+fn print_warnings(loaded: &LoadedConfig) {
+    for warning in &loaded.warnings {
+        eprintln!("dsh: предупреждение: {warning}");
+    }
+}
+
+/// Человекочитаемый вывод конфигурации: секрет уже замаскирован типом [`Secret`].
+fn print_human(config: &Config) {
+    let rows: [(&str, String); 12] = [
+        ("model.name", config.model.name.clone()),
+        ("model.temperature", config.model.temperature.to_string()),
+        ("model.max_tokens", config.model.max_tokens.to_string()),
+        ("llm.base_url", config.llm.base_url.clone()),
+        ("llm.api_key", config.llm.api_key.masked()),
+        ("llm.timeout_secs", config.llm.timeout_secs.to_string()),
+        (
+            "tools.workspace",
+            config.tools.workspace.display().to_string(),
+        ),
+        (
+            "tools.max_output_bytes",
+            config.tools.max_output_bytes.to_string(),
+        ),
+        (
+            "paths.config_dir",
+            config.paths.config_dir.display().to_string(),
+        ),
+        (
+            "paths.data_dir",
+            config.paths.data_dir.display().to_string(),
+        ),
+        (
+            "paths.sessions_dir",
+            config.paths.sessions_dir.display().to_string(),
+        ),
+        (
+            "paths.memory_dir",
+            config.paths.memory_dir.display().to_string(),
+        ),
+    ];
+    let width = rows.iter().map(|(key, _)| key.len()).max().unwrap_or(0);
+    for (key, value) in rows {
+        println!("{key:<width$} = {value}");
     }
 }
 
@@ -111,13 +150,8 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            let code = if err.downcast_ref::<NotImplemented>().is_some() {
-                EXIT_NOT_IMPLEMENTED
-            } else {
-                EXIT_FAILURE
-            };
             eprintln!("dsh: {err:#}");
-            ExitCode::from(code)
+            ExitCode::from(EXIT_FAILURE)
         }
     }
 }
@@ -172,7 +206,19 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Config {
-                action: ConfigCommand::Show
+                action: ConfigCommand::Show { json: false }
+            }
+        ));
+    }
+
+    #[test]
+    fn config_show_accepts_json_flag() {
+        let cli =
+            Cli::try_parse_from(["dsh", "config", "show", "--json"]).expect("аргументы валидны");
+        assert!(matches!(
+            cli.command,
+            Command::Config {
+                action: ConfigCommand::Show { json: true }
             }
         ));
     }
@@ -185,22 +231,20 @@ mod tests {
     }
 
     #[test]
-    fn config_show_is_not_implemented_yet() {
-        let cli = Cli::try_parse_from(["dsh", "config", "show"]).expect("аргументы валидны");
-        let err = run(cli).expect_err("`config show` пока заглушка");
-        assert!(
-            err.downcast_ref::<NotImplemented>().is_some(),
-            "ошибка должна помечаться как NotImplemented, чтобы дать код выхода 2: {err:#}"
-        );
-        assert!(err.to_string().contains("K-002"));
-    }
-
-    #[test]
     fn missing_subcommand_exits_with_code_2() {
         let err = Cli::try_parse_from(["dsh"]).expect_err("без подкоманды — help и ошибка");
         assert_eq!(
             err.kind(),
             ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
         );
+    }
+
+    #[test]
+    fn human_output_masks_secret() {
+        let mut config = Config::default();
+        config.llm.api_key = dsh_config::Secret::new("sk-0123456789abcdef");
+        // Проверяем маску через тот же путь, что и печать: тип не даёт получить исходное значение.
+        assert_eq!(config.llm.api_key.masked(), "sk-…cdef");
+        assert!(!format!("{:?}", config).contains("0123456789"));
     }
 }
