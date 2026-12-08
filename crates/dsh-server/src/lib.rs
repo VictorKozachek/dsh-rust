@@ -78,6 +78,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/v1/presets/{id}/versions/{version}",
             get(routes::get_preset_version),
         )
+        .route("/v1/memory/search", post(routes::memory_search))
+        .route("/v1/memory/entries", post(routes::memory_write))
+        .route("/v1/memory/entries/{id}", get(routes::memory_get))
+        .route(
+            "/v1/memory/entries/{id}/verify",
+            post(routes::memory_verify),
+        )
+        .route(
+            "/v1/memory/entries/{id}/invalidate",
+            post(routes::memory_invalidate),
+        )
+        .route("/v1/memory/stats", get(routes::memory_stats))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_token,

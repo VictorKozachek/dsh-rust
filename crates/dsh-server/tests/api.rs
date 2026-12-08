@@ -745,3 +745,109 @@ async fn role_presets_are_seeded_idempotently() {
     assert!(names.contains(&"worker"));
     assert!(names.contains(&"reviewer"));
 }
+
+/// Память: запись, поиск черновиков, верификация, статистика.
+#[tokio::test]
+async fn memory_write_verify_and_search() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (status, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/memory/entries",
+        Some(TOKEN),
+        Some(json!({
+            "namespace": "ws-1",
+            "kind": "fact",
+            "title": "Порт демона",
+            "text": "Демон слушает 7822",
+            "confidence": 0.4,
+            "sources": [{ "path": "docs/architecture.md" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["entry"]["id"].as_str().expect("id").to_owned();
+    assert_eq!(created["entry"]["status"], "draft");
+
+    // Черновик по умолчанию не находится.
+    let (_, draft_search) = call(
+        router.clone(),
+        "POST",
+        "/v1/memory/search",
+        Some(TOKEN),
+        Some(json!({ "query": "демон", "namespaces": ["ws-1"] })),
+    )
+    .await;
+    assert_eq!(draft_search["count"], 0);
+
+    // С include_drafts — находится.
+    let (_, drafts_search) = call(
+        router.clone(),
+        "POST",
+        "/v1/memory/search",
+        Some(TOKEN),
+        Some(json!({ "query": "демон", "namespaces": ["ws-1"], "include_drafts": true })),
+    )
+    .await;
+    assert_eq!(drafts_search["count"], 1);
+
+    let (status, verified) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/memory/entries/{id}/verify"),
+        Some(TOKEN),
+        Some(json!({ "verified_by": "human:owner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{verified}");
+    assert_eq!(verified["entry"]["status"], "verified");
+    assert_eq!(verified["entry"]["verified_by"], "human:owner");
+
+    let (_, after) = call(
+        router.clone(),
+        "POST",
+        "/v1/memory/search",
+        Some(TOKEN),
+        Some(json!({ "query": "7822", "namespaces": ["ws-1"] })),
+    )
+    .await;
+    assert_eq!(after["count"], 1);
+
+    let (_, stats) = call(router, "GET", "/v1/memory/stats", Some(TOKEN), None).await;
+    assert_eq!(stats["verified"], 1);
+    assert_eq!(stats["total"], 1);
+}
+
+/// Запись без источников нельзя верифицировать.
+#[tokio::test]
+async fn memory_verify_requires_sources() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (_, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/memory/entries",
+        Some(TOKEN),
+        Some(json!({
+            "kind": "answer",
+            "title": "Без источника",
+            "text": "ответ без доказательств"
+        })),
+    )
+    .await;
+    let id = created["entry"]["id"].as_str().expect("id").to_owned();
+
+    let (status, body) = call(
+        router,
+        "POST",
+        &format!("/v1/memory/entries/{id}/verify"),
+        Some(TOKEN),
+        Some(json!({ "verified_by": "reviewer:alice" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_memory");
+}

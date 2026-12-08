@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dsh_config::Config;
 use dsh_core::LlmProvider;
+use dsh_memory::MemoryStore;
 use dsh_preset::PresetStore;
 use dsh_tools::ToolRegistry;
 use dsh_workspace::WorkspaceStore;
@@ -161,6 +162,8 @@ pub struct AppState {
     pub workspaces: WorkspaceStore,
     /// Версионируемые пресеты.
     pub presets: PresetStore,
+    /// Память (SQLite + FTS5).
+    pub memory: Arc<MemoryStore>,
 }
 
 impl AppState {
@@ -173,6 +176,16 @@ impl AppState {
         tools: Arc<ToolRegistry>,
     ) -> Self {
         let data_dir = config.paths.data_dir.clone();
+        // Если каталог данных недоступен (например, в тестах с Config::default),
+        // работаем с памятью в ОЗУ: сервис не должен падать из-за одного хранилища.
+        let memory_path = config.paths.memory_dir.join("memory.db");
+        let memory = Arc::new(MemoryStore::open(&memory_path).unwrap_or_else(|error| {
+            eprintln!(
+                "dsh-server: память недоступна ({}), работаю в памяти: {error}",
+                memory_path.display()
+            );
+            MemoryStore::open_in_memory().expect("память в ОЗУ должна открываться всегда")
+        }));
         Self {
             config,
             token,
@@ -184,6 +197,7 @@ impl AppState {
             bus: EventBus::default(),
             slots: Arc::new(Semaphore::new(4)),
             idempotency: Mutex::new(HashMap::new()),
+            memory,
             workspaces: WorkspaceStore::new(data_dir.clone()),
             presets: PresetStore::new(data_dir.join("presets")),
         }
