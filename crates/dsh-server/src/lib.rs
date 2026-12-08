@@ -25,6 +25,7 @@
 #![deny(missing_docs)]
 
 pub mod auth;
+pub mod board_ui;
 pub mod routes;
 pub mod runner;
 pub mod state;
@@ -103,6 +104,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(routes::list_cards).post(routes::create_card),
         )
         .route("/v1/boards/{id}/claim", post(routes::claim_card))
+        .route("/v1/boards/{id}/import", post(routes::import_cards))
         .route(
             "/v1/boards/{id}/maintenance",
             post(routes::board_maintenance),
@@ -169,6 +171,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/v1/health", get(routes::health))
+        // Доска — публичная страница: она сама спрашивает токен и ходит к защищённому API.
+        .route(
+            "/board",
+            get(|| async { axum::response::Html(board_ui::BOARD_PAGE) }),
+        )
         .merge(protected)
         // Лимит тела запроса: защита от случайных мегабайт в контексте (ADR-0002 §2).
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))

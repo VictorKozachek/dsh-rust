@@ -1025,7 +1025,7 @@ async fn kanban_claim_respects_wip_and_rules() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{done}");
-    assert_eq!(done["card"]["column"], "done");
+    assert_eq!(done["card"]["column"], "merged");
 }
 
 /// Канбан: обслуживание доски освобождает истёкшие аренды и отдаёт события.
@@ -2002,4 +2002,201 @@ async fn goal_lifecycle_and_plan() {
     )
     .await;
     assert_eq!(list["count"], 1);
+}
+
+/// HTML-доска отдаётся без токена, но данных в ней нет; API за ней — защищён.
+#[tokio::test]
+async fn board_page_is_served_and_contains_no_secrets() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/board")
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(content_type.contains("text/html"), "{content_type}");
+
+    let body = response.into_body();
+    let bytes = axum::body::to_bytes(body, 512 * 1024).await.expect("тело");
+    let html = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(html.contains("Канбан"), "заголовок страницы");
+    assert!(html.contains("/v1/boards"), "страница ходит в API");
+    assert!(!html.contains(TOKEN), "токен не должен попадать в страницу");
+
+    // Данные за страницей требуют токен.
+    let unauthenticated = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/boards")
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Импорт карточек из файловой доски: статусы, роли и критерии переносятся.
+#[tokio::test]
+async fn import_cards_from_kanban_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let tasks = dir.path().join(".kanban/tasks");
+    std::fs::create_dir_all(&tasks).expect("каталог");
+    std::fs::write(
+        tasks.join("002.md"),
+        "---\nid: 002\ntitle: Колонки и карточки\nstatus: in-progress\nrole: worker\n---\n\nТело карточки.\n\n- [ ] тесты зелёные\n- [x] ревью пройдено\n",
+    )
+    .expect("карточка 1");
+    std::fs::write(
+        tasks.join("003.md"),
+        "---\nid: 003\ntitle: Пресеты ролей\nstatus: in-review\nrole: reviewer\n---\n\n- [ ] проверить персонажей\n",
+    )
+    .expect("карточка 2");
+
+    let (_, board) = call(
+        router.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": "ws-1", "name": "проект" })),
+    )
+    .await;
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+
+    let (status, outcome) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/import"),
+        Some(TOKEN),
+        Some(json!({ "path": dir.path().join(".kanban").to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{outcome}");
+    assert_eq!(outcome["imported"], 2, "{outcome}");
+    assert_eq!(outcome["failed"], 0);
+
+    // Повторный импорт идемпотентен.
+    let (_, again) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/import"),
+        Some(TOKEN),
+        Some(json!({ "path": dir.path().join(".kanban").to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(again["imported"], 0);
+    assert_eq!(again["skipped"], 2);
+
+    let (_, board) = call(
+        router,
+        "GET",
+        &format!("/v1/boards/{board_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let cards = board["cards"].as_array().expect("карточки");
+    assert_eq!(cards.len(), 2);
+    let progress = cards
+        .iter()
+        .find(|card| card["external_id"] == "002")
+        .expect("карточка 002");
+    assert_eq!(progress["column"], "in-progress");
+    assert_eq!(progress["role"], "worker");
+    assert_eq!(progress["title"], "#002 Колонки и карточки");
+    assert_eq!(
+        progress["acceptance"].as_array().expect("критерии").len(),
+        2
+    );
+
+    let review = cards
+        .iter()
+        .find(|card| card["external_id"] == "003")
+        .expect("карточка 003");
+    assert_eq!(review["column"], "in-review");
+}
+
+/// Реальные карточки этого репозитория (.kanban/cards) импортируются и раскладываются по колонкам.
+#[tokio::test]
+async fn import_repository_cards() {
+    let cards_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.kanban")
+        .canonicalize()
+        .expect("каталог .kanban");
+    assert!(cards_dir.join("cards").is_dir(), "ожидались .kanban/cards");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+    let (_, board) = call(
+        router.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": "ws-1", "name": "dsh-rust" })),
+    )
+    .await;
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+
+    let (status, outcome) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/import"),
+        Some(TOKEN),
+        Some(json!({ "path": cards_dir.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{outcome}");
+    // Карточек в репозитории становится больше со временем — проверяем «все разобраны».
+    assert!(
+        outcome["imported"].as_u64().unwrap_or(0) >= 30,
+        "ожидалось не меньше 30 карточек: {outcome}"
+    );
+    assert_eq!(
+        outcome["failed"], 0,
+        "все файлы должны разбираться: {outcome}"
+    );
+
+    let (_, board) = call(
+        router,
+        "GET",
+        &format!("/v1/boards/{board_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let cards = board["cards"].as_array().expect("карточки");
+    let merged = cards
+        .iter()
+        .filter(|card| card["column"] == "merged")
+        .count();
+    assert!(merged > 0, "закрытые карточки должны попасть в «Влито»");
+    let with_acceptance = cards
+        .iter()
+        .filter(|card| {
+            !card["acceptance"]
+                .as_array()
+                .map(Vec::is_empty)
+                .unwrap_or(true)
+        })
+        .count();
+    assert!(
+        with_acceptance > 0,
+        "критерии приёмки переносятся из чек-листа карточки"
+    );
 }

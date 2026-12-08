@@ -2307,3 +2307,201 @@ fn goal_error(error: dsh_goal::GoalError) -> ApiError {
         other => internal(other),
     }
 }
+
+/// Запрос импорта карточек из файловой доски.
+#[derive(Debug, Deserialize)]
+pub struct ImportCardsRequest {
+    /// Путь к каталогу карточек (например `<воркспейс>/.kanban`).
+    pub path: String,
+}
+
+/// Результат импорта.
+#[derive(Debug, Default, Serialize)]
+pub struct ImportOutcome {
+    /// Сколько карточек создано.
+    pub imported: usize,
+    /// Сколько уже были (дедуп по внешнему id).
+    pub skipped: usize,
+    /// Сколько файлов не разобрано.
+    pub failed: usize,
+    /// Имена файлов с ошибками.
+    pub failed_files: Vec<String>,
+}
+
+/// `POST /v1/boards/{id}/import` — импортировать карточки из `.kanban/tasks|cards/*.md`.
+///
+/// Понимает формат плагина `dsh-kanban` (`tasks/NNN.md`) и формат этого репозитория (`cards/K-XXX-*.md`):
+/// frontmatter `id/title/status/owner/role/branch`, тело — описание, чек-лист — критерии приёмки.
+pub async fn import_cards(
+    State(state): State<Arc<AppState>>,
+    Path(board_id): Path<String>,
+    Json(request): Json<ImportCardsRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let root = std::path::PathBuf::from(&request.path);
+    if !root.is_dir() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            format!("`{}` — не каталог", root.display()),
+        ));
+    }
+
+    let mut outcome = ImportOutcome::default();
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    for sub in ["tasks", "cards", ""] {
+        let dir = if sub.is_empty() {
+            root.clone()
+        } else {
+            root.join(sub)
+        };
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) == Some("md") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+
+    let store = state.kanban.clone();
+    for file in files {
+        let Ok(text) = tokio::fs::read_to_string(&file).await else {
+            outcome.failed += 1;
+            outcome.failed_files.push(file.display().to_string());
+            continue;
+        };
+        let Some(parsed) = parse_card_file(&file, &text) else {
+            outcome.failed += 1;
+            outcome.failed_files.push(file.display().to_string());
+            continue;
+        };
+        let store = store.clone();
+        let board = board_id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            store.import_card(
+                &board,
+                dsh_kanban::ImportCard {
+                    external_id: &parsed.external_id,
+                    title: &parsed.title,
+                    description: &parsed.description,
+                    role: parsed.role.as_deref(),
+                    column: parsed.column,
+                    acceptance: &parsed.acceptance,
+                },
+            )
+        })
+        .await
+        .map_err(|error| internal(format!("импорт карточки упал: {error}")))?;
+
+        match result {
+            Ok((_, true)) => outcome.imported += 1,
+            Ok((_, false)) => outcome.skipped += 1,
+            Err(_) => {
+                outcome.failed += 1;
+                outcome.failed_files.push(file.display().to_string());
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "imported": outcome.imported,
+        "skipped": outcome.skipped,
+        "failed": outcome.failed,
+        "failed_files": outcome.failed_files,
+    })))
+}
+
+/// Разобранная файловая карточка.
+struct ParsedCard {
+    external_id: String,
+    title: String,
+    description: String,
+    role: Option<String>,
+    column: dsh_kanban::Column,
+    acceptance: Vec<String>,
+}
+
+/// Разобрать markdown-карточку: frontmatter + тело.
+fn parse_card_file(path: &std::path::Path, text: &str) -> Option<ParsedCard> {
+    let text = text.replace("\r\n", "\n");
+    let mut lines = text.lines().peekable();
+    let mut fields: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+
+    if lines.peek().map(|line| line.trim()) == Some("---") {
+        lines.next();
+        for line in lines.by_ref() {
+            let line = line.trim();
+            if line == "---" {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':') {
+                fields.insert(
+                    key.trim().to_lowercase(),
+                    value.trim().trim_matches('"').to_owned(),
+                );
+            }
+        }
+    }
+    let body: Vec<&str> = lines.collect();
+
+    let stem = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    let external_id = fields
+        .get("id")
+        .cloned()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| stem.to_owned());
+    let title = fields
+        .get("title")
+        .cloned()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| stem.to_owned());
+
+    let status = fields
+        .get("status")
+        .map(String::as_str)
+        .unwrap_or("backlog");
+    let column = dsh_kanban::Column::parse(status).unwrap_or(dsh_kanban::Column::Backlog);
+    let role = fields
+        .get("role")
+        .cloned()
+        .filter(|value| !value.is_empty());
+
+    // Критерии приёмки — пункты чек-листа `- [ ]` / `- [x]` в теле.
+    let mut acceptance = Vec::new();
+    let mut description_lines = Vec::new();
+    for line in body {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("- [ ]")
+            || trimmed.starts_with("- [x]")
+            || trimmed.starts_with("- [X]")
+        {
+            let text = trimmed
+                .trim_start_matches("- [ ]")
+                .trim_start_matches("- [x]")
+                .trim_start_matches("- [X]")
+                .trim()
+                .to_owned();
+            if !text.is_empty() {
+                acceptance.push(text);
+            }
+            continue;
+        }
+        description_lines.push(line);
+    }
+
+    let title = format!("#{external_id} {title}");
+    Some(ParsedCard {
+        external_id,
+        title,
+        description: description_lines.join("\n").trim().to_owned(),
+        role,
+        column,
+        acceptance,
+    })
+}
