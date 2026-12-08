@@ -1,8 +1,8 @@
 ---
 id: K-004
 title: Инструменты read_file / write_file / list_dir + path-policy
-status: backlog
-owner: -
+status: done
+owner: lead (solo)
 depends: [K-001]
 touches: [crates/dsh-tools]
 ---
@@ -30,3 +30,12 @@ touches: [crates/dsh-tools]
 
 - Ошибки: `ToolError` (thiserror): NotFound, NotText, Denied, InvalidArgs, Io, TooLarge.
 - Возврат в `ToolOutput { content, is_error }` — текст для модели, без JSON-обёрток (модели так проще).
+
+## Итог (2026-12-08)
+Крейт `dsh-tools`: `ToolPolicy` (канонизация корня, отказ на `..`, абсолютные пути, симлинки наружу,
+запрет записи, предел вывода), `ReadFile` (нумерация строк, offset/limit, отказ на двоичных и не-UTF8),
+`WriteFile` (создание каталогов, атомарная замена через temp+rename, учёт политики), `ListDir` (сортировка,
+`/` у каталогов, размеры), `ToolRegistry` (регистрация, схемы, вызов по имени).
+
+Проверки: 20 unit + doctest, включая симлинк наружу, `..`, запись при read-only, усечение вывода,
+двоичный файл, невалидные аргументы. Всего в workspace 155 тестов.
