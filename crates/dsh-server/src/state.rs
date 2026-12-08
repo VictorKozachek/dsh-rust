@@ -7,7 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dsh_config::Config;
 use dsh_core::LlmProvider;
+use dsh_preset::PresetStore;
 use dsh_tools::ToolRegistry;
+use dsh_workspace::WorkspaceStore;
 use tokio::sync::{Mutex, Semaphore, broadcast};
 use tokio_util::sync::CancellationToken;
 
@@ -155,6 +157,10 @@ pub struct AppState {
     pub slots: Arc<Semaphore>,
     /// Запомненные результаты по `Idempotency-Key`.
     pub idempotency: Mutex<HashMap<String, IdempotentTurn>>,
+    /// Дерево воркспейсов.
+    pub workspaces: WorkspaceStore,
+    /// Версионируемые пресеты.
+    pub presets: PresetStore,
 }
 
 impl AppState {
@@ -166,6 +172,7 @@ impl AppState {
         provider: Arc<dyn LlmProvider>,
         tools: Arc<ToolRegistry>,
     ) -> Self {
+        let data_dir = config.paths.data_dir.clone();
         Self {
             config,
             token,
@@ -177,6 +184,8 @@ impl AppState {
             bus: EventBus::default(),
             slots: Arc::new(Semaphore::new(4)),
             idempotency: Mutex::new(HashMap::new()),
+            workspaces: WorkspaceStore::new(data_dir.clone()),
+            presets: PresetStore::new(data_dir.join("presets")),
         }
     }
 

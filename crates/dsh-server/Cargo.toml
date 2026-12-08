@@ -12,7 +12,9 @@ dsh-agent = { path = "../dsh-agent" }
 dsh-config = { path = "../dsh-config" }
 dsh-core = { path = "../dsh-core" }
 dsh-llm = { path = "../dsh-llm" }
+dsh-preset = { path = "../dsh-preset" }
 dsh-session = { path = "../dsh-session" }
+dsh-workspace = { path = "../dsh-workspace" }
 dsh-tools = { path = "../dsh-tools" }
 anyhow = { workspace = true }
 async-stream = { workspace = true }
