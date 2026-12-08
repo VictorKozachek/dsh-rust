@@ -394,6 +394,7 @@ pub async fn post_message(
     }
 
     if let Some(key) = idempotency_key {
+        crate::state::prune_idempotency(&state).await;
         state.idempotency.lock().await.insert(
             key,
             crate::state::IdempotentTurn {
@@ -555,6 +556,7 @@ fn activity_name(activity: Activity) -> &'static str {
     match activity {
         Activity::Thinking => "thinking",
         Activity::Running => "running",
+        Activity::Editing => "editing",
         Activity::Done => "done",
         Activity::Idle => "idle",
     }

@@ -405,6 +405,7 @@ dependencies = [
  "dsh-config",
  "dsh-core",
  "dsh-llm",
+ "dsh-server",
  "dsh-session",
  "dsh-tools",
  "futures-util",

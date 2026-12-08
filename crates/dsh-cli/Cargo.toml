@@ -20,6 +20,7 @@ dsh-client = { path = "../dsh-client" }
 dsh-config = { path = "../dsh-config" }
 dsh-core = { path = "../dsh-core" }
 dsh-llm = { path = "../dsh-llm" }
+dsh-server = { path = "../dsh-server" }
 dsh-session = { path = "../dsh-session" }
 dsh-tools = { path = "../dsh-tools" }
 serde_json = { workspace = true }

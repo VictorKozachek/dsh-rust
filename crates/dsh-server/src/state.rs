@@ -22,6 +22,8 @@ pub enum Activity {
     Thinking,
     /// Выполняется инструмент.
     Running,
+    /// Пишутся файлы (код, конфиги, документы).
+    Editing,
     /// Ход недавно завершён, ждёт следующего задания.
     Done,
     /// Работы нет.
@@ -303,6 +305,48 @@ pub async fn load_or_create_token(path: &Path) -> std::io::Result<String> {
     }
 }
 
+/// Починить все журналы на диске (незакрытые ходы после падения).
+///
+/// # Errors
+///
+/// Ошибки чтения каталога; ошибки отдельных журналов логируются и не прерывают проход.
+pub async fn repair_all(state: &AppState) -> std::io::Result<dsh_session::RepairReport> {
+    let mut total = dsh_session::RepairReport::default();
+    let mut entries = match tokio::fs::read_dir(state.sessions_dir()).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(total),
+        Err(error) => return Err(error),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        match dsh_session::repair_session(&entry.path()).await {
+            Ok(report) => {
+                total.closed_turns += report.closed_turns;
+                total.unknown_results += report.unknown_results;
+            }
+            Err(error) => eprintln!(
+                "dsh-server: не удалось починить {}: {error}",
+                entry.path().display()
+            ),
+        }
+    }
+    Ok(total)
+}
+
+/// Удалить устаревшие записи идемпотентности (TTL 24 часа).
+pub async fn prune_idempotency(state: &AppState) {
+    let mut map = state.idempotency.lock().await;
+    map.retain(|_, value| {
+        value
+            .at
+            .elapsed()
+            .map(|elapsed| elapsed < std::time::Duration::from_secs(24 * 60 * 60))
+            .unwrap_or(true)
+    });
+}
+
 /// Текущее время в миллисекундах UNIX.
 #[must_use]
 pub fn now_ms() -> i64 {
@@ -337,6 +381,35 @@ mod tests {
         assert_eq!(first.len(), 64);
         let second = load_or_create_token(&path).await.expect("чтение");
         assert_eq!(first, second);
+    }
+
+    #[tokio::test]
+    async fn repair_all_closes_interrupted_sessions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_root = dir.path().join("sessions").join("s-1");
+        let mut writer = dsh_session::SessionWriter::open(&session_root, "s-1", "m")
+            .await
+            .expect("журнал");
+        writer
+            .append(dsh_core::SessionEvent::TurnStarted {
+                turn_id: "t1".to_owned(),
+            })
+            .await
+            .expect("запись");
+        writer.close().await.expect("закрытие");
+
+        let mut config = Config::default();
+        config.paths.sessions_dir = dir.path().join("sessions");
+        let provider: Arc<dyn LlmProvider> = Arc::new(dsh_llm::MockProvider::new(Vec::new()));
+        let state = AppState::new(
+            config,
+            "t".to_owned(),
+            provider,
+            Arc::new(ToolRegistry::new()),
+        );
+
+        let report = repair_all(&state).await.expect("починка");
+        assert_eq!(report.closed_turns, 1);
     }
 
     #[tokio::test]
