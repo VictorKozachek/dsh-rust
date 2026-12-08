@@ -851,3 +851,63 @@ async fn memory_verify_requires_sources() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "invalid_memory");
 }
+
+/// Память: продвижение в shared и обслуживание по TTL.
+#[tokio::test]
+async fn memory_promote_and_maintenance() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let (_, created) = call(
+        router.clone(),
+        "POST",
+        "/v1/memory/entries",
+        Some(TOKEN),
+        Some(json!({
+            "namespace": "ws-1",
+            "kind": "decision",
+            "title": "Хранилище",
+            "text": "SQLite с FTS5",
+            "sources": [{ "path": "docs/adr/0003-memory.md" }]
+        })),
+    )
+    .await;
+    let id = created["entry"]["id"].as_str().expect("id").to_owned();
+
+    // Черновик продвигать нельзя.
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/memory/entries/{id}/promote"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/memory/entries/{id}/verify"),
+        Some(TOKEN),
+        Some(json!({ "verified_by": "human:owner" })),
+    )
+    .await;
+
+    let (status, promoted) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/memory/entries/{id}/promote"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    assert_eq!(promoted["entry"]["namespace"], "shared");
+    assert_eq!(promoted["entry"]["status"], "verified");
+
+    let (status, maintenance) =
+        call(router, "POST", "/v1/memory/maintenance", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(maintenance["expired"], 0);
+}

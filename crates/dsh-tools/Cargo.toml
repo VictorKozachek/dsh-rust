@@ -9,6 +9,7 @@ description = "Инструменты dsh-rust: файловые операци�
 
 [dependencies]
 dsh-core = { path = "../dsh-core" }
+dsh-memory = { path = "../dsh-memory" }
 async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -175,17 +175,20 @@ impl AppState {
         provider: Arc<dyn LlmProvider>,
         tools: Arc<ToolRegistry>,
     ) -> Self {
+        let memory = Self::open_memory(&config);
+        Self::with_memory(config, token, provider, tools, memory)
+    }
+
+    /// Состояние с готовым хранилищем памяти (нужно, чтобы инструменты памяти попали в реестр).
+    #[must_use]
+    pub fn with_memory(
+        config: Config,
+        token: String,
+        provider: Arc<dyn LlmProvider>,
+        tools: Arc<ToolRegistry>,
+        memory: Arc<MemoryStore>,
+    ) -> Self {
         let data_dir = config.paths.data_dir.clone();
-        // Если каталог данных недоступен (например, в тестах с Config::default),
-        // работаем с памятью в ОЗУ: сервис не должен падать из-за одного хранилища.
-        let memory_path = config.paths.memory_dir.join("memory.db");
-        let memory = Arc::new(MemoryStore::open(&memory_path).unwrap_or_else(|error| {
-            eprintln!(
-                "dsh-server: память недоступна ({}), работаю в памяти: {error}",
-                memory_path.display()
-            );
-            MemoryStore::open_in_memory().expect("память в ОЗУ должна открываться всегда")
-        }));
         Self {
             config,
             token,
@@ -201,6 +204,19 @@ impl AppState {
             workspaces: WorkspaceStore::new(data_dir.clone()),
             presets: PresetStore::new(data_dir.join("presets")),
         }
+    }
+
+    /// Открыть хранилище памяти; при недоступном каталоге — в ОЗУ (сервис не падает из-за хранилища).
+    #[must_use]
+    pub fn open_memory(config: &Config) -> Arc<MemoryStore> {
+        let memory_path = config.paths.memory_dir.join("memory.db");
+        Arc::new(MemoryStore::open(&memory_path).unwrap_or_else(|error| {
+            eprintln!(
+                "dsh-server: память недоступна ({}), работаю в памяти: {error}",
+                memory_path.display()
+            );
+            MemoryStore::open_in_memory().expect("память в ОЗУ должна открываться всегда")
+        }))
     }
 
     /// Каталог сессий на диске.
