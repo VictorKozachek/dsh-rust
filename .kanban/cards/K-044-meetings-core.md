@@ -1,6 +1,6 @@
 ---
 id: K-044
-title: Встречи: комнаты, токены, приглашения и события (интеграция LiveKit)
+title: Встречи: комнаты, JWT для Jitsi, присутствие и события
 status: backlog
 owner: -
 depends: [K-010, K-041]
@@ -9,15 +9,15 @@ touches: [crates/dsh-meeting, crates/dsh-server]
 
 ## Цель
 
-ADR-0018: наш сервис владеет комнатами, токенами, приглашениями и событиями; медиа — внешний LiveKit.
+ADR-0018: наш сервис владеет комнатами, токенами, приглашениями и присутствием; медиа — self-hosted Jitsi.
 
 ## Критерии приёмки
 
-- [ ] `POST /v1/meetings {purpose, session_id?, participants[], ttl_secs}` → `{meeting_id, join_url, tokens[]}`.
-- [ ] JWT: room/identity/grants (`canPublish`, `canSubscribe`, `canPublishSources` для шаринга), TTL, подпись секретом из credentials (не в конфиге).
-- [ ] TTL комнаты по умолчанию 1 ч; завершение после последнего участника + grace; мусорных комнат не остаётся.
-- [ ] Публичных комнат нет: join только по токену на конкретного участника; отзыв токена/комнаты.
-- [ ] Webhook медиасервера → события `meeting.created|joined|left|ended` в шину; запись `meeting` в журнал сессии (без медиа).
-- [ ] Приглашение человеку — по каналам ADR-0016 (email/dsh-remote/UI) со ссылкой и сроком.
-- [ ] Health: `GET /v1/health` отражает медиасервер как компонент; проверка = реальное подключение, а не ping порта.
-- [ ] Тест: токен без прав на publish не может вещать; истёкший токен отклоняется; комната закрывается по TTL.
+- [ ] `POST /v1/meetings {purpose, session_id?, participants[], ttl_secs}` → `{meeting_id, join_url, tokens[]}`; имя комнаты `dsh-<purpose>-<ulid>` (не пользовательский ввод).
+- [ ] JWT для `jitsi-meet-tokens`: `aud=jitsi`, `iss=<app_id>`, `sub=<domain>`, `room`, `context.user{name,email?,avatar?}`, `moderator`, `exp`; секрет — только в credentials-слое.
+- [ ] TTL: `exp` токена + запись в реестре встреч; принудительное завершение через Jicofo API, если включён, иначе закрытие токенов + `meeting.ended`.
+- [ ] Присутствие: `POST /v1/meetings/{id}/presence {identity, joined|left}` (веб дублирует из External API, мобильный SDK — через `dsh-client`).
+- [ ] События `meeting.created|joined|left|ended` в шину; по завершении — `meeting {duration, participants}` в журнал сессии (без медиа).
+- [ ] Приглашение по каналам ADR-0016 (email/dsh-remote/UI) со ссылкой и TTL; отзыв ссылки.
+- [ ] Health: `GET /v1/health` отражает Jitsi как компонент (Prosody/Jicofo/JVB); проверка — синтетическая комната и подключение, а не ping порта.
+- [ ] Тест: без валидного JWT вход отклоняется; истёкший токен не пускает; комната закрывается по TTL.
