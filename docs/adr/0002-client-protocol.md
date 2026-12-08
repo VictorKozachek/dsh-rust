@@ -127,3 +127,12 @@ RFC 9457 problem+json:
   (повтор не задваивает наряд). Отправка наряда подтверждается `202 {accepted, message_id, queue_position}`.
 - Ошибка разбора одной записи не должна превращать список в пустой: `warnings[]` + остальные элементы;
   «пусто» ≠ «нет данных» (для этого `unknown`, ADR-0012).
+
+## Поправка 2026-12-08: фильтры и агрегаты сессий
+
+- `GET /v1/sessions` принимает серверные фильтры: `lifecycle`, `activity`, `role`, `preset_id`, `preset_version`,
+  `workspace`, `updated_since`, `q` (по `name`/`title`), `cursor`, `limit`. Полный список не отдаётся.
+- `GET /v1/sessions/stats?group_by=lifecycle,activity,role` — агрегаты для бейджей дерева без выборки строк.
+- В каждом элементе списка: `lifecycle`, `activity`, `activity_detail`, `since`, `last_activity_at`,
+  `heartbeat_age_ms` — достаточно для отрисовки без второго запроса.
+- Требование к плану запроса: ни один фильтр не сканирует таблицу целиком (`EXPLAIN QUERY PLAN` в тестах).
