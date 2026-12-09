@@ -3591,3 +3591,93 @@ async fn cross_team_blocker_releases_after_merge() {
     );
     let _ = be_ws;
 }
+
+/// Обзор в реальном времени: сессии по воркспейсам, состояния и счётчики.
+#[tokio::test]
+async fn overview_groups_sessions_by_workspace() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let (_, session) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "worker-1" })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+
+    let (status, overview) = call(router.clone(), "GET", "/v1/overview", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["sessions_total"], 1);
+    assert!(overview["counts"]["idle"].as_u64().unwrap_or(0) >= 1);
+    let groups = overview["workspaces"].as_array().expect("группы");
+    let group = groups
+        .iter()
+        .find(|group| group["id"] == workspace_id)
+        .expect("воркспейс в обзоре");
+    let sessions = group["sessions"].as_array().expect("сессии");
+    assert_eq!(sessions[0]["id"], session_id);
+    assert_eq!(sessions[0]["name"], "worker-1");
+    assert_eq!(sessions[0]["activity"], "idle");
+
+    // Поток обзора отдаёт кадр в течение пары секунд.
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/overview/events")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+        .await
+        .expect("кадр вовремя")
+        .expect("кадр есть")
+        .expect("валиден");
+    let text = String::from_utf8_lossy(&frame.into_data().expect("данные")).into_owned();
+    assert!(text.contains("event: overview"), "{text}");
+
+    // Страница /live отдаётся без токена и не содержит секрета.
+    let page = router
+        .oneshot(
+            Request::builder()
+                .uri("/live")
+                .header("host", "127.0.0.1:7822")
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert_eq!(page.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(page.into_body(), 512 * 1024)
+        .await
+        .expect("тело");
+    let html = String::from_utf8_lossy(&bytes).into_owned();
+    assert!(html.contains("кто работает"), "заголовок страницы");
+    assert!(
+        html.contains("/v1/overview/events"),
+        "страница слушает поток"
+    );
+    assert!(!html.contains(TOKEN), "токен не должен попадать в страницу");
+}
