@@ -91,6 +91,81 @@ pub struct Team {
     pub created_at_ms: i64,
 }
 
+/// Вид встречи.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingKind {
+    /// Ежедневная сверка.
+    Daily,
+    /// Разбор итогов периода.
+    Review,
+    /// Планирование периода.
+    Planning,
+    /// Ретроспектива.
+    Retro,
+}
+
+impl MeetingKind {
+    /// Строковое значение.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Review => "review",
+            Self::Planning => "planning",
+            Self::Retro => "retro",
+        }
+    }
+
+    /// Разобрать из строки.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "review" => Self::Review,
+            "planning" => Self::Planning,
+            "retro" => Self::Retro,
+            _ => Self::Daily,
+        }
+    }
+}
+
+/// Решение, принятое на встрече.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeetingDecision {
+    /// Вид: `decision`, `blocker_resolution`, `goal_change`, `card_create`.
+    pub kind: String,
+    /// Текст решения.
+    pub text: String,
+    /// Ссылка: карточка, блокер, цель.
+    #[serde(default)]
+    pub reference: Option<String>,
+}
+
+/// Встреча команды.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Meeting {
+    /// Идентификатор.
+    pub id: String,
+    /// Команда.
+    pub team_id: String,
+    /// Вид.
+    pub kind: MeetingKind,
+    /// Повестка.
+    pub agenda: Vec<String>,
+    /// Участники (сессии).
+    pub participants: Vec<String>,
+    /// Открыта ли (иначе — закрыта).
+    pub open: bool,
+    /// Решения.
+    pub decisions: Vec<MeetingDecision>,
+    /// Минутки (свободный текст).
+    pub minutes: String,
+    /// Время открытия, ms UNIX.
+    pub started_at_ms: i64,
+    /// Время закрытия, ms UNIX.
+    pub closed_at_ms: Option<i64>,
+}
+
 /// Заявка на работу.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -196,6 +271,19 @@ CREATE TABLE IF NOT EXISTS team_members (
     role TEXT NOT NULL,
     capacity INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (team_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS meetings (
+    id TEXT PRIMARY KEY,
+    team_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    agenda TEXT NOT NULL DEFAULT '[]',
+    participants TEXT NOT NULL DEFAULT '[]',
+    open INTEGER NOT NULL DEFAULT 1,
+    decisions TEXT NOT NULL DEFAULT '[]',
+    minutes TEXT NOT NULL DEFAULT '',
+    started_at_ms INTEGER NOT NULL,
+    closed_at_ms INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS requests (
@@ -344,6 +432,183 @@ impl TeamStore {
         )?;
         self.load(&connection, team_id)?
             .ok_or_else(|| TeamError::NotFound(team_id.to_owned()))
+    }
+
+    /// Открыть встречу команды.
+    ///
+    /// # Errors
+    ///
+    /// [`TeamError::NotFound`], если команды нет.
+    pub fn open_meeting(
+        &self,
+        team_id: &str,
+        kind: MeetingKind,
+        agenda: &[String],
+        participants: &[String],
+    ) -> Result<Meeting, TeamError> {
+        if self.get(team_id)?.is_none() {
+            return Err(TeamError::NotFound(team_id.to_owned()));
+        }
+        let meeting = Meeting {
+            id: format!("mtg-{}-{}", now_ms(), suffix()),
+            team_id: team_id.to_owned(),
+            kind,
+            agenda: agenda.to_vec(),
+            participants: participants.to_vec(),
+            open: true,
+            decisions: Vec::new(),
+            minutes: String::new(),
+            started_at_ms: now_ms(),
+            closed_at_ms: None,
+        };
+        let connection = self.lock();
+        connection.execute(
+            "INSERT INTO meetings
+                (id, team_id, kind, agenda, participants, open, decisions, minutes,
+                 started_at_ms, closed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, '[]', '', ?6, NULL)",
+            params![
+                meeting.id,
+                meeting.team_id,
+                meeting.kind.as_str(),
+                serde_json::to_string(&meeting.agenda).unwrap_or_default(),
+                serde_json::to_string(&meeting.participants).unwrap_or_default(),
+                meeting.started_at_ms
+            ],
+        )?;
+        Ok(meeting)
+    }
+
+    /// Закрыть встречу. Встреча без решений закрывается только с явной причиной.
+    ///
+    /// # Errors
+    ///
+    /// [`TeamError::NotFound`], [`TeamError::Rule`] если решений нет и причина не указана.
+    pub fn close_meeting(
+        &self,
+        meeting_id: &str,
+        decisions: &[MeetingDecision],
+        minutes: &str,
+        no_decisions_reason: Option<&str>,
+    ) -> Result<Meeting, TeamError> {
+        let meeting = {
+            let connection = self.lock();
+            self.load_meeting(&connection, meeting_id)?
+                .ok_or_else(|| TeamError::NotFound(meeting_id.to_owned()))?
+        };
+        if !meeting.open {
+            return Err(TeamError::Rule(format!("встреча {meeting_id} уже закрыта")));
+        }
+        if decisions.is_empty() && no_decisions_reason.unwrap_or("").trim().is_empty() {
+            return Err(TeamError::Rule(
+                "встреча без решений: укажи хотя бы одно решение или причину, почему их нет"
+                    .to_owned(),
+            ));
+        }
+        let connection = self.lock();
+        connection.execute(
+            "UPDATE meetings SET open = 0, decisions = ?1, minutes = ?2, closed_at_ms = ?3
+              WHERE id = ?4",
+            params![
+                serde_json::to_string(decisions).unwrap_or_default(),
+                minutes,
+                now_ms(),
+                meeting_id
+            ],
+        )?;
+        self.load_meeting(&connection, meeting_id)?
+            .ok_or_else(|| TeamError::NotFound(meeting_id.to_owned()))
+    }
+
+    /// Встречи команды (свежие первыми).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn meetings(&self, team_id: &str, open_only: bool) -> Result<Vec<Meeting>, TeamError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT id FROM meetings WHERE team_id = ?1 AND (?2 = 0 OR open = 1)
+              ORDER BY started_at_ms DESC",
+        )?;
+        let ids = statement
+            .query_map(params![team_id, i64::from(open_only)], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut meetings = Vec::new();
+        for id in ids {
+            if let Some(meeting) = self.load_meeting(&connection, &id)? {
+                meetings.push(meeting);
+            }
+        }
+        Ok(meetings)
+    }
+
+    /// Встреча по идентификатору.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn get_meeting(&self, id: &str) -> Result<Option<Meeting>, TeamError> {
+        let connection = self.lock();
+        self.load_meeting(&connection, id)
+    }
+
+    fn load_meeting(
+        &self,
+        connection: &Connection,
+        id: &str,
+    ) -> Result<Option<Meeting>, TeamError> {
+        let row = connection
+            .query_row(
+                "SELECT id, team_id, kind, agenda, participants, open, decisions, minutes,
+                        started_at_ms, closed_at_ms
+                   FROM meetings WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, Option<i64>>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(
+            |(
+                id,
+                team_id,
+                kind,
+                agenda,
+                participants,
+                open,
+                decisions,
+                minutes,
+                started,
+                closed,
+            )| {
+                Meeting {
+                    id,
+                    team_id,
+                    kind: MeetingKind::parse(&kind),
+                    agenda: serde_json::from_str(&agenda).unwrap_or_default(),
+                    participants: serde_json::from_str(&participants).unwrap_or_default(),
+                    open: open != 0,
+                    decisions: serde_json::from_str(&decisions).unwrap_or_default(),
+                    minutes,
+                    started_at_ms: started,
+                    closed_at_ms: closed,
+                }
+            },
+        ))
     }
 
     /// Создать заявку на работу.
@@ -786,5 +1051,91 @@ mod tests {
             .expect("обновление");
         assert_eq!(updated.members.len(), 1);
         assert_eq!(updated.members[0].capacity, 2);
+    }
+}
+
+#[cfg(test)]
+mod meeting_tests {
+    use super::*;
+
+    fn setup() -> (TeamStore, KanbanStore, Team) {
+        let teams = TeamStore::open_in_memory().expect("команды");
+        let kanban = KanbanStore::open_in_memory().expect("канбан");
+        let board = kanban.create_board("ws-1", "команда", 3).expect("доска");
+        let team = teams
+            .create(NewTeam {
+                workspace_id: "ws-1".to_owned(),
+                name: "backend".to_owned(),
+                lead_session_id: "session-orch".to_owned(),
+                board_id: board.id,
+                wip_limit: 3,
+            })
+            .expect("команда");
+        (teams, kanban, team)
+    }
+
+    #[test]
+    fn meeting_requires_decision_to_close() {
+        let (teams, _, team) = setup();
+        let meeting = teams
+            .open_meeting(
+                &team.id,
+                MeetingKind::Daily,
+                &["блокеры".to_owned(), "прогресс".to_owned()],
+                &["session-orch".to_owned(), "session-w1".to_owned()],
+            )
+            .expect("встреча");
+        assert!(meeting.open);
+
+        let error = teams
+            .close_meeting(&meeting.id, &[], "", None)
+            .expect_err("без решений нельзя");
+        assert!(matches!(error, TeamError::Rule(_)));
+
+        let closed = teams
+            .close_meeting(
+                &meeting.id,
+                &[MeetingDecision {
+                    kind: "blocker_resolution".to_owned(),
+                    text: "снимаем блокер по доступу".to_owned(),
+                    reference: Some("card-1".to_owned()),
+                }],
+                "разобрали два блокера",
+                None,
+            )
+            .expect("закрыта");
+        assert!(!closed.open);
+        assert_eq!(closed.decisions.len(), 1);
+        assert!(
+            teams
+                .close_meeting(&meeting.id, &[], "", Some("уже закрыта"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn meeting_can_close_with_explicit_no_decisions() {
+        let (teams, _, team) = setup();
+        let meeting = teams
+            .open_meeting(&team.id, MeetingKind::Retro, &[], &[])
+            .expect("встреча");
+        let closed = teams
+            .close_meeting(&meeting.id, &[], "", Some("обсудили, решений не требуется"))
+            .expect("закрыта");
+        assert!(!closed.open);
+        assert!(closed.decisions.is_empty());
+    }
+
+    #[test]
+    fn meetings_listed_by_team() {
+        let (teams, _, team) = setup();
+        teams
+            .open_meeting(&team.id, MeetingKind::Daily, &[], &[])
+            .expect("1");
+        teams
+            .open_meeting(&team.id, MeetingKind::Planning, &[], &[])
+            .expect("2");
+        assert_eq!(teams.meetings(&team.id, true).expect("список").len(), 2);
+        assert!(teams.meetings(&team.id, true).expect("список")[0].open);
     }
 }

@@ -3681,3 +3681,234 @@ async fn overview_groups_sessions_by_workspace() {
     );
     assert!(!html.contains(TOKEN), "токен не должен попадать в страницу");
 }
+
+/// Встреча команды: без решений не закрывается, решение «создать карточку» материализуется.
+#[tokio::test]
+async fn team_meeting_requires_decisions_and_creates_cards() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "orchestrator", "name": "orch-1" })),
+    )
+    .await;
+    let (_, team) = call(
+        router.clone(),
+        "POST",
+        "/v1/teams",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "backend" })),
+    )
+    .await;
+    let team_id = team["team"]["id"].as_str().expect("id").to_owned();
+    let board_id = team["team"]["board_id"].as_str().expect("board").to_owned();
+
+    let (status, meeting) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/teams/{team_id}/meetings"),
+        Some(TOKEN),
+        Some(json!({
+            "kind": "daily",
+            "agenda": ["блокеры", "прогресс цели"],
+            "participants": ["session-orch-1"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{meeting}");
+    let meeting_id = meeting["meeting"]["id"].as_str().expect("id").to_owned();
+    assert_eq!(meeting["meeting"]["open"], true);
+
+    // Без решений закрыть нельзя.
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/meetings/{meeting_id}/close"),
+        Some(TOKEN),
+        Some(json!({ "minutes": "поговорили" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "team_rule");
+
+    // Решение «создать карточку» появляется на доске команды.
+    let (status, closed) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/meetings/{meeting_id}/close"),
+        Some(TOKEN),
+        Some(json!({
+            "minutes": "разобрали блокеры",
+            "decisions": [
+                { "kind": "card_create", "text": "Разбить ручку заказов" },
+                { "kind": "blocker_resolution", "text": "доступ к staging выдан" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["meeting"]["open"], false);
+    assert_eq!(
+        closed["meeting"]["decisions"]
+            .as_array()
+            .expect("решения")
+            .len(),
+        2
+    );
+    assert!(closed["meeting"]["decisions"][0]["reference"].is_string());
+
+    let (_, cards) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(cards["count"], 1, "{cards}");
+    assert_eq!(cards["cards"][0]["title"], "Разбить ручку заказов");
+
+    // Встречи команды видны списком.
+    let (_, list) = call(
+        router,
+        "GET",
+        &format!("/v1/teams/{team_id}/meetings"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(list["count"], 1);
+}
+
+/// Отчёт команды наверх: сводка по доске, блокерам, заявкам и встречам.
+#[tokio::test]
+async fn team_report_summarises_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "orchestrator", "name": "orch-1" })),
+    )
+    .await;
+    let (_, team) = call(
+        router.clone(),
+        "POST",
+        "/v1/teams",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "backend" })),
+    )
+    .await;
+    let team_id = team["team"]["id"].as_str().expect("id").to_owned();
+    let board_id = team["team"]["board_id"].as_str().expect("board").to_owned();
+
+    // Карточка в работе и заблокированная.
+    let (_, card) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        Some(json!({ "title": "ручка", "role": "worker", "acceptance": ["готово"] })),
+    )
+    .await;
+    let card_id = card["card"]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{card_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "ready", "actor": "lead" })),
+    )
+    .await;
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/claim"),
+        Some(TOKEN),
+        Some(json!({ "role": "worker", "owner": "session-1" })),
+    )
+    .await;
+
+    let (_, blocked_card) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        Some(json!({ "title": "экран", "role": "worker", "acceptance": ["готово"] })),
+    )
+    .await;
+    let blocked_id = blocked_card["card"]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{blocked_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "ready", "actor": "lead" })),
+    )
+    .await;
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{blocked_id}/blockers"),
+        Some(TOKEN),
+        Some(json!({ "blocker_card_id": card_id, "blocker_board_id": board_id })),
+    )
+    .await;
+
+    let (status, report) = call(
+        router,
+        "POST",
+        &format!("/v1/teams/{team_id}/report"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["columns"]["in-progress"], 1);
+    assert_eq!(report["columns"]["blocked"], 1);
+    assert_eq!(report["blocked"][0]["title"], "экран");
+    assert!(
+        report["blocked"][0]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ждём")
+    );
+    let summary = report["summary"].as_str().expect("сводка");
+    assert!(summary.contains("в работе 1"), "{summary}");
+    assert_eq!(report["cards_total"], 2);
+}
