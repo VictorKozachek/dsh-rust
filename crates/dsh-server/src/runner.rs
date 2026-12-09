@@ -40,6 +40,9 @@ pub async fn run_turn(
         Ok(writer) => writer,
         Err(error) => {
             tracing_error(&session_id, &format!("не удалось открыть журнал: {error}"));
+            state
+                .record_turn_outcome(&session_id, false, Some(error.to_string()))
+                .await;
             state.finish_turn(&session_id).await;
             return;
         }
@@ -183,8 +186,14 @@ pub async fn run_turn(
         cancel,
     };
 
-    if let Err(error) = agent.run(&mut messages, &mut sink).await {
-        tracing_error(&session_id, &format!("ход завершился ошибкой: {error}"));
+    match agent.run(&mut messages, &mut sink).await {
+        Ok(_) => state.record_turn_outcome(&session_id, true, None).await,
+        Err(error) => {
+            tracing_error(&session_id, &format!("ход завершился ошибкой: {error}"));
+            state
+                .record_turn_outcome(&session_id, false, Some(error.to_string()))
+                .await;
+        }
     }
 
     drop(sink);

@@ -60,6 +60,10 @@ pub struct SessionRuntime {
     pub current_turn: Option<String>,
     /// Время завершения последнего хода.
     pub finished_at: Option<SystemTime>,
+    /// Успешно ли завершился последний ход (None — ходов ещё не было).
+    pub last_turn_ok: Option<bool>,
+    /// Ошибка последнего хода, если он не удался.
+    pub last_turn_error: Option<String>,
 }
 
 impl Default for SessionRuntime {
@@ -70,6 +74,8 @@ impl Default for SessionRuntime {
             last_activity: SystemTime::now(),
             current_turn: None,
             finished_at: None,
+            last_turn_ok: None,
+            last_turn_error: None,
         }
     }
 }
@@ -498,6 +504,25 @@ impl AppState {
             runtime.activity = activity;
             runtime.last_activity = SystemTime::now();
         }
+    }
+
+    /// Записать итог последнего хода: успех или ошибку (для сбора результата доской).
+    pub async fn record_turn_outcome(&self, id: &str, ok: bool, error: Option<String>) {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(runtime) = sessions.get_mut(id) {
+            runtime.last_turn_ok = Some(ok);
+            runtime.last_turn_error = error;
+        }
+    }
+
+    /// Итог последнего хода сессии: `None` — ходов не было, `Some(true/false)` — успех/ошибка.
+    pub async fn turn_outcome(&self, id: &str) -> Option<(bool, Option<String>)> {
+        let sessions = self.sessions.lock().await;
+        sessions.get(id).and_then(|runtime| {
+            runtime
+                .last_turn_ok
+                .map(|ok| (ok, runtime.last_turn_error.clone()))
+        })
     }
 
     /// Завершить ход.

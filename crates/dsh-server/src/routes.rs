@@ -2570,3 +2570,194 @@ pub async fn advance_board(
 
     Ok(Json(json!({ "issued": issued, "skipped": skipped })))
 }
+
+/// Запрос сбора результатов доски.
+#[derive(Debug, Deserialize)]
+pub struct CollectRequest {
+    /// Ограничить доску ролью (необязательно).
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+/// `POST /v1/boards/{id}/collect` — забрать итог работы сессий с карточек.
+///
+/// Для каждой карточки в работе с известным владельцем-сессией смотрим итог последнего хода:
+/// успех → карточка идёт на ревью; ошибка → возвращается в `ready` с причиной (NACK).
+/// Это вторая половина петли автопилота: диспетчер выдаёт наряд, сборщик принимает результат.
+pub async fn collect_board(
+    State(state): State<Arc<AppState>>,
+    Path(board_id): Path<String>,
+    Json(request): Json<CollectRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.kanban.clone();
+    let board = board_id.clone();
+    let cards = tokio::task::spawn_blocking(move || {
+        store.list_cards(&board, Some(dsh_kanban::Column::InProgress))
+    })
+    .await
+    .map_err(|error| internal(format!("список карточек упал: {error}")))?
+    .map_err(kanban_error)?;
+
+    let mut collected = Vec::new();
+    let mut skipped = Vec::new();
+
+    for card in cards {
+        if let Some(role) = &request.role
+            && card.role.as_deref() != Some(role.as_str())
+        {
+            continue;
+        }
+        let Some(owner) = card.owner.clone() else {
+            skipped.push(json!({ "card_id": card.id, "reason": "нет владельца" }));
+            continue;
+        };
+        // Владелец должен быть живой сессией: без неё судить о результате не по чему.
+        if state.session_meta(&owner).await.is_none() {
+            skipped.push(json!({ "card_id": card.id, "reason": "владелец не сессия" }));
+            continue;
+        }
+        let busy = state
+            .runtime(&owner)
+            .await
+            .map(|runtime| runtime.lifecycle == crate::state::Lifecycle::Working)
+            .unwrap_or(false);
+        if busy {
+            skipped.push(json!({ "card_id": card.id, "reason": "ход ещё идёт" }));
+            continue;
+        }
+        let Some((ok, error)) = state.turn_outcome(&owner).await else {
+            skipped.push(json!({ "card_id": card.id, "reason": "сессия ещё не работала" }));
+            continue;
+        };
+
+        if ok {
+            let store = state.kanban.clone();
+            let card_id = card.id.clone();
+            let moved = tokio::task::spawn_blocking(move || {
+                store.move_card(&card_id, dsh_kanban::Column::Review, "collector", None)
+            })
+            .await
+            .map_err(|error| internal(format!("перевод на ревью упал: {error}")))?;
+            match moved {
+                Ok(card) => collected.push(json!({
+                    "card_id": card.id,
+                    "to": "in-review",
+                    "session_id": owner,
+                })),
+                Err(error) => skipped.push(json!({
+                    "card_id": card.id,
+                    "reason": format!("{error}"),
+                })),
+            }
+        } else {
+            let store = state.kanban.clone();
+            let card_id = card.id.clone();
+            let reason = error.unwrap_or_else(|| "ход завершился ошибкой".to_owned());
+            let short: String = reason.chars().take(300).collect();
+            let reason_for_nack = short.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                store.nack(&card_id, &reason_for_nack, "collector")
+            })
+            .await
+            .map_err(|error| internal(format!("NACK упал: {error}")))?;
+            match result {
+                Ok(card) => {
+                    collected.push(json!({
+                        "card_id": card.id,
+                        "to": "ready",
+                        "reason": short,
+                        "session_id": owner,
+                    }));
+                }
+                Err(error) => skipped.push(json!({
+                    "card_id": card.id,
+                    "reason": format!("{error}"),
+                })),
+            }
+        }
+    }
+
+    Ok(Json(json!({ "collected": collected, "skipped": skipped })))
+}
+
+/// `POST /v1/goals/{id}/plan/sync` — обновить прогресс шагов плана по карточкам доски.
+///
+/// Шаг считается выполненным, когда его карточка в `merged`. Возвращает цель с прогрессом.
+pub async fn sync_goal_plan(
+    State(state): State<Arc<AppState>>,
+    Path(goal_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let goals = state.goals.clone();
+    let id = goal_id.clone();
+    let goal = tokio::task::spawn_blocking(move || goals.get(&id))
+        .await
+        .map_err(|error| internal(format!("чтение цели упало: {error}")))?
+        .map_err(goal_error)?
+        .ok_or_else(|| ApiError::not_found("цель не найдена".to_owned()))?;
+
+    for step in &goal.plan {
+        let Some(card_id) = &step.card_id else {
+            continue;
+        };
+        let store = state.kanban.clone();
+        let id = card_id.clone();
+        let card = tokio::task::spawn_blocking(move || store.get_card(&id))
+            .await
+            .map_err(|error| internal(format!("карточка упала: {error}")))?
+            .map_err(kanban_error)?;
+        let Some(card) = card else {
+            continue;
+        };
+        if card.column == dsh_kanban::Column::Done && !step.done {
+            let goals = state.goals.clone();
+            let goal_id = goal_id.clone();
+            let position = step.position;
+            tokio::task::spawn_blocking(move || goals.complete_step(&goal_id, position))
+                .await
+                .map_err(|error| internal(format!("шаг плана упал: {error}")))?
+                .map_err(goal_error)?;
+        }
+    }
+
+    let goals = state.goals.clone();
+    let id = goal_id.clone();
+    let updated = tokio::task::spawn_blocking(move || goals.get(&id))
+        .await
+        .map_err(|error| internal(format!("чтение цели упало: {error}")))?
+        .map_err(goal_error)?
+        .ok_or_else(|| ApiError::not_found("цель не найдена".to_owned()))?;
+
+    let mut steps = Vec::new();
+    for step in &updated.plan {
+        let column = match &step.card_id {
+            Some(card_id) => {
+                let store = state.kanban.clone();
+                let id = card_id.clone();
+                let card = tokio::task::spawn_blocking(move || store.get_card(&id))
+                    .await
+                    .map_err(|error| internal(format!("карточка упала: {error}")))?
+                    .map_err(kanban_error)?;
+                card.map(|card| card.column.as_str().to_owned())
+            }
+            None => None,
+        };
+        steps.push(json!({
+            "position": step.position,
+            "card_id": step.card_id,
+            "column": column,
+            "done": step.done,
+        }));
+    }
+    let total = updated.plan.len();
+    let done = updated.plan.iter().filter(|step| step.done).count();
+
+    Ok(Json(json!({
+        "goal": updated,
+        "progress": {
+            "total": total,
+            "done": done,
+            "percent": done.checked_mul(100).and_then(|value| value.checked_div(total)).unwrap_or(0),
+            "steps": steps,
+        }
+    })))
+}

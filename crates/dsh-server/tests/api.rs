@@ -2566,3 +2566,244 @@ async fn goal_plan_materializes_and_dispatcher_issues_order() {
     .await;
     assert!(goal_after["goal"]["plan"][0]["card_id"].is_string());
 }
+
+/// Сбор результата: успешный ход ведёт карточку на ревью, ошибка — NACK в ready.
+#[tokio::test]
+async fn collect_moves_card_by_turn_outcome() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).expect("каталог");
+
+    let mut config = test_config(dir.path());
+    config.tools.workspace = workspace.clone();
+    let provider: Arc<dyn dsh_core::LlmProvider> =
+        Arc::new(MockProvider::new(vec![text_step("сделано")]));
+    let state = Arc::new(AppState::new(
+        config,
+        TOKEN.to_owned(),
+        provider,
+        Arc::new(ToolRegistry::new()),
+    ));
+    let router = build_router(state);
+
+    let (_, ws) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": workspace })),
+    )
+    .await;
+    let workspace_id = ws["workspace"]["id"].as_str().expect("id").to_owned();
+    let (_, session) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "worker-1" })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+    let (_, board) = call(
+        router.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "проект" })),
+    )
+    .await;
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+
+    // Карточка сразу в работе у сессии.
+    let (_, card) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        Some(json!({ "title": "работа", "role": "worker", "acceptance": ["готово"] })),
+    )
+    .await;
+    let card_id = card["card"]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{card_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "ready", "actor": "manager" })),
+    )
+    .await;
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/advance"),
+        Some(TOKEN),
+        Some(json!({ "role": "worker", "workspace_id": workspace_id })),
+    )
+    .await;
+
+    // Ход сессии (успешный).
+    let (status, _) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "делай" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    for _ in 0..100 {
+        let (_, s) = call(
+            router.clone(),
+            "GET",
+            &format!("/v1/sessions/{session_id}"),
+            Some(TOKEN),
+            None,
+        )
+        .await;
+        if s["lifecycle"] == "idle" && s["last_seq"].as_u64().unwrap_or(0) >= 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Сбор: карточка уходит на ревью.
+    let (status, collected) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/collect"),
+        Some(TOKEN),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{collected}");
+    assert_eq!(collected["collected"][0]["to"], "in-review", "{collected}");
+
+    let (_, card) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/cards/{card_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(card["card"]["column"], "in-review");
+}
+
+/// Прогресс цели: шаг закрывается, когда его карточка влита.
+#[tokio::test]
+async fn goal_progress_follows_cards() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).expect("каталог");
+
+    let (_, ws) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": workspace })),
+    )
+    .await;
+    let workspace_id = ws["workspace"]["id"].as_str().expect("id").to_owned();
+    let (_, board) = call(
+        router.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "проект" })),
+    )
+    .await;
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+
+    let (_, goal) = call(
+        router.clone(),
+        "POST",
+        "/v1/goals",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "title": "FSD", "objective": "цель" })),
+    )
+    .await;
+    let goal_id = goal["goal"]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/approve"),
+        Some(TOKEN),
+        Some(json!({ "version": 1 })),
+    )
+    .await;
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/plan"),
+        Some(TOKEN),
+        Some(json!({ "steps": [{ "title": "шаг", "role": "worker" }] })),
+    )
+    .await;
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/plan/materialize"),
+        Some(TOKEN),
+        Some(json!({ "board_id": board_id })),
+    )
+    .await;
+
+    // Ведём карточку до merged.
+    let (_, cards) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let card_id = cards["cards"][0]["id"].as_str().expect("id").to_owned();
+    for to in [
+        "ready",
+        "in-progress",
+        "in-review",
+        "testing",
+        "ready-to-merge",
+    ] {
+        call(
+            router.clone(),
+            "POST",
+            &format!("/v1/cards/{card_id}/move"),
+            Some(TOKEN),
+            Some(json!({ "to": to, "actor": "test" })),
+        )
+        .await;
+    }
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{card_id}/acceptance/0/complete"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let (status, merged) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{card_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "merged", "actor": "manager" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+
+    let (status, synced) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/plan/sync"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{synced}");
+    assert_eq!(synced["progress"]["done"], 1, "{synced}");
+    assert_eq!(synced["progress"]["percent"], 100);
+    assert_eq!(synced["progress"]["steps"][0]["column"], "merged");
+}
