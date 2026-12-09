@@ -4199,3 +4199,57 @@ async fn team_rollup_and_report_up() {
     assert_eq!(status, StatusCode::OK, "{top}");
     assert_eq!(top["delivered"], false);
 }
+
+/// Веб-клиент: страница и ассеты отдаются без токена, секретов внутри нет.
+#[tokio::test]
+async fn web_client_is_served() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    for (path, expected_type, marker) in [
+        ("/app", "text/html", "DSH"),
+        ("/app/app.js", "text/javascript", "/v1/overview"),
+        ("/app/styles.css", "text/css", "--bg"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", "127.0.0.1:7822")
+                    .body(Body::empty())
+                    .expect("запрос"),
+            )
+            .await
+            .expect("ответ");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            content_type.contains(expected_type),
+            "{path}: {content_type}"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("тело");
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(text.contains(marker), "{path} содержит маркер");
+        assert!(!text.contains(TOKEN), "{path} без токена");
+    }
+
+    // Корень ведёт на клиент.
+    let root = router
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert!(root.status().is_redirection(), "{}", root.status());
+}
