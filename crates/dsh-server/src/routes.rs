@@ -190,6 +190,30 @@ pub async fn create_session(
         }
     }
 
+    // Предел ресурсов: команда не должна съесть машину сессиями.
+    let (total, in_workspace) = state.count_sessions(request.workspace_id.as_deref()).await;
+    let limits = &state.config.limits;
+    if total >= limits.max_sessions_total {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "session_limit",
+            format!(
+                "достигнут предел сервиса: {total} сессий (максимум {})",
+                limits.max_sessions_total
+            ),
+        ));
+    }
+    if request.workspace_id.is_some() && in_workspace >= limits.max_sessions_per_workspace {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "session_limit",
+            format!(
+                "в воркспейсе {in_workspace} сессий (максимум {})",
+                limits.max_sessions_per_workspace
+            ),
+        ));
+    }
+
     // Переиспользование роли: одна живая сессия на пару (воркспейс, роль).
     if !request.force
         && let (Some(workspace_id), Some(role)) = (&request.workspace_id, &request.role)

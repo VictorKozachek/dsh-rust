@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::config::{Config, LlmConfig, ModelConfig, ToolsConfig};
+use crate::config::{Config, LimitsConfig, LlmConfig, ModelConfig, ToolsConfig};
 use crate::error::ConfigError;
 use crate::paths;
 use crate::secret::Secret;
@@ -118,6 +118,7 @@ struct FileLayer {
     model: Option<ModelLayer>,
     llm: Option<LlmLayer>,
     tools: Option<ToolsLayer>,
+    limits: Option<LimitsConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -157,6 +158,7 @@ pub fn load(options: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
     let mut model = ModelConfig::default();
     let mut llm = LlmConfig::default();
     let mut tools = ToolsConfig::default();
+    let mut limits: Option<LimitsConfig> = None;
     let mut source = None;
 
     // 2. Файл: явный --config → $DSH_RUST_CONFIG → стандартный путь.
@@ -187,6 +189,7 @@ pub fn load(options: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
             }
             llm.timeout_secs = timeout_secs.unwrap_or(llm.timeout_secs);
         }
+        limits = layer.limits;
         if let Some(ToolsLayer {
             max_output_bytes,
             workspace,
@@ -222,6 +225,7 @@ pub fn load(options: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
         llm,
         tools,
         paths: paths::paths_for(&data_dir),
+        limits: limits.unwrap_or_default(),
     };
     config.validate()?;
 

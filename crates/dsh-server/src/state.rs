@@ -594,6 +594,36 @@ impl AppState {
         None
     }
 
+    /// Число живых (не архивных) сессий: всего и в указанном воркспейсе.
+    pub async fn count_sessions(&self, workspace_id: Option<&str>) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut in_workspace = 0usize;
+        let Ok(mut entries) = tokio::fs::read_dir(self.sessions_dir()).await else {
+            return (0, 0);
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let Ok(meta) = dsh_session::SessionPaths::new(entry.path())
+                .read_meta()
+                .await
+            else {
+                continue;
+            };
+            if meta.archived_at_ms.is_some() {
+                continue;
+            }
+            total += 1;
+            if let Some(workspace_id) = workspace_id
+                && meta.workspace_id.as_deref() == Some(workspace_id)
+            {
+                in_workspace += 1;
+            }
+        }
+        (total, in_workspace)
+    }
+
     /// Заголовок сессии по идентификатору.
     pub async fn session_meta(&self, id: &str) -> Option<dsh_session::SessionMeta> {
         dsh_session::SessionPaths::new(self.session_dir(id))
