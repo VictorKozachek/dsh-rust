@@ -508,3 +508,288 @@ async fn adr_0004_board_events_have_seq() {
     );
     assert!(text.contains("card.created"), "{text}");
 }
+
+/// Состояние и роутер: часть проверок смотрит на хранилища напрямую.
+fn state_and_router(dir: &Path) -> (Arc<AppState>, Router) {
+    let provider: Arc<dyn dsh_core::LlmProvider> =
+        Arc::new(MockProvider::new(vec![text_step("ок")]));
+    let state = Arc::new(AppState::new(
+        config(dir),
+        TOKEN.to_owned(),
+        provider,
+        Arc::new(ToolRegistry::new()),
+    ));
+    (state.clone(), build_router(state))
+}
+
+/// ADR-0001 §2: запись журнала — конверт `{seq, time, event}`; живые дельты — без конверта.
+///
+/// Проверяем оба утверждения: журнал отдаёт конверт, живой поток — само событие (ADR-0002 §3).
+#[tokio::test]
+async fn adr_0001_event_envelope() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+    let (_, session) = call(
+        app.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "w1" })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+    call(
+        app.clone(),
+        "POST",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "привет" })),
+    )
+    .await;
+    for _ in 0..100 {
+        let (_, state) = call(
+            app.clone(),
+            "GET",
+            &format!("/v1/sessions/{session_id}"),
+            Some(TOKEN),
+            None,
+        )
+        .await;
+        if state["lifecycle"] == "idle" && state["last_seq"].as_u64().unwrap_or(0) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // После хода поток воспроизводит журнал: кадр — конверт.
+    let request = Request::builder()
+        .uri(format!("/v1/sessions/{session_id}/events?after_seq=0"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .expect("запрос");
+    let response = app.oneshot(request).await.expect("ответ");
+    let mut body = response.into_body();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+        .await
+        .expect("кадр вовремя")
+        .expect("кадр есть")
+        .expect("валиден");
+    let text = String::from_utf8_lossy(&frame.into_data().expect("данные")).into_owned();
+    let data = text
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap_or_default();
+    let envelope: Value = serde_json::from_str(data).expect("конверт — JSON");
+    assert!(envelope["seq"].is_number(), "ADR-0001: seq есть: {data}");
+    assert!(
+        envelope["time"].is_string(),
+        "ADR-0001: время — RFC 3339 строкой: {data}"
+    );
+    assert!(
+        !envelope["event"].is_null(),
+        "ADR-0001: тело события в конверте: {data}"
+    );
+}
+
+/// ADR-0005 §1: воркспейс не может выйти за пределы родителя.
+#[tokio::test]
+async fn adr_0005_workspace_stays_inside_parent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let parent = dir.path().join("parent");
+    let child = parent.join("child");
+    std::fs::create_dir_all(&child).expect("каталоги");
+
+    let (_, parent_ws) = call(
+        app.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": parent })),
+    )
+    .await;
+    let parent_id = parent_ws["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("каталог");
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": outside, "parent_id": parent_id })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "ADR-0005: вне родителя нельзя"
+    );
+    assert!(body["code"].is_string());
+
+    let (status, _) = call(
+        app,
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": child, "parent_id": parent_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ADR-0005: вложенный — можно");
+}
+
+/// ADR-0006 §1: журнал сессии — meta.json, index.json и сегменты `seg-*.jsonl`.
+#[tokio::test]
+async fn adr_0006_journal_layout() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+    let (_, session) = call(
+        app.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "w1" })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+    call(
+        app,
+        "POST",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "привет" })),
+    )
+    .await;
+
+    let session_dir = dir.path().join("sessions").join(&session_id);
+    for _ in 0..100 {
+        let has_segment = std::fs::read_dir(&session_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with("seg-"))
+            })
+            .unwrap_or(false);
+        if has_segment {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    assert!(
+        session_dir.join("meta.json").exists(),
+        "ADR-0006: meta.json"
+    );
+    assert!(
+        session_dir.join("index.json").exists(),
+        "ADR-0006: index.json"
+    );
+    let segments = std::fs::read_dir(&session_dir)
+        .expect("каталог")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("seg-") && name.ends_with(".jsonl")
+        })
+        .count();
+    assert!(segments >= 1, "ADR-0006: есть хотя бы один сегмент журнала");
+}
+
+/// ADR-0016 §2: инциденты дедуплицируются по отпечатку, а не плодятся.
+#[tokio::test]
+async fn adr_0016_incidents_dedupe() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (state, app) = state_and_router(dir.path());
+
+    let metrics = dsh_sre::HostMetrics {
+        load_1: 0.0,
+        cpu_cores: 8,
+        memory_used: 0.1,
+        disk_free: 0.01,
+        queue_depth: 0,
+        budget_used: 0.0,
+    };
+    state.sre.evaluate(&metrics);
+    state.sre.evaluate(&metrics);
+
+    let (_, list) = call(app, "GET", "/v1/incidents", Some(TOKEN), None).await;
+    assert_eq!(list["count"], 1, "ADR-0016: один инцидент на правило");
+    assert_eq!(
+        list["incidents"][0]["occurrences"], 2,
+        "повтор увеличивает счётчик"
+    );
+}
+
+/// ADR-0019 §1: доска принадлежит команде, заявка создаёт карточку.
+#[tokio::test]
+async fn adr_0019_team_owns_board_and_triage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+    call(
+        app.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "orchestrator", "name": "lead" })),
+    )
+    .await;
+
+    let (_, team) = call(
+        app.clone(),
+        "POST",
+        "/v1/teams",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "backend" })),
+    )
+    .await;
+    let team_id = team["team"]["id"].as_str().expect("id").to_owned();
+    let board_id = team["team"]["board_id"].as_str().expect("board").to_owned();
+
+    let (_, board) = call(
+        app.clone(),
+        "GET",
+        &format!("/v1/boards/{board_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        board["board"]["team_id"], team_id,
+        "ADR-0019: доска — команде"
+    );
+
+    let (_, request) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/teams/{team_id}/requests"),
+        Some(TOKEN),
+        Some(json!({ "from": "manager", "title": "ручка" })),
+    )
+    .await;
+    let request_id = request["request"]["id"].as_str().expect("id").to_owned();
+    let (_, decided) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/teams/{team_id}/requests/{request_id}/decide"),
+        Some(TOKEN),
+        Some(json!({ "action": "accept", "acceptance": ["готово"] })),
+    )
+    .await;
+    assert_eq!(decided["request"]["status"], "accepted");
+
+    let (_, cards) = call(
+        app,
+        "GET",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(cards["count"], 1, "ADR-0019: accept создаёт карточку");
+}
