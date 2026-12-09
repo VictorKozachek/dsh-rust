@@ -184,6 +184,7 @@ pub async fn run_turn(
         results: Vec::new(),
         started: false,
         cancel,
+        budget: state.budget.clone(),
     };
 
     match agent.run(&mut messages, &mut sink).await {
@@ -245,6 +246,7 @@ struct JournalSink {
     results: Vec<(String, ToolOutput)>,
     started: bool,
     cancel: CancellationToken,
+    budget: Arc<crate::state::Budget>,
 }
 
 impl JournalSink {
@@ -336,6 +338,9 @@ impl AgentSink for JournalSink {
                 call_id, output, ..
             } => self.results.push((call_id, output)),
             AgentEvent::TurnFinished { reason, usage } => {
+                // Учёт денег: бюджет считается по факту расхода провайдера, а не по оценке.
+                self.budget
+                    .add(usage.prompt_tokens as i64 + usage.completion_tokens as i64);
                 self.flush_step()?;
                 self.send(SessionEvent::TurnFinished {
                     turn_id: self.turn_id.clone(),
