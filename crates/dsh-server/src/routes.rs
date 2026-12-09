@@ -4004,3 +4004,32 @@ pub async fn team_report_up(
         "message_id": message.id,
     })))
 }
+
+/// `GET /app` — веб-клиент (страница).
+pub async fn web_app() -> axum::response::Html<&'static str> {
+    axum::response::Html(crate::web_ui::INDEX_HTML)
+}
+
+/// `GET /` — тот же клиент (чтобы не требовать помнить путь).
+pub async fn web_app_root() -> axum::response::Redirect {
+    axum::response::Redirect::temporary("/app")
+}
+
+/// `GET /app/app.js` — скрипт клиента.
+pub async fn web_app_js() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/javascript; charset=utf-8",
+        )],
+        crate::web_ui::APP_JS,
+    )
+}
+
+/// `GET /app/styles.css` — стили клиента.
+pub async fn web_app_css() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        crate::web_ui::STYLES_CSS,
+    )
+}

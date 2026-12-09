@@ -33,6 +33,7 @@ pub mod pipeline;
 pub mod routes;
 pub mod runner;
 pub mod state;
+pub mod web_ui;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -242,6 +243,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Доска — публичная страница: она сама спрашивает токен и ходит к защищённому API.
         .route("/board", get(routes::board_page))
         .route("/live", get(routes::live_page))
+        .route("/app", get(routes::web_app))
+        .route("/app/", get(routes::web_app))
+        .route("/app/app.js", get(routes::web_app_js))
+        .route("/app/styles.css", get(routes::web_app_css))
+        .route("/", get(routes::web_app_root))
         .merge(protected)
         // Лимит тела запроса: защита от случайных мегабайт в контексте (ADR-0002 §2).
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))

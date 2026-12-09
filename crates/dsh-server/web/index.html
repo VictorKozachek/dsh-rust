@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>DSH — консоль</title>
+<link rel="stylesheet" href="/app/styles.css">
+</head>
+<body>
+<nav>
+  <span class="brand">DSH</span>
+  <a class="tab" href="#live" data-screen="live">Кто работает</a>
+  <a class="tab" href="#board" data-screen="board">Доска</a>
+  <a class="tab" href="#sessions" data-screen="sessions">Сессии</a>
+  <span class="spacer"></span>
+  <span class="status"><span class="dot" id="liveDot" style="background:var(--idle)"></span><span id="liveText">нет связи</span></span>
+  <button class="ghost small" id="refresh" title="Обновить">⟳</button>
+</nav>
+<div id="token">
+  <div class="muted" style="font-size:12px;margin-bottom:8px">Нужен токен демона (лежит в каталоге данных, `server/token`).</div>
+  <input id="tokenInput" type="password" placeholder="токен" autocomplete="off">
+  <button class="primary" id="tokenSave">Подключиться</button>
+</div>
+<div id="error"></div>
+<main id="screen"></main>
+<script src="/app/app.js"></script>
+</body>
+</html>
