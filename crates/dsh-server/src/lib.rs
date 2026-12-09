@@ -27,6 +27,8 @@
 pub mod auth;
 pub mod board_ui;
 pub mod kanban_sync;
+pub mod live_ui;
+pub mod overview;
 pub mod pipeline;
 pub mod routes;
 pub mod runner;
@@ -109,6 +111,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/boards/{id}/import", post(routes::import_cards))
         .route("/v1/boards/{id}/advance", post(routes::advance_board))
         .route("/v1/boards/{id}/collect", post(routes::collect_board))
+        .route("/v1/overview", get(routes::overview))
+        .route("/v1/overview/events", get(routes::overview_events))
         .route(
             "/v1/autopilot",
             get(routes::autopilot_status).post(routes::autopilot_control),
@@ -222,6 +226,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/health", get(routes::health))
         // Доска — публичная страница: она сама спрашивает токен и ходит к защищённому API.
         .route("/board", get(routes::board_page))
+        .route("/live", get(routes::live_page))
         .merge(protected)
         // Лимит тела запроса: защита от случайных мегабайт в контексте (ADR-0002 §2).
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))

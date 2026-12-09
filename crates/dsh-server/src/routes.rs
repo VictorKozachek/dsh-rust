@@ -3434,3 +3434,57 @@ pub async fn release_card_blockers(
 
     Ok(Json(json!({ "released": released })))
 }
+
+/// `GET /v1/overview` — снимок: сессии по воркспейсам, их состояния, доски, инциденты.
+pub async fn overview(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    let snapshot = crate::overview::snapshot(&state).await?;
+    Ok(Json(snapshot))
+}
+
+/// `GET /v1/overview/events` — SSE-поток снимка (обновление раз в 2 секунды).
+pub async fn overview_events(
+    State(state): State<Arc<AppState>>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let stream = async_stream::stream! {
+        loop {
+            match crate::overview::snapshot(&state).await {
+                Ok(snapshot) => {
+                    let data = serde_json::to_string(&snapshot).unwrap_or_default();
+                    let seq = snapshot
+                        .get("time_ms")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_default()
+                        .to_string();
+                    yield Ok(Event::default().id(seq).event("overview").data(data));
+                }
+                Err(error) => {
+                    yield Ok(Event::default()
+                        .event("error")
+                        .data(json!({ "detail": format!("{error:?}") }).to_string()));
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    };
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+/// `GET /live` — мобильная страница «кто работает сейчас».
+pub async fn live_page(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    let mut response = axum::response::Html(crate::live_ui::LIVE_PAGE).into_response();
+    if crate::auth::is_loopback_host(&headers) {
+        let cookie = format!(
+            "dsh_token={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800",
+            state.token
+        );
+        if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+            response
+                .headers_mut()
+                .append(axum::http::header::SET_COOKIE, value);
+        }
+    }
+    response
+}
