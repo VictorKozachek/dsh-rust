@@ -246,11 +246,15 @@ async function loadSessions() {
 
 /* ── маршрутизация ─────────────────────────────────────────────── */
 function route() {
-  const name = (location.hash || "#live").slice(1);
-  state.screen = ["live", "board", "sessions", "team"].includes(name) ? name : "live";
+  const raw = (location.hash || "#live").slice(1);
+  const [name, arg] = raw.split("/");
+  if (name === "chat" && arg) { state.chatSession = decodeURIComponent(arg); }
+  state.screen = ["live", "board", "sessions", "team", "tree", "chat"].includes(name) ? name : "live";
   document.querySelectorAll("nav a.tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.screen === state.screen));
   fail("");
-  const run = SCREENS[state.screen] || loadOverview;
+  const run = state.screen === "chat"
+    ? () => loadChat(state.chatSession)
+    : (SCREENS[state.screen] || loadOverview);
   run().catch((error) => fail(error.message));
 }
 
@@ -416,3 +420,104 @@ async function reportUp(teamId) {
 Object.assign(SCREENS, { live: loadOverview, board: loadBoards, sessions: loadSessions, team: loadTeams });
 
 if (!token()) showToken(""); else { connectStream(); route(); }
+
+/* ── экран «Дерево» ────────────────────────────────────────────── */
+async function loadTree() {
+  const [overview, workspaces] = await Promise.all([api("/v1/overview"), api("/v1/workspaces")]);
+  const list = workspaces.workspaces || [];
+  const sessionsByWs = {};
+  for (const group of overview.workspaces || []) sessionsByWs[group.id] = group;
+  const byParent = {};
+  for (const ws of list) {
+    const key = ws.parent_id || "root";
+    (byParent[key] = byParent[key] || []).push(ws);
+  }
+  const renderNode = (ws, depth) => {
+    const group = sessionsByWs[ws.id] || { sessions: [], boards: [] };
+    const pad = 12 + depth * 18;
+    const sessions = (group.sessions || []).map((s) => {
+      const st = s.activity || "idle";
+      return `<a class="chip ${s.busy ? "busy" : ""}" href="#chat/${encodeURIComponent(s.id)}" style="text-decoration:none;color:inherit">
+        <span class="dot" style="background:${COLORS[st]}"></span>${esc(s.name || s.id)}
+        ${s.role ? `<span class="role">${esc(s.role)}</span>` : ""}</a>`;
+    }).join("") || '<span class="muted" style="font-size:11px">нет сессий</span>';
+    const boards = (group.boards || []).map((b) => `<span class="board-pill">${esc(b.name)} · ${b.in_progress}</span>`).join("");
+    const children = (byParent[ws.id] || []).map((child) => renderNode(child, depth + 1)).join("");
+    return `<div class="ws" style="margin-left:${pad}px;margin-bottom:8px">
+      <div class="ws-head"><b>${esc(ws.name)}</b><span class="path">${esc(ws.path)}</span>
+        <span class="count">${(group.sessions || []).length} сесс.</span></div>
+      <div class="sessions">${sessions}</div>
+      ${boards ? `<div class="boards">${boards}</div>` : ""}
+    </div>${children}`;
+  };
+  const roots = (byParent.root || []).map((ws) => renderNode(ws, 0)).join("");
+  $("screen").innerHTML = roots || '<div class="ws"><div class="ws-head"><b>Воркспейсов нет</b></div></div>';
+}
+
+/* ── экран «Чат» ───────────────────────────────────────────────── */
+let chatTimer = null;
+
+function messageText(message) {
+  const parts = message.content || [];
+  const text = parts.filter((p) => p.type === "text" && p.text).map((p) => p.text).join("\n");
+  const tools = parts.filter((p) => p.type === "tool_call").map((p) => p.name);
+  const results = parts.filter((p) => p.type === "tool_result").length;
+  return { text, tools, results };
+}
+
+async function loadChat(sessionId) {
+  const [messages, sessions] = await Promise.all([
+    api(`/v1/sessions/${encodeURIComponent(sessionId)}/messages`),
+    api("/v1/sessions"),
+  ]);
+  const info = (sessions.sessions || []).find((s) => s.id === sessionId);
+  state.chatSession = sessionId;
+  const items = messages.messages || [];
+  $("screen").innerHTML = `
+    <div class="ws" style="margin-bottom:10px">
+      <div class="ws-head"><b>${esc(sessionId)}</b>
+        <span class="path">${info ? esc(info.model || "") : ""}</span>
+        <span class="count">${info ? esc(info.activity || "idle") : "—"}</span></div>
+      <div class="sessions" style="font-size:12px">
+        ${info && info.role ? `<span class="pill line">${esc(info.role)}</span>` : ""}
+        <a href="#tree" style="font-size:11px">← дерево</a>
+      </div>
+    </div>
+    <div id="messages" style="display:flex;flex-direction:column;gap:8px;margin-bottom:80px">
+      ${items.map((m) => {
+        const { text, tools, results } = messageText(m);
+        const role = m.role || "?";
+        const mine = role === "user";
+        return `<div class="card" style="${mine ? "margin-left:auto;max-width:80%;border-left-color:var(--accent)" : "margin-right:auto;max-width:80%;"}">
+          <div class="meta"><span class="pill line">${esc(role)}</span>
+            ${tools.length ? `<span>инструменты: ${esc(tools.join(", "))}</span>` : ""}
+            ${results ? `<span>результатов: ${results}</span>` : ""}</div>
+          ${text ? `<div class="title" style="white-space:pre-wrap;font-weight:400">${esc(text)}</div>` : ""}
+        </div>`;
+      }).join("") || '<div class="muted" style="font-size:12px">сообщений пока нет</div>'}
+    </div>
+    <form id="composer" class="row" style="position:fixed;left:0;right:0;bottom:0;padding:10px 14px;background:var(--bg);border-top:1px solid var(--line)">
+      <input id="composerInput" placeholder="сообщение сессии…" style="flex:1;min-width:0" autocomplete="off">
+      <button class="primary" type="submit">Отправить</button>
+    </form>`;
+  const box = $("messages");
+  box.scrollTop = box.scrollHeight;
+  $("composer").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const input = $("composerInput");
+    const content = input.value.trim();
+    if (!content) return;
+    input.value = "";
+    try {
+      await api(`/v1/sessions/${encodeURIComponent(sessionId)}/messages`, { method: "POST", body: JSON.stringify({ content }) });
+      await loadChat(sessionId);
+    } catch (error) { fail(error.message); }
+  });
+  if (chatTimer) clearInterval(chatTimer);
+  chatTimer = setInterval(() => {
+    if (state.screen !== "chat") { clearInterval(chatTimer); chatTimer = null; return; }
+    loadChat(sessionId).catch(() => {});
+  }, 2000);
+}
+
+Object.assign(SCREENS, { tree: loadTree, chat: () => loadChat(state.chatSession) });
