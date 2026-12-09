@@ -9,15 +9,15 @@
 <body>
 <nav>
   <span class="brand">DSH</span>
-  <a class="tab" href="#live" data-screen="live">Кто работает</a>
-  <a class="tab" href="#tree" data-screen="tree">Дерево</a>
-  <a class="tab" href="#board" data-screen="board">Доска</a>
-  <a class="tab" href="#sessions" data-screen="sessions">Сессии</a>
-  <a class="tab" href="#team" data-screen="team">Команда</a>
-  <span class="spacer"></span>
   <span class="status"><span class="dot" id="liveDot" style="background:var(--idle)"></span><span id="liveText">нет связи</span></span>
+  <span class="spacer"></span>
   <button class="ghost small" id="refresh" title="Обновить">⟳</button>
 </nav>
+<div class="layout">
+  <aside class="rail" id="sidebar"></aside>
+  <section class="center" id="center"></section>
+  <aside class="panel" id="panel"></aside>
+</div>
 <div id="token">
   <div class="muted" style="font-size:12px;margin-bottom:8px">
     Токен демона: <code>bin/dsh-board.sh token</code> (или <code>bin/dsh-board.sh copy-token</code>).
