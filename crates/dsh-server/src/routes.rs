@@ -2842,3 +2842,134 @@ async fn inbox_after(state: &Arc<AppState>, session: &str) -> Result<(usize, Val
     let count = items.len();
     Ok((count, json!(items)))
 }
+
+/// Запрос: задать вопрос другой сессии.
+#[derive(Debug, Deserialize)]
+pub struct AskRequest {
+    /// Воркспейс (для резолвинга имён).
+    pub workspace_id: String,
+    /// Кто спрашивает (имя или id сессии).
+    pub from: String,
+    /// Кого спрашивают (имя или id сессии).
+    pub to: String,
+    /// Текст вопроса.
+    pub body: String,
+    /// Сколько секунд ждать ответ (по умолчанию 300).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+/// `POST /v1/questions` — задать вопрос другой сессии: вопрос с дедлайном и высоким приоритетом.
+pub async fn ask_question(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<AskRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let from_name = request.from.trim_start_matches('@');
+    let to_name = request.to.trim_start_matches('@');
+    let sender = state
+        .find_session_by_name(&request.workspace_id, from_name)
+        .await
+        .ok_or_else(|| ApiError::not_found(format!("сессия `{from_name}` не найдена")))?;
+    let target = state
+        .find_session_by_name(&request.workspace_id, to_name)
+        .await
+        .ok_or_else(|| ApiError::not_found(format!("сессия `{to_name}` не найдена")))?;
+    if sender.id == target.id {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_question",
+            "нельзя спросить самого себя",
+        ));
+    }
+
+    let timeout_ms = (request.timeout_secs.unwrap_or(300) as i64) * 1000;
+    let deadline = now_ms() + timeout_ms;
+    let store = state.channels.clone();
+    let workspace = request.workspace_id.clone();
+    let from = sender.id.clone();
+    let to = target.id.clone();
+    let body = request.body.clone();
+    let question = tokio::task::spawn_blocking(move || {
+        let channel = store.direct_channel(&workspace, &from, &to)?;
+        store.ask(&channel.id, &from, &to, &body, Some(deadline))
+    })
+    .await
+    .map_err(|error| internal(format!("вопрос упал: {error}")))?
+    .map_err(channel_error)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "question": question, "to_session": target.id })),
+    ))
+}
+
+/// Запрос ответа на вопрос.
+#[derive(Debug, Deserialize)]
+pub struct AnswerRequest {
+    /// Кто отвечает (id сессии или имя).
+    pub from: String,
+    /// Текст ответа.
+    pub body: String,
+    /// Воркспейс — нужен, если `from` задан именем.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+/// `POST /v1/questions/{id}/answer` — ответить на вопрос.
+pub async fn answer_question(
+    State(state): State<Arc<AppState>>,
+    Path(question_id): Path<String>,
+    Json(request): Json<AnswerRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let from = if state.session_meta(&request.from).await.is_some() {
+        request.from.clone()
+    } else {
+        let workspace = request.workspace_id.clone().ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_question",
+                "для ответа по имени нужен workspace_id",
+            )
+        })?;
+        state
+            .find_session_by_name(&workspace, request.from.trim_start_matches('@'))
+            .await
+            .ok_or_else(|| ApiError::not_found("сессия-отправитель не найдена"))?
+            .id
+    };
+
+    let store = state.channels.clone();
+    let body = request.body.clone();
+    let question = tokio::task::spawn_blocking(move || store.answer(&question_id, &from, &body))
+        .await
+        .map_err(|error| internal(format!("ответ упал: {error}")))?
+        .map_err(channel_error)?;
+    Ok(Json(json!({ "question": question })))
+}
+
+/// Параметры списка вопросов.
+#[derive(Debug, Deserialize)]
+pub struct QuestionsQuery {
+    /// Сессия (id).
+    pub session: String,
+    /// Только открытые (по умолчанию true).
+    #[serde(default)]
+    pub open_only: Option<bool>,
+}
+
+/// `GET /v1/questions` — вопросы сессии.
+pub async fn list_questions(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<QuestionsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.channels.clone();
+    let session = query.session.clone();
+    let open_only = query.open_only.unwrap_or(true);
+    let questions = tokio::task::spawn_blocking(move || store.questions(&session, open_only))
+        .await
+        .map_err(|error| internal(format!("список вопросов упал: {error}")))?
+        .map_err(channel_error)?;
+    Ok(Json(
+        json!({ "questions": questions, "count": questions.len() }),
+    ))
+}

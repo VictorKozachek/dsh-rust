@@ -192,9 +192,100 @@ pub struct Message {
     /// Полезная нагрузка наряда/отчёта (acceptance, статус и т.п.).
     #[serde(default)]
     pub payload: serde_json::Value,
+    /// Ответ на сообщение (для вопроса — идентификатор вопроса).
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    /// Ждёт ли отправитель ответа (синхронный запрос) или это асинхронное уведомление.
+    #[serde(default)]
+    pub expects_reply: bool,
+    /// Дедлайн ответа, ms UNIX (для вопросов).
+    #[serde(default)]
+    pub deadline_ms: Option<i64>,
     /// Монотонный номер в канале.
     pub seq: i64,
     /// Время отправки, ms UNIX.
+    pub created_at_ms: i64,
+}
+
+/// Черновик сообщения: параметры отправки в одном месте.
+#[derive(Debug, Clone)]
+pub struct MessageDraft<'a> {
+    /// Отправитель.
+    pub from: &'a str,
+    /// Текст.
+    pub body: &'a str,
+    /// Ссылки.
+    pub refs: &'a [String],
+    /// Вид сообщения.
+    pub kind: MessageKind,
+    /// Полезная нагрузка.
+    pub payload: serde_json::Value,
+    /// Ответ на сообщение/вопрос.
+    pub reply_to: Option<&'a str>,
+    /// Ждёт ответа.
+    pub expects_reply: bool,
+    /// Дедлайн ответа, ms UNIX.
+    pub deadline_ms: Option<i64>,
+}
+
+/// Статус вопроса.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionStatus {
+    /// Ждёт ответа.
+    Open,
+    /// Получен ответ.
+    Answered,
+    /// Дедлайн истёк, ответа нет.
+    Timeout,
+    /// Отменён спрашивающим.
+    Cancelled,
+}
+
+impl QuestionStatus {
+    /// Строковое значение для базы.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Answered => "answered",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Разобрать из строки.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "answered" => Self::Answered,
+            "timeout" => Self::Timeout,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Open,
+        }
+    }
+}
+
+/// Вопрос одной сессии другой: синхронный запрос с дедлайном.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    /// Идентификатор (он же `reply_to` будущего ответа).
+    pub id: String,
+    /// Канал, в котором задан вопрос.
+    pub channel_id: String,
+    /// Сообщение-вопрос.
+    pub message_id: String,
+    /// Кто спросил.
+    pub from: String,
+    /// Кого спросили.
+    pub to: String,
+    /// Статус.
+    pub status: QuestionStatus,
+    /// Дедлайн, ms UNIX.
+    pub deadline_ms: Option<i64>,
+    /// Сообщение-ответ.
+    pub answer_message_id: Option<String>,
+    /// Время создания, ms UNIX.
     pub created_at_ms: i64,
 }
 
@@ -239,8 +330,23 @@ CREATE TABLE IF NOT EXISTS messages (
     refs TEXT NOT NULL DEFAULT '[]',
     kind TEXT NOT NULL DEFAULT 'message',
     payload TEXT NOT NULL DEFAULT '{}',
+    reply_to TEXT,
+    expects_reply INTEGER NOT NULL DEFAULT 0,
+    deadline_ms INTEGER,
     created_at_ms INTEGER NOT NULL,
     UNIQUE (channel_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS questions (
+    id TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    from_member TEXT NOT NULL,
+    to_member TEXT NOT NULL,
+    status TEXT NOT NULL,
+    deadline_ms INTEGER,
+    answer_message_id TEXT,
+    created_at_ms INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS deliveries (
@@ -292,6 +398,9 @@ impl ChannelStore {
         for statement in [
             "ALTER TABLE deliveries ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE deliveries ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN reply_to TEXT",
+            "ALTER TABLE messages ADD COLUMN expects_reply INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN deadline_ms INTEGER",
         ] {
             let _ = connection.execute(statement, []);
         }
@@ -411,6 +520,46 @@ impl ChannelStore {
         kind: MessageKind,
         payload: serde_json::Value,
     ) -> Result<Message, ChannelError> {
+        self.post_message_full(
+            channel_id,
+            MessageDraft {
+                from,
+                body,
+                refs,
+                kind,
+                payload,
+                reply_to: None,
+                expects_reply: false,
+                deadline_ms: None,
+            },
+        )
+    }
+
+    /// Отправить сообщение с полями запроса-ответа: `reply_to`, ожидание ответа, дедлайн.
+    ///
+    /// Параметры упакованы в [`MessageDraft`], чтобы сигнатура не расползалась.
+    ///
+    /// Если сообщение отвечает на открытый вопрос (`reply_to`), вопрос закрывается, а ответ
+    /// получает приоритет вопроса — иначе ответ может застрять в очереди под болтовнёй.
+    ///
+    /// # Errors
+    ///
+    /// Те же, что у [`ChannelStore::post_message`].
+    pub fn post_message_full(
+        &self,
+        channel_id: &str,
+        draft: MessageDraft<'_>,
+    ) -> Result<Message, ChannelError> {
+        let MessageDraft {
+            from,
+            body,
+            refs,
+            kind,
+            payload,
+            reply_to,
+            expects_reply,
+            deadline_ms,
+        } = draft;
         if body.trim().is_empty() {
             return Err(ChannelError::Rule("пустое сообщение".to_owned()));
         }
@@ -437,6 +586,7 @@ impl ChannelStore {
             params![channel_id],
             |row| row.get(0),
         )?;
+        let is_answer = reply_to.is_some();
         let message = Message {
             id: format!("msg-{}-{}", now_ms(), suffix()),
             channel_id: channel_id.to_owned(),
@@ -445,12 +595,17 @@ impl ChannelStore {
             refs: refs.to_vec(),
             kind,
             payload: payload.clone(),
+            reply_to: reply_to.map(str::to_owned),
+            expects_reply,
+            deadline_ms,
             seq,
             created_at_ms: now_ms(),
         };
         connection.execute(
-            "INSERT INTO messages (id, channel_id, seq, from_member, body, refs, kind, payload, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO messages
+                (id, channel_id, seq, from_member, body, refs, kind, payload,
+                 reply_to, expects_reply, deadline_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 message.id,
                 message.channel_id,
@@ -460,9 +615,23 @@ impl ChannelStore {
                 serde_json::to_string(&message.refs).unwrap_or_default(),
                 message.kind.as_str(),
                 serde_json::to_string(&message.payload).unwrap_or_default(),
+                message.reply_to,
+                i64::from(message.expects_reply),
+                message.deadline_ms,
                 message.created_at_ms
             ],
         )?;
+        let answer_priority = if is_answer {
+            if let Some(question_id) = reply_to {
+                self.close_question(&connection, question_id, &message.id)?;
+            }
+            PRIORITY_QUESTION
+        } else if expects_reply {
+            PRIORITY_QUESTION
+        } else {
+            default_priority(kind)
+        };
+
         for member in &channel.members {
             if member == from {
                 continue;
@@ -476,13 +645,7 @@ impl ChannelStore {
                 "INSERT OR IGNORE INTO deliveries
                     (message_id, recipient, status, priority, position, updated_at_ms)
                  VALUES (?1, ?2, 'queued', ?3, ?4, ?5)",
-                params![
-                    message.id,
-                    member,
-                    default_priority(kind),
-                    next_position,
-                    now_ms()
-                ],
+                params![message.id, member, answer_priority, next_position, now_ms()],
             )?;
         }
         Ok(message)
@@ -497,7 +660,8 @@ impl ChannelStore {
         let connection = self.lock();
         let mut statement = connection.prepare(
             "SELECT m.id, m.channel_id, m.seq, m.from_member, m.body, m.refs, m.created_at_ms,
-                    d.status, m.kind, m.payload, d.priority, d.position
+                    d.status, m.kind, m.payload, d.priority, d.position,
+                    m.reply_to, m.expects_reply, m.deadline_ms
                FROM deliveries d JOIN messages m ON m.id = d.message_id
               WHERE d.recipient = ?1 AND d.status = 'queued'
               ORDER BY d.priority DESC, d.position ASC, m.created_at_ms",
@@ -517,6 +681,9 @@ impl ChannelStore {
                     row.get::<_, String>(9)?,
                     row.get::<_, i64>(10)?,
                     row.get::<_, i64>(11)?,
+                    row.get::<_, Option<String>>(12)?,
+                    row.get::<_, i64>(13)?,
+                    row.get::<_, Option<i64>>(14)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -537,6 +704,9 @@ impl ChannelStore {
                     payload,
                     row_priority,
                     row_position,
+                    row_reply_to,
+                    row_expects_reply,
+                    row_deadline,
                 )| {
                     InboxItem {
                         message: Message {
@@ -548,6 +718,9 @@ impl ChannelStore {
                             kind: MessageKind::parse(&kind),
                             payload: serde_json::from_str(&payload)
                                 .unwrap_or(serde_json::Value::Null),
+                            reply_to: row_reply_to,
+                            expects_reply: row_expects_reply != 0,
+                            deadline_ms: row_deadline,
                             seq,
                             created_at_ms,
                         },
@@ -572,7 +745,8 @@ impl ChannelStore {
     ) -> Result<Vec<InboxItem>, ChannelError> {
         let mut statement = connection.prepare(
             "SELECT m.id, m.channel_id, m.seq, m.from_member, m.body, m.refs, m.created_at_ms,
-                    d.status, m.kind, m.payload, d.priority, d.position
+                    d.status, m.kind, m.payload, d.priority, d.position,
+                    m.reply_to, m.expects_reply, m.deadline_ms
                FROM deliveries d JOIN messages m ON m.id = d.message_id
               WHERE d.recipient = ?1 AND d.status = 'queued'
               ORDER BY d.priority DESC, d.position ASC, m.created_at_ms",
@@ -592,6 +766,9 @@ impl ChannelStore {
                     row.get::<_, String>(9)?,
                     row.get::<_, i64>(10)?,
                     row.get::<_, i64>(11)?,
+                    row.get::<_, Option<String>>(12)?,
+                    row.get::<_, i64>(13)?,
+                    row.get::<_, Option<i64>>(14)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -611,6 +788,9 @@ impl ChannelStore {
                     payload,
                     row_priority,
                     row_position,
+                    row_reply_to,
+                    row_expects_reply,
+                    row_deadline,
                 )| InboxItem {
                     message: Message {
                         id,
@@ -620,6 +800,9 @@ impl ChannelStore {
                         refs: serde_json::from_str(&refs).unwrap_or_default(),
                         kind: MessageKind::parse(&kind),
                         payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+                        reply_to: row_reply_to,
+                        expects_reply: row_expects_reply != 0,
+                        deadline_ms: row_deadline,
                         seq,
                         created_at_ms,
                     },
@@ -633,6 +816,216 @@ impl ChannelStore {
                 },
             )
             .collect())
+    }
+
+    /// Открыть вопрос: сообщение помечается `expects_reply`, регистрируется дедлайн.
+    ///
+    /// # Errors
+    ///
+    /// Те же, что у [`ChannelStore::post_message_full`].
+    pub fn ask(
+        &self,
+        channel_id: &str,
+        from: &str,
+        to: &str,
+        body: &str,
+        deadline_ms: Option<i64>,
+    ) -> Result<Question, ChannelError> {
+        // Блокировку не держим: post_message_full сам берёт её (иначе дедлок на std::sync::Mutex).
+        let message = self.post_message_full(
+            channel_id,
+            MessageDraft {
+                from,
+                body,
+                refs: &[],
+                kind: MessageKind::Message,
+                payload: serde_json::json!({ "question": true }),
+                reply_to: None,
+                expects_reply: true,
+                deadline_ms,
+            },
+        )?;
+        let connection = self.lock();
+        let question = Question {
+            id: format!("q-{}-{}", now_ms(), suffix()),
+            channel_id: channel_id.to_owned(),
+            message_id: message.id.clone(),
+            from: from.to_owned(),
+            to: to.to_owned(),
+            status: QuestionStatus::Open,
+            deadline_ms,
+            answer_message_id: None,
+            created_at_ms: now_ms(),
+        };
+        connection.execute(
+            "INSERT INTO questions
+                (id, channel_id, message_id, from_member, to_member, status, deadline_ms,
+                 answer_message_id, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+            params![
+                question.id,
+                question.channel_id,
+                question.message_id,
+                question.from,
+                question.to,
+                question.status.as_str(),
+                question.deadline_ms,
+                question.created_at_ms
+            ],
+        )?;
+        Ok(question)
+    }
+
+    /// Ответить на вопрос: сообщение получает `reply_to`, вопрос закрывается.
+    ///
+    /// # Errors
+    ///
+    /// [`ChannelError::NotFound`], если вопроса нет; [`ChannelError::Rule`], если он уже закрыт.
+    pub fn answer(
+        &self,
+        question_id: &str,
+        from: &str,
+        body: &str,
+    ) -> Result<Question, ChannelError> {
+        let question = {
+            let connection = self.lock();
+            self.get_question(&connection, question_id)?
+                .ok_or_else(|| ChannelError::NotFound(question_id.to_owned()))?
+        };
+        if question.status != QuestionStatus::Open {
+            return Err(ChannelError::Rule(format!(
+                "вопрос {question_id} уже закрыт ({:?})",
+                question.status
+            )));
+        }
+        self.post_message_full(
+            &question.channel_id,
+            MessageDraft {
+                from,
+                body,
+                refs: &[],
+                kind: MessageKind::Message,
+                payload: serde_json::json!({ "answer_to": question_id }),
+                reply_to: Some(question_id),
+                expects_reply: false,
+                deadline_ms: None,
+            },
+        )?;
+        let connection = self.lock();
+        self.get_question(&connection, question_id)?
+            .ok_or_else(|| ChannelError::NotFound(question_id.to_owned()))
+    }
+
+    /// Вопросы сессии (по умолчанию — открытые).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn questions(&self, session: &str, only_open: bool) -> Result<Vec<Question>, ChannelError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT id FROM questions
+              WHERE (from_member = ?1 OR to_member = ?1) AND (?2 = 0 OR status = 'open')
+              ORDER BY created_at_ms DESC",
+        )?;
+        let ids = statement
+            .query_map(params![session, i64::from(only_open)], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut questions = Vec::new();
+        for id in ids {
+            if let Some(question) = self.get_question(&connection, &id)? {
+                questions.push(question);
+            }
+        }
+        Ok(questions)
+    }
+
+    /// Просрочить вопросы с истёкшим дедлайном. Возвращает просроченные.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn expire_questions(&self, now: i64) -> Result<Vec<Question>, ChannelError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT id FROM questions
+              WHERE status = 'open' AND deadline_ms IS NOT NULL AND deadline_ms <= ?1",
+        )?;
+        let ids = statement
+            .query_map(params![now], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        let mut expired = Vec::new();
+        for id in ids {
+            connection.execute(
+                "UPDATE questions SET status = 'timeout' WHERE id = ?1",
+                params![id],
+            )?;
+            if let Some(question) = self.get_question(&connection, &id)? {
+                expired.push(question);
+            }
+        }
+        Ok(expired)
+    }
+
+    /// Закрыть вопрос ответом (внутреннее: вызывается при отправке ответа).
+    fn close_question(
+        &self,
+        connection: &Connection,
+        question_id: &str,
+        answer_message_id: &str,
+    ) -> Result<(), ChannelError> {
+        connection.execute(
+            "UPDATE questions SET status = 'answered', answer_message_id = ?1
+              WHERE id = ?2 AND status = 'open'",
+            params![answer_message_id, question_id],
+        )?;
+        Ok(())
+    }
+
+    fn get_question(
+        &self,
+        connection: &Connection,
+        id: &str,
+    ) -> Result<Option<Question>, ChannelError> {
+        let row = connection
+            .query_row(
+                "SELECT id, channel_id, message_id, from_member, to_member, status,
+                        deadline_ms, answer_message_id, created_at_ms
+                   FROM questions WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<i64>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(
+            |(id, channel_id, message_id, from, to, status, deadline_ms, answer, created_at)| {
+                Question {
+                    id,
+                    channel_id,
+                    message_id,
+                    from,
+                    to,
+                    status: QuestionStatus::parse(&status),
+                    deadline_ms,
+                    answer_message_id: answer,
+                    created_at_ms: created_at,
+                }
+            },
+        ))
     }
 
     /// Участники канала.
@@ -768,7 +1161,8 @@ impl ChannelStore {
     ) -> Result<Vec<Message>, ChannelError> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT id, channel_id, seq, from_member, body, refs, created_at_ms, kind, payload
+            "SELECT id, channel_id, seq, from_member, body, refs, created_at_ms, kind, payload,
+                    reply_to, expects_reply, deadline_ms
                FROM messages WHERE channel_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
         )?;
         let messages = statement
@@ -784,6 +1178,9 @@ impl ChannelStore {
                     kind: MessageKind::parse(&row.get::<_, String>(7)?),
                     payload: serde_json::from_str(&row.get::<_, String>(8)?)
                         .unwrap_or(serde_json::Value::Null),
+                    reply_to: row.get::<_, Option<String>>(9)?,
+                    expects_reply: row.get::<_, i64>(10)? != 0,
+                    deadline_ms: row.get::<_, Option<i64>>(11)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -895,6 +1292,9 @@ impl ChannelStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
+
+/// Приоритет вопроса и ответа на него: выше наряда, потому что от ответа зависит чужой ход.
+pub const PRIORITY_QUESTION: i64 = 200;
 
 /// Приоритет по виду сообщения: наряд важнее отчёта, отчёт — важнее обычного сообщения.
 fn default_priority(kind: MessageKind) -> i64 {
@@ -1101,5 +1501,89 @@ mod queue_tests {
             .reorder("b", "msg-nope", 0)
             .expect_err("нет сообщения");
         assert!(matches!(error, ChannelError::NotFound(_)));
+    }
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+
+    fn store() -> ChannelStore {
+        ChannelStore::open_in_memory().expect("база")
+    }
+
+    #[test]
+    fn ask_and_answer_closes_question() {
+        let store = store();
+        let channel = store.direct_channel("ws-1", "a", "b").expect("канал");
+        let question = store
+            .ask(
+                &channel.id,
+                "a",
+                "b",
+                "какой порт?",
+                Some(now_ms() + 60_000),
+            )
+            .expect("вопрос");
+        assert_eq!(question.status, QuestionStatus::Open);
+        assert_eq!(store.questions("a", true).expect("вопросы").len(), 1);
+
+        let answered = store.answer(&question.id, "b", "7822").expect("ответ");
+        assert_eq!(answered.status, QuestionStatus::Answered);
+        assert!(answered.answer_message_id.is_some());
+        assert!(store.questions("a", true).expect("вопросы").is_empty());
+
+        // Повторный ответ на закрытый вопрос — правило.
+        assert!(matches!(
+            store.answer(&question.id, "b", "ещё раз"),
+            Err(ChannelError::Rule(_))
+        ));
+    }
+
+    #[test]
+    fn question_and_answer_get_high_priority() {
+        let store = store();
+        let channel = store.direct_channel("ws-1", "a", "b").expect("канал");
+        store
+            .post_message(&channel.id, "a", "болтовня", &[])
+            .expect("1");
+        let question = store
+            .ask(&channel.id, "a", "b", "вопрос", None)
+            .expect("вопрос");
+
+        let inbox = store.inbox("b").expect("очередь");
+        assert_eq!(inbox[0].message.id, question.message_id);
+        assert_eq!(i64::from(inbox[0].priority), PRIORITY_QUESTION);
+        assert!(inbox[0].message.expects_reply);
+    }
+
+    #[test]
+    fn expired_question_becomes_timeout() {
+        let store = store();
+        let channel = store.direct_channel("ws-1", "a", "b").expect("канал");
+        let question = store
+            .ask(&channel.id, "a", "b", "срочно?", Some(now_ms() - 1))
+            .expect("вопрос");
+
+        let expired = store.expire_questions(now_ms()).expect("просрочка");
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].status, QuestionStatus::Timeout);
+        assert_eq!(expired[0].id, question.id);
+        assert!(store.expire_questions(now_ms()).expect("повтор").is_empty());
+    }
+
+    #[test]
+    fn cancel_by_timeout_does_not_block_later_answer_flag() {
+        let store = store();
+        let channel = store.direct_channel("ws-1", "a", "b").expect("канал");
+        let question = store
+            .ask(&channel.id, "a", "b", "вопрос", Some(now_ms() - 1))
+            .expect("вопрос");
+        store.expire_questions(now_ms()).expect("просрочка");
+        // Ответ после таймаута закрывать нечего — правило.
+        assert!(matches!(
+            store.answer(&question.id, "b", "поздно"),
+            Err(ChannelError::Rule(_))
+        ));
     }
 }

@@ -136,6 +136,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(routes::inbox_set_priority),
         )
         .route("/v1/inbox/{session}/reorder", post(routes::inbox_reorder))
+        .route(
+            "/v1/questions",
+            get(routes::list_questions).post(routes::ask_question),
+        )
+        .route("/v1/questions/{id}/answer", post(routes::answer_question))
         .route("/v1/messages", post(routes::send_message_by_name))
         .route("/v1/names/{name}", get(routes::resolve_name))
         .route("/v1/orders", post(routes::create_order))
@@ -314,6 +319,41 @@ pub async fn serve_with(config: Config, token: String, addr: SocketAddr) -> anyh
                     Err(error) => {
                         eprintln!("dsh-server: автопилот: проход не удался: {error:?}");
                     }
+                }
+            }
+        });
+    }
+
+    // Просрочка вопросов: если ответа нет к дедлайну — спрашивающий получает напоминание.
+    {
+        let q_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|value| value.as_millis() as i64)
+                    .unwrap_or_default();
+                let store = q_state.channels.clone();
+                let expired =
+                    match tokio::task::spawn_blocking(move || store.expire_questions(now)).await {
+                        Ok(Ok(expired)) => expired,
+                        Ok(Err(error)) => {
+                            eprintln!("dsh-server: вопросы: {error}");
+                            continue;
+                        }
+                        Err(error) => {
+                            eprintln!("dsh-server: вопросы: задача упала: {error}");
+                            continue;
+                        }
+                    };
+                for question in expired {
+                    eprintln!(
+                        "dsh-server: вопрос {} от {} остался без ответа",
+                        question.id, question.from
+                    );
                 }
             }
         });

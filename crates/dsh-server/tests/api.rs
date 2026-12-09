@@ -3088,3 +3088,147 @@ async fn inbox_queue_priority_and_reorder() {
     .await;
     assert_eq!(reordered["items"][1]["message"]["body"], "первое");
 }
+
+/// Вопрос-ответ: синхронный запрос с дедлайном, высокий приоритет, просрочка.
+#[tokio::test]
+async fn question_answer_and_timeout() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    // Роли разные: иначе роль-центричное переиспользование вернёт ту же сессию.
+    for (role, name) in [("analyst", "analyst"), ("worker", "worker-1")] {
+        call(
+            router.clone(),
+            "POST",
+            "/v1/sessions",
+            Some(TOKEN),
+            Some(json!({ "workspace_id": workspace_id, "role": role, "name": name })),
+        )
+        .await;
+    }
+
+    let (status, asked) = call(
+        router.clone(),
+        "POST",
+        "/v1/questions",
+        Some(TOKEN),
+        Some(json!({
+            "workspace_id": workspace_id,
+            "from": "analyst",
+            "to": "@worker-1",
+            "body": "какой порт у демона?",
+            "timeout_secs": 60
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{asked}");
+    let question_id = asked["question"]["id"].as_str().expect("id").to_owned();
+    let worker_id = asked["to_session"].as_str().expect("id").to_owned();
+    assert_eq!(asked["question"]["status"], "open");
+
+    // Вопрос попал в очередь получателя с высоким приоритетом.
+    let (_, inbox) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/inbox/{worker_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(inbox["items"][0]["message"]["expects_reply"], true);
+    assert!(inbox["items"][0]["priority"].as_i64().unwrap_or(0) >= 200);
+
+    // Открытые вопросы видны спрашивающему.
+    let (_, open) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/questions?session={question_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(open["count"], 0, "по id вопроса сессии нет: {open}");
+    let analyst_id = inbox["items"][0]["message"]["from"]
+        .as_str()
+        .expect("from")
+        .to_owned();
+    let (_, open) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/questions?session={analyst_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(open["count"], 1, "{open}");
+
+    // Ответ закрывает вопрос.
+    let (status, answered) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/questions/{question_id}/answer"),
+        Some(TOKEN),
+        Some(json!({ "from": worker_id, "body": "7822", "workspace_id": workspace_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    assert_eq!(answered["question"]["status"], "answered");
+    assert!(answered["question"]["answer_message_id"].is_string());
+
+    let (_, open) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/questions?session={analyst_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(open["count"], 0);
+
+    // Вопрос с истёкшим дедлайном просрочивается.
+    let (_, stale) = call(
+        router.clone(),
+        "POST",
+        "/v1/questions",
+        Some(TOKEN),
+        Some(json!({
+            "workspace_id": workspace_id,
+            "from": "analyst",
+            "to": "@worker-1",
+            "body": "успеешь?",
+            "timeout_secs": 0
+        })),
+    )
+    .await;
+    let stale_id = stale["question"]["id"].as_str().expect("id").to_owned();
+    let store = state_store(&dir);
+    let expired = store.expire_questions(now_ms()).expect("просрочка");
+    assert!(expired.iter().any(|question| question.id == stale_id));
+}
+
+/// Достать хранилище каналов из тех же данных, что у сервера (для фоновых проверок в тесте).
+fn state_store(dir: &tempfile::TempDir) -> dsh_channel::ChannelStore {
+    dsh_channel::ChannelStore::open(&dir.path().join("channels.db")).expect("каналы")
+}
+
+/// Текущее время, ms UNIX.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or_default()
+}
