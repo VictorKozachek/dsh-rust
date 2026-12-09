@@ -181,6 +181,17 @@ impl Policy {
     #[must_use]
     pub fn from_preset(spec: &PresetSpec) -> Self {
         let mut rules = Vec::new();
+        // Делегирование проверяется первым: действие уходит дежурной роли, а не запрещается.
+        for delegation in &spec.delegations {
+            rules.push(Rule {
+                when: Selector::Tool {
+                    name: delegation.tool.clone(),
+                },
+                effect: Effect::Delegate {
+                    to_role: delegation.to_role.clone(),
+                },
+            });
+        }
         for tool in &spec.tools_deny {
             rules.push(Rule::deny_tool(tool, "инструмент запрещён пресетом роли"));
         }

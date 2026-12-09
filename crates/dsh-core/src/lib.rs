@@ -54,7 +54,7 @@ pub use error::CoreError;
 pub use event::{AgentEvent, SessionEvent, SessionEventEnvelope, TurnEndReason};
 pub use llm::{FinishReason, LlmEvent, LlmProvider, LlmRequest, LlmSink, LlmUsage};
 pub use message::{ContentPart, Message, Role};
-pub use tool::{Tool, ToolCall, ToolContext, ToolError, ToolOutput, ToolSpec};
+pub use tool::{DelegateSink, Tool, ToolCall, ToolContext, ToolError, ToolOutput, ToolSpec};
 
 /// Токен отмены операции — сквозной примитив отмены (ADR-0001, п. 5).
 ///

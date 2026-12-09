@@ -138,6 +138,7 @@ pub struct Agent {
     cwd: PathBuf,
     config: AgentConfig,
     policy: Option<Arc<Policy>>,
+    delegate: Option<Arc<dyn dsh_core::DelegateSink>>,
 }
 
 impl Agent {
@@ -155,7 +156,15 @@ impl Agent {
             cwd: cwd.into(),
             config,
             policy: None,
+            delegate: None,
         }
+    }
+
+    /// Задать приёмник делегирования (ADR-0011): действие уходит дежурной роли.
+    #[must_use]
+    pub fn with_delegate(mut self, sink: Arc<dyn dsh_core::DelegateSink>) -> Self {
+        self.delegate = Some(sink);
+        self
     }
 
     /// Задать политику инструментов (ADR-0011): запрещённые инструменты не показываются модели,
@@ -256,18 +265,54 @@ impl Agent {
                     .arguments
                     .get("path")
                     .and_then(serde_json::Value::as_str);
-                if let Decision::Deny { reason } = policy.evaluate(&call.name, path) {
-                    let output = ToolOutput {
-                        content: format!("policy_denied: {reason}"),
-                        is_error: true,
-                    };
-                    sink.on_event(AgentEvent::ToolCallFinished {
-                        call_id: call.id.clone(),
-                        name: call.name.clone(),
-                        output: output.clone(),
-                    })?;
-                    messages.push(Message::tool_result(call.id.clone(), output));
-                    continue;
+                match policy.evaluate(&call.name, path) {
+                    Decision::Deny { reason } => {
+                        let output = ToolOutput {
+                            content: format!("policy_denied: {reason}"),
+                            is_error: true,
+                        };
+                        sink.on_event(AgentEvent::ToolCallFinished {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            output: output.clone(),
+                        })?;
+                        messages.push(Message::tool_result(call.id.clone(), output));
+                        continue;
+                    }
+                    Decision::Delegate { to_role } => {
+                        // Действие передаётся дежурной роли: сама модель не исполняет его и не ждёт.
+                        let output = match &self.delegate {
+                            Some(handler) => match handler
+                                .delegate(&to_role, &call.name, &call.arguments)
+                                .await
+                            {
+                                Ok(order_id) => ToolOutput {
+                                    content: format!(
+                                        "delegated_to={to_role} order={order_id}: действие передано дежурному агенту"
+                                    ),
+                                    is_error: false,
+                                },
+                                Err(error) => ToolOutput {
+                                    content: format!("delegate_failed: {error}"),
+                                    is_error: true,
+                                },
+                            },
+                            None => ToolOutput {
+                                content: format!(
+                                    "policy_denied: действие требует делегирования роли {to_role}, но приёмник не настроен"
+                                ),
+                                is_error: true,
+                            },
+                        };
+                        sink.on_event(AgentEvent::ToolCallFinished {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            output: output.clone(),
+                        })?;
+                        messages.push(Message::tool_result(call.id.clone(), output));
+                        continue;
+                    }
+                    Decision::Allow => {}
                 }
             }
 

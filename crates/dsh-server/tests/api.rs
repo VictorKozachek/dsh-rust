@@ -4466,3 +4466,139 @@ async fn autopilot_stops_when_budget_exhausted() {
     let (_, status) = call(router, "GET", "/v1/autopilot", Some(TOKEN), None).await;
     assert_eq!(status["enabled"], false);
 }
+
+/// Делегирование: действие уходит нарядом дежурной роли, а ход продолжается.
+#[tokio::test]
+async fn delegate_sends_order_to_duty_role() {
+    use dsh_core::ToolCall;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).expect("каталог");
+
+    let requested = ToolCall::from_raw(
+        "call_1",
+        "write_file",
+        r#"{"path":"a.txt","content":"делегируй"}"#,
+    )
+    .expect("вызов");
+    let steps = vec![
+        vec![
+            LlmEvent::ToolCallDelta {
+                index: 0,
+                id: Some(requested.id.clone()),
+                name: Some(requested.name.clone()),
+                args_delta: requested.raw_arguments.clone(),
+            },
+            LlmEvent::Done {
+                reason: FinishReason::ToolCalls,
+                usage: LlmUsage::new(1, 1, 2),
+            },
+        ],
+        text_step("передал дежурному"),
+    ];
+
+    let mut config = test_config(dir.path());
+    config.tools.workspace = workspace.clone();
+    let provider: Arc<dyn dsh_core::LlmProvider> = Arc::new(MockProvider::new(steps));
+    let state = Arc::new(AppState::new(config, TOKEN.to_owned(), provider, {
+        let policy = Arc::new(
+            dsh_tools::ToolPolicy::with_options(workspace.clone(), true, 64 * 1024)
+                .expect("политика"),
+        );
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(dsh_tools::WriteFile::new(policy)));
+        Arc::new(registry)
+    }));
+    let router = build_router(state);
+
+    let (_, ws) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": workspace })),
+    )
+    .await;
+    let workspace_id = ws["workspace"]["id"].as_str().expect("id").to_owned();
+
+    // Дежурная роль `duty` — живая сессия, которой уйдёт наряд.
+    let (_, duty) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "duty", "name": "duty-1" })),
+    )
+    .await;
+    let duty_id = duty["id"].as_str().expect("id").to_owned();
+
+    // Пресет исполнителя: write_file делегируется роли duty.
+    let (_, preset) = call(
+        router.clone(),
+        "POST",
+        "/v1/presets",
+        Some(TOKEN),
+        Some(json!({
+            "name": "with-duty",
+            "spec": {
+                "tools_allow": ["read_file", "write_file"],
+                "delegations": [{ "tool": "write_file", "to_role": "duty" }]
+            }
+        })),
+    )
+    .await;
+    let preset_id = preset["preset"]["id"].as_str().expect("id").to_owned();
+    let (_, session) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "preset_id": preset_id })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "запиши файл" })),
+    )
+    .await;
+    for _ in 0..100 {
+        let (_, s) = call(
+            router.clone(),
+            "GET",
+            &format!("/v1/sessions/{session_id}"),
+            Some(TOKEN),
+            None,
+        )
+        .await;
+        if s["lifecycle"] == "idle" && s["last_seq"].as_u64().unwrap_or(0) >= 4 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Наряд дошёл до дежурного, файл не создан.
+    let (_, inbox) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/inbox/{duty_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(inbox["count"], 1, "{inbox}");
+    assert_eq!(inbox["items"][0]["message"]["kind"], "order");
+    assert_eq!(
+        inbox["items"][0]["message"]["payload"]["tool"],
+        "write_file"
+    );
+    assert!(
+        !workspace.join("a.txt").exists(),
+        "модель не должна писать сама"
+    );
+}

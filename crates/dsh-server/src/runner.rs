@@ -171,7 +171,12 @@ pub async fn run_turn(
         state.config.tools.workspace.clone(),
         agent_config,
     )
-    .with_policy(policy);
+    .with_policy(policy)
+    .with_delegate(Arc::new(ChannelDelegate {
+        state: state.clone(),
+        workspace_id: workspace_id.clone(),
+        from_session: session_id.clone(),
+    }));
 
     let mut sink = JournalSink {
         tx: tx.clone(),
@@ -202,6 +207,54 @@ pub async fn run_turn(
     drop(tx);
     let _ = write_task.await;
     state.finish_turn(&session_id).await;
+}
+
+/// Делегирование дежурной роли: действие уходит нарядом в живую сессию роли (ADR-0011 §3).
+struct ChannelDelegate {
+    state: Arc<AppState>,
+    workspace_id: Option<String>,
+    from_session: String,
+}
+
+#[async_trait::async_trait]
+impl dsh_core::DelegateSink for ChannelDelegate {
+    async fn delegate(
+        &self,
+        to_role: &str,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<String, dsh_core::ToolError> {
+        let workspace = self.workspace_id.clone().ok_or_else(|| {
+            dsh_core::ToolError::Denied("у сессии нет воркспейса для делегирования".to_owned())
+        })?;
+        let target = self
+            .state
+            .find_session_by_role(&workspace, to_role)
+            .await
+            .ok_or_else(|| {
+                dsh_core::ToolError::NotFound(format!("нет живой сессии роли {to_role}"))
+            })?;
+        let store = self.state.channels.clone();
+        let from = self.from_session.clone();
+        let to = target.id.clone();
+        let body = format!("Делегировано действие `{tool}`");
+        let payload = serde_json::json!({ "tool": tool, "arguments": arguments });
+        let message = tokio::task::spawn_blocking(move || {
+            let channel = store.direct_channel(&workspace, &from, &to)?;
+            store.post_typed_message(
+                &channel.id,
+                &from,
+                &body,
+                &[],
+                dsh_channel::MessageKind::Order,
+                payload,
+            )
+        })
+        .await
+        .map_err(|error| dsh_core::ToolError::Other(format!("задача упала: {error}")))?
+        .map_err(|error| dsh_core::ToolError::Other(error.to_string()))?;
+        Ok(message.id)
+    }
 }
 
 /// Забрать входящие сообщения сессии и подтвердить доставку.
