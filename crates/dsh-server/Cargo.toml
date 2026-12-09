@@ -18,6 +18,7 @@ dsh-memory = { path = "../dsh-memory" }
 dsh-policy = { path = "../dsh-policy" }
 dsh-goal = { path = "../dsh-goal" }
 dsh-sre = { path = "../dsh-sre" }
+dsh-team = { path = "../dsh-team" }
 reqwest = { workspace = true }
 dsh-preset = { path = "../dsh-preset" }
 dsh-session = { path = "../dsh-session" }

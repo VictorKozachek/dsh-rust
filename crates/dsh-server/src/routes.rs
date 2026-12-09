@@ -2973,3 +2973,342 @@ pub async fn list_questions(
         json!({ "questions": questions, "count": questions.len() }),
     ))
 }
+
+/// Запрос создания команды.
+#[derive(Debug, Deserialize)]
+pub struct CreateTeamRequest {
+    /// Воркспейс.
+    pub workspace_id: String,
+    /// Имя команды.
+    pub name: String,
+    /// Лид — сессия (по умолчанию ищется живая сессия роли `orchestrator`).
+    #[serde(default)]
+    pub lead_session_id: Option<String>,
+    /// WIP-лимит доски команды (по умолчанию 3).
+    #[serde(default)]
+    pub wip_limit: Option<usize>,
+}
+
+/// `POST /v1/teams` — создать команду, её доску и (по умолчанию) подхватить лида-оркестратора.
+pub async fn create_team(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<CreateTeamRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let lead = match request.lead_session_id.clone() {
+        Some(id) => id,
+        None => state
+            .find_session_by_role(&request.workspace_id, "orchestrator")
+            .await
+            .map(|session| session.id)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "no_lead",
+                    "нет живой сессии роли orchestrator: создай лида или передай lead_session_id",
+                )
+            })?,
+    };
+    if state.session_meta(&lead).await.is_none() {
+        return Err(ApiError::not_found(format!(
+            "сессия лида `{lead}` не найдена"
+        )));
+    }
+
+    let wip_limit = request.wip_limit.unwrap_or(3);
+    let kanban = state.kanban.clone();
+    let name = request.name.clone();
+    let workspace_id = request.workspace_id.clone();
+    let board =
+        tokio::task::spawn_blocking(move || kanban.create_board(&workspace_id, &name, wip_limit))
+            .await
+            .map_err(|error| internal(format!("доска команды упала: {error}")))?
+            .map_err(kanban_error)?;
+
+    let teams = state.teams.clone();
+    let board_id = board.id.clone();
+    let team = tokio::task::spawn_blocking(move || {
+        teams.create(dsh_team::NewTeam {
+            workspace_id: request.workspace_id,
+            name: request.name,
+            lead_session_id: lead,
+            board_id,
+            wip_limit,
+        })
+    })
+    .await
+    .map_err(|error| internal(format!("создание команды упало: {error}")))?
+    .map_err(team_error)?;
+
+    let kanban = state.kanban.clone();
+    let board_for_link = board.id.clone();
+    let team_id = team.id.clone();
+    tokio::task::spawn_blocking(move || kanban.set_board_team(&board_for_link, &team_id))
+        .await
+        .map_err(|error| internal(format!("привязка доски упала: {error}")))?
+        .map_err(kanban_error)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "team": team, "board": board })),
+    ))
+}
+
+/// Параметры списка команд.
+#[derive(Debug, Deserialize)]
+pub struct TeamsQuery {
+    /// Воркспейс (опционально).
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+/// `GET /v1/teams` — команды.
+pub async fn list_teams(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<TeamsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let workspace = query.workspace_id.clone();
+    let list = tokio::task::spawn_blocking(move || teams.list(workspace.as_deref()))
+        .await
+        .map_err(|error| internal(format!("список команд упал: {error}")))?
+        .map_err(team_error)?;
+    Ok(Json(json!({ "teams": list, "count": list.len() })))
+}
+
+/// `GET /v1/teams/{id}` — команда.
+pub async fn get_team(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let team_id = id.clone();
+    let team = tokio::task::spawn_blocking(move || teams.get(&team_id))
+        .await
+        .map_err(|error| internal(format!("чтение команды упало: {error}")))?
+        .map_err(team_error)?
+        .ok_or_else(|| ApiError::not_found(format!("команда `{id}` не найдена")))?;
+    Ok(Json(json!({ "team": team })))
+}
+
+/// Запрос добавления участника.
+#[derive(Debug, Deserialize)]
+pub struct AddMemberRequest {
+    /// Сессия участника.
+    pub session_id: String,
+    /// Роль в команде.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Сколько карточек может вести одновременно.
+    #[serde(default)]
+    pub capacity: Option<u32>,
+}
+
+/// `POST /v1/teams/{id}/members` — добавить участника.
+pub async fn add_team_member(
+    State(state): State<Arc<AppState>>,
+    Path(team_id): Path<String>,
+    Json(request): Json<AddMemberRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let role = request.role.clone().unwrap_or_else(|| "worker".to_owned());
+    let capacity = request.capacity.unwrap_or(0);
+    let team = tokio::task::spawn_blocking(move || {
+        teams.add_member(&team_id, &request.session_id, &role, capacity)
+    })
+    .await
+    .map_err(|error| internal(format!("участник упал: {error}")))?
+    .map_err(team_error)?;
+    Ok(Json(json!({ "team": team })))
+}
+
+/// Запрос создания заявки.
+#[derive(Debug, Deserialize)]
+pub struct SubmitRequest {
+    /// Кто просит.
+    pub from: String,
+    /// Заголовок.
+    pub title: String,
+    /// Описание.
+    #[serde(default)]
+    pub body: String,
+    /// Ссылки.
+    #[serde(default)]
+    pub refs: Vec<String>,
+    /// Сколько часов даётся на рассмотрение (по умолчанию 24).
+    #[serde(default)]
+    pub sla_hours: Option<u64>,
+}
+
+/// `POST /v1/teams/{id}/requests` — заявка на работу команде.
+pub async fn submit_team_request(
+    State(state): State<Arc<AppState>>,
+    Path(team_id): Path<String>,
+    Json(request): Json<SubmitRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let teams = state.teams.clone();
+    let sla_ms = Some((request.sla_hours.unwrap_or(24) as i64) * 3600 * 1000);
+    let submitted = tokio::task::spawn_blocking(move || {
+        teams.submit_request(
+            &team_id,
+            &request.from,
+            &request.title,
+            &request.body,
+            &request.refs,
+            sla_ms,
+        )
+    })
+    .await
+    .map_err(|error| internal(format!("заявка упала: {error}")))?
+    .map_err(team_error)?;
+    Ok((StatusCode::CREATED, Json(json!({ "request": submitted }))))
+}
+
+/// Параметры заявок команды.
+#[derive(Debug, Deserialize)]
+pub struct TeamRequestsQuery {
+    /// Показывать только открытые (по умолчанию true).
+    #[serde(default)]
+    pub open_only: Option<bool>,
+}
+
+/// `GET /v1/teams/{id}/requests` — заявки команды.
+pub async fn list_team_requests(
+    State(state): State<Arc<AppState>>,
+    Path(team_id): Path<String>,
+    Query(query): Query<TeamRequestsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let open_only = query.open_only.unwrap_or(true);
+    let requests = tokio::task::spawn_blocking(move || teams.requests(&team_id, open_only))
+        .await
+        .map_err(|error| internal(format!("список заявок упал: {error}")))?
+        .map_err(team_error)?;
+    Ok(Json(
+        json!({ "requests": requests, "count": requests.len() }),
+    ))
+}
+
+/// Запрос решения по заявке.
+#[derive(Debug, Deserialize)]
+pub struct DecideRequest {
+    /// Решение: accept | clarify | reject.
+    pub action: String,
+    /// Критерии приёмки (для accept).
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+    /// Роль исполнителя (для accept).
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Причина/вопрос (для clarify/reject).
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /v1/teams/{id}/requests/{rid}/decide` — решение лида по заявке.
+pub async fn decide_team_request(
+    State(state): State<Arc<AppState>>,
+    Path((team_id, request_id)): Path<(String, String)>,
+    Json(request): Json<DecideRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let decision = match request.action.as_str() {
+        "accept" => dsh_team::Decision::Accept {
+            acceptance: request.acceptance.clone(),
+            role: request.role.clone(),
+        },
+        "clarify" => dsh_team::Decision::Clarify {
+            reason: request
+                .reason
+                .clone()
+                .unwrap_or_else(|| "нужно уточнение".to_owned()),
+        },
+        "reject" => dsh_team::Decision::Reject {
+            reason: request
+                .reason
+                .clone()
+                .unwrap_or_else(|| "отклонено".to_owned()),
+        },
+        other => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_decision",
+                format!("действие `{other}`: ожидалось accept | clarify | reject"),
+            ));
+        }
+    };
+
+    let teams = state.teams.clone();
+    let kanban = state.kanban.clone();
+    let team_for_check = team_id.clone();
+    let decided = tokio::task::spawn_blocking(move || teams.decide(&kanban, &request_id, decision))
+        .await
+        .map_err(|error| internal(format!("решение упало: {error}")))?
+        .map_err(team_error)?;
+    if decided.team_id != team_for_check {
+        return Err(ApiError::not_found("заявка принадлежит другой команде"));
+    }
+    Ok(Json(json!({ "request": decided })))
+}
+
+/// `GET /v1/teams/{id}/status` — картина команды: доска, заявки, лид.
+pub async fn team_status(
+    State(state): State<Arc<AppState>>,
+    Path(team_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let id = team_id.clone();
+    let team = tokio::task::spawn_blocking(move || teams.get(&id))
+        .await
+        .map_err(|error| internal(format!("чтение команды упало: {error}")))?
+        .map_err(team_error)?
+        .ok_or_else(|| ApiError::not_found(format!("команда `{team_id}` не найдена")))?;
+
+    let kanban = state.kanban.clone();
+    let board_id = team.board_id.clone();
+    let cards = tokio::task::spawn_blocking(move || kanban.list_cards(&board_id, None))
+        .await
+        .map_err(|error| internal(format!("карточки упали: {error}")))?
+        .map_err(kanban_error)?;
+    let mut columns = serde_json::Map::new();
+    for column in [
+        "backlog",
+        "ready",
+        "in-progress",
+        "in-review",
+        "testing",
+        "ready-to-merge",
+        "merged",
+        "blocked",
+    ] {
+        let count = cards
+            .iter()
+            .filter(|card| card.column.as_str() == column)
+            .count();
+        columns.insert(column.to_owned(), json!(count));
+    }
+
+    let teams = state.teams.clone();
+    let id = team_id.clone();
+    let open_requests = tokio::task::spawn_blocking(move || teams.requests(&id, true))
+        .await
+        .map_err(|error| internal(format!("заявки упали: {error}")))?
+        .map_err(team_error)?;
+
+    Ok(Json(json!({
+        "team": team,
+        "columns": columns,
+        "cards_total": cards.len(),
+        "open_requests": open_requests.len(),
+        "requests": open_requests,
+    })))
+}
+
+/// Ошибки команд → HTTP.
+pub(crate) fn team_error(error: dsh_team::TeamError) -> ApiError {
+    match error {
+        dsh_team::TeamError::NotFound(detail) => ApiError::not_found(detail),
+        dsh_team::TeamError::Rule(detail) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "team_rule", detail)
+        }
+        other => internal(other),
+    }
+}

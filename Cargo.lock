@@ -589,6 +589,7 @@ dependencies = [
  "dsh-preset",
  "dsh-session",
  "dsh-sre",
+ "dsh-team",
  "dsh-tools",
  "dsh-workspace",
  "futures-util",
@@ -637,6 +638,18 @@ dependencies = [
 [[package]]
 name = "dsh-sse"
 version = "0.1.0"
+
+[[package]]
+name = "dsh-team"
+version = "0.1.0"
+dependencies = [
+ "dsh-kanban",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "dsh-tools"

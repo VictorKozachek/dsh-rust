@@ -14,6 +14,7 @@ use dsh_kanban::KanbanStore;
 use dsh_memory::MemoryStore;
 use dsh_preset::PresetStore;
 use dsh_sre::Sre;
+use dsh_team::TeamStore;
 use dsh_tools::ToolRegistry;
 use dsh_workspace::WorkspaceStore;
 use tokio::sync::{Mutex, Semaphore, broadcast};
@@ -343,6 +344,8 @@ pub struct AppState {
     pub sre: Arc<Sre>,
     /// Цели с версиями и планом.
     pub goals: Arc<GoalStore>,
+    /// Команды: лид, участники, заявки.
+    pub teams: Arc<TeamStore>,
     /// Автопилот: цикл выдачи и сбора по таймеру.
     pub autopilot: Arc<Autopilot>,
     /// Корни для автосинхронизации досок (`DSH_PROJECTS_ROOT` или `$HOME/projects`).
@@ -386,6 +389,12 @@ impl AppState {
             memory,
             capabilities: Capabilities::default(),
             sre: Arc::new(Sre::new(dsh_sre::Thresholds::default())),
+            teams: Arc::new(
+                TeamStore::open(&data_dir.join("teams.db")).unwrap_or_else(|error| {
+                    eprintln!("dsh-server: команды недоступны, работаю в памяти: {error}");
+                    TeamStore::open_in_memory().expect("команды в ОЗУ должны открываться")
+                }),
+            ),
             autopilot: Arc::new(Autopilot::new()),
             sync_roots: Self::default_sync_roots(),
             goals: Arc::new(

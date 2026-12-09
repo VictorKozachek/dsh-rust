@@ -3232,3 +3232,154 @@ fn now_ms() -> i64 {
         .map(|value| value.as_millis() as i64)
         .unwrap_or_default()
 }
+
+/// Команда: лид-оркестратор, своя доска, заявка → карточка, статус.
+#[tokio::test]
+async fn team_intake_and_status() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // Лид — сессия с пресетом оркестратора; команда подхватывает её сама.
+    let (_, lead) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "orchestrator", "name": "orch-1" })),
+    )
+    .await;
+    let lead_id = lead["id"].as_str().expect("id").to_owned();
+
+    let (status, team) = call(
+        router.clone(),
+        "POST",
+        "/v1/teams",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "backend", "wip_limit": 2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{team}");
+    let team_id = team["team"]["id"].as_str().expect("id").to_owned();
+    let board_id = team["team"]["board_id"].as_str().expect("board").to_owned();
+    assert_eq!(team["team"]["lead_session_id"], lead_id);
+
+    // Доска принадлежит команде.
+    let (_, board) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/boards/{board_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(board["board"]["team_id"], team_id);
+
+    // Заявка от менеджера и решение лида.
+    let (status, request) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/teams/{team_id}/requests"),
+        Some(TOKEN),
+        Some(json!({
+            "from": "manager",
+            "title": "Сделать API заказов",
+            "body": "нужен CRUD",
+            "sla_hours": 4
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{request}");
+    let request_id = request["request"]["id"].as_str().expect("id").to_owned();
+
+    let (status, accepted) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/teams/{team_id}/requests/{request_id}/decide"),
+        Some(TOKEN),
+        Some(json!({
+            "action": "accept",
+            "acceptance": ["эндпоинт отвечает 200"],
+            "role": "worker"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    assert_eq!(accepted["request"]["status"], "accepted");
+    let card_id = accepted["request"]["card_id"]
+        .as_str()
+        .expect("card")
+        .to_owned();
+
+    let (_, cards) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(cards["count"], 1, "{cards}");
+    assert_eq!(cards["cards"][0]["title"], "Сделать API заказов");
+
+    // Статус команды: карточка в бэклоге, открытых заявок нет.
+    let (status, report) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/teams/{team_id}/status"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["cards_total"], 1);
+    assert_eq!(report["columns"]["backlog"], 1);
+    assert_eq!(report["open_requests"], 0);
+
+    // Отклонённая заявка карточки не создаёт.
+    let (_, second) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/teams/{team_id}/requests"),
+        Some(TOKEN),
+        Some(json!({ "from": "manager", "title": "Переписать всё на Go" })),
+    )
+    .await;
+    let second_id = second["request"]["id"].as_str().expect("id").to_owned();
+    let (status, rejected) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/teams/{team_id}/requests/{second_id}/decide"),
+        Some(TOKEN),
+        Some(json!({ "action": "reject", "reason": "вне стратегии" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rejected}");
+    assert_eq!(rejected["request"]["status"], "rejected");
+    assert!(rejected["request"]["card_id"].is_null());
+
+    let (_, cards) = call(
+        router,
+        "GET",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(cards["count"], 1, "отклонённая заявка не создаёт карточку");
+    assert_eq!(card_id, cards["cards"][0]["id"]);
+}
