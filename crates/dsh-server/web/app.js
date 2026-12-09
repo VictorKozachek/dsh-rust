@@ -15,7 +15,9 @@ const COLUMNS = [
 const NEXT = { backlog: ["ready", "→ в очередь"], ready: ["in-progress", "взять"], "in-progress": ["in-review", "на ревью"], "in-review": ["testing", "на тесты"], testing: ["ready-to-merge", "к слиянию"], "ready-to-merge": ["merged", "влить"] };
 const WIP = new Set(["in-progress", "in-review", "testing", "ready-to-merge"]);
 
-const state = { screen: "live", boardId: null, boards: [], stream: null, overview: null };
+const state = { screen: "live", boardId: null, boards: [], stream: null, overview: null, teamId: null };
+// Таблица экранов: заполняется после объявления функций (см. конец файла), чтобы не ловить TDZ.
+const SCREENS = {};
 
 const $ = (id) => document.getElementById(id);
 const token = () => localStorage.getItem(TOKEN_KEY) || "";
@@ -245,10 +247,10 @@ async function loadSessions() {
 /* ── маршрутизация ─────────────────────────────────────────────── */
 function route() {
   const name = (location.hash || "#live").slice(1);
-  state.screen = ["live", "board", "sessions"].includes(name) ? name : "live";
+  state.screen = ["live", "board", "sessions", "team"].includes(name) ? name : "live";
   document.querySelectorAll("nav a.tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.screen === state.screen));
   fail("");
-  const run = { live: loadOverview, board: loadBoards, sessions: loadSessions }[state.screen];
+  const run = SCREENS[state.screen] || loadOverview;
   run().catch((error) => fail(error.message));
 }
 
@@ -263,4 +265,154 @@ $("tokenSave").addEventListener("click", () => {
 });
 $("refresh").addEventListener("click", () => route());
 window.addEventListener("hashchange", route);
+
+/* ── экран «Команда» ───────────────────────────────────────────── */
+async function loadTeams() {
+  const data = await api("/v1/teams");
+  const teams = data.teams || [];
+  if (!teams.length) {
+    $("screen").innerHTML = `<section class="ws"><div class="ws-head"><b>Команд нет</b></div>
+      <div class="sessions muted" style="font-size:12px">Создай команду: <code>POST /v1/teams {workspace_id, name}</code>.</div></section>`;
+    return;
+  }
+  if (!state.teamId || !teams.some((t) => t.id === state.teamId)) state.teamId = teams[0].id;
+  await renderTeam(teams);
+}
+
+async function renderTeam(teams) {
+  const team = teams.find((t) => t.id === state.teamId) || teams[0];
+  const [status, periods, meetings, cards] = await Promise.all([
+    api(`/v1/teams/${team.id}/status`),
+    api(`/v1/teams/${team.id}/periods`),
+    api(`/v1/teams/${team.id}/meetings?open_only=false`),
+    api(`/v1/boards/${team.board_id}/cards`),
+  ]);
+  const columns = status.columns || {};
+  const requests = status.requests || [];
+  const boardCards = cards.cards || [];
+  const backlog = boardCards.filter((c) => c.column === "backlog");
+  const activePeriod = (periods.periods || []).find((p) => p.state !== "closed");
+
+  $("screen").innerHTML = `
+    <div class="row" style="margin-bottom:12px">
+      <select id="teamSelect">${teams.map((t) => `<option value="${t.id}" ${t.id === team.id ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select>
+      <button class="small" id="reportBtn">Отчёт</button>
+      <button class="small" id="reportUpBtn">Отчёт наверх</button>
+      <button class="small" id="periodBtn">Новый период</button>
+      <button class="small" id="meetingBtn">Открыть встречу</button>
+    </div>
+    <div class="grid tiles" style="margin-bottom:12px">
+      ${Object.entries(columns).filter(([, v]) => v).map(([k, v]) => `<div class="tile"><b>${v}</b><span>${esc(k)}</span></div>`).join("") || '<div class="tile"><b>0</b><span>карточек</span></div>'}
+    </div>
+
+    <section class="ws" style="margin-bottom:12px">
+      <div class="ws-head"><b>Заявки</b><span class="count">${requests.length} открытых</span></div>
+      <div class="sessions" style="flex-direction:column;align-items:stretch">
+        ${requests.map((r) => `<div class="card">
+          <div class="meta"><span class="pill line">${esc(r.from)}</span><span>${esc(r.status)}</span></div>
+          <div class="title">${esc(r.title)}</div>
+          ${r.body ? `<div class="meta">${esc(String(r.body).slice(0, 160))}</div>` : ""}
+          <div class="actions">
+            <button class="small" data-accept-request="${r.id}">принять</button>
+            <button class="small" data-clarify-request="${r.id}">уточнить</button>
+            <button class="small" data-reject-request="${r.id}">отклонить</button>
+          </div></div>`).join("") || '<span class="muted" style="font-size:12px">нет открытых заявок</span>'}
+      </div>
+    </section>
+
+    <section class="ws" style="margin-bottom:12px">
+      <div class="ws-head"><b>Период</b><span class="count">${activePeriod ? esc(activePeriod.name) : "не открыт"}</span></div>
+      <div class="sessions" style="flex-direction:column;align-items:stretch">
+        ${activePeriod ? `<div class="meta">карточек в плане: ${(activePeriod.cards || []).length}
+          <button class="small" id="closePeriodBtn" data-period="${activePeriod.id}">закрыть период</button></div>` : ""}
+        ${backlog.length ? `<div style="margin-top:6px"><div class="meta">отобрать из бэклога:</div>
+          ${backlog.map((c) => `<label class="meta" style="display:flex;gap:6px;align-items:center;margin-top:4px">
+            <input type="checkbox" data-plan-card="${c.id}"> ${esc(c.title)}</label>`).join("")}
+          <button class="small primary" id="planBtn" style="margin-top:6px">Запланировать выбранные</button></div>` : '<div class="meta">бэклог пуст</div>'}
+      </div>
+    </section>
+
+    <section class="ws">
+      <div class="ws-head"><b>Встречи</b><span class="count">${(meetings.meetings || []).length}</span></div>
+      <div class="sessions" style="flex-direction:column;align-items:stretch">
+        ${(meetings.meetings || []).map((m) => `<div class="card">
+          <div class="meta"><span class="pill line">${esc(m.kind)}</span><span>${m.open ? "идёт" : "закрыта"}</span></div>
+          <div class="title">${esc((m.agenda || []).join(" · ") || "без повестки")}</div>
+          ${m.decisions && m.decisions.length ? `<div class="meta">решений: ${m.decisions.length}</div>` : ""}
+          ${m.open ? `<div class="actions"><button class="small" data-close-meeting="${m.id}">закрыть с решением</button></div>` : ""}
+        </div>`).join("") || '<span class="muted" style="font-size:12px">встреч нет</span>'}
+      </div>
+    </section>`;
+
+  $("teamSelect").addEventListener("change", (e) => { state.teamId = e.target.value; loadTeams().catch((err) => fail(err.message)); });
+  $("reportBtn").addEventListener("click", () => report(team.id));
+  $("reportUpBtn").addEventListener("click", () => reportUp(team.id));
+  $("periodBtn").addEventListener("click", () => newPeriod(team.id));
+  $("meetingBtn").addEventListener("click", () => openMeeting(team.id));
+  document.querySelectorAll("[data-accept-request]").forEach((b) => b.addEventListener("click", () => decideRequest(team.id, b.dataset.acceptRequest, "accept")));
+  document.querySelectorAll("[data-clarify-request]").forEach((b) => b.addEventListener("click", () => decideRequest(team.id, b.dataset.clarifyRequest, "clarify")));
+  document.querySelectorAll("[data-reject-request]").forEach((b) => b.addEventListener("click", () => decideRequest(team.id, b.dataset.rejectRequest, "reject")));
+  const planBtn = $("planBtn");
+  if (planBtn) planBtn.addEventListener("click", () => planPeriod(activePeriod));
+  const closePeriodBtn = $("closePeriodBtn");
+  if (closePeriodBtn) closePeriodBtn.addEventListener("click", () => closePeriod(closePeriodBtn.dataset.period));
+  document.querySelectorAll("[data-close-meeting]").forEach((b) => b.addEventListener("click", () => closeMeeting(b.dataset.closeMeeting)));
+}
+
+async function decideRequest(teamId, requestId, action) {
+  const payload = { action };
+  if (action === "accept") { payload.acceptance = ["сделано и проверено"]; payload.role = "worker"; }
+  else payload.reason = prompt(action === "reject" ? "Причина отказа:" : "Что уточнить?") || "нужно уточнение";
+  try { fail(""); await api(`/v1/teams/${teamId}/requests/${requestId}/decide`, { method: "POST", body: JSON.stringify(payload) }); await loadTeams(); }
+  catch (error) { fail(error.message); }
+}
+
+async function newPeriod(teamId) {
+  const name = prompt("Название периода:", "спринт");
+  if (!name) return;
+  try { fail(""); await api(`/v1/teams/${teamId}/periods`, { method: "POST", body: JSON.stringify({ name, days: 14 }) }); await loadTeams(); }
+  catch (error) { fail(error.message); }
+}
+
+async function planPeriod(period) {
+  if (!period) return;
+  const cards = Array.from(document.querySelectorAll("[data-plan-card]:checked")).map((el) => el.dataset.planCard);
+  if (!cards.length) { fail("Выбери карточки из бэклога"); return; }
+  try { fail(""); await api(`/v1/periods/${period.id}/plan`, { method: "POST", body: JSON.stringify({ cards }) }); await loadTeams(); }
+  catch (error) { fail(error.message); }
+}
+
+async function closePeriod(periodId) {
+  try { fail(""); const report = await api(`/v1/periods/${periodId}/close`, { method: "POST" }); fail(`Период закрыт: план ${report.planned}, влито ${report.done}, перенос ${report.carry_over}`); await loadTeams(); }
+  catch (error) { fail(error.message); }
+}
+
+async function openMeeting(teamId) {
+  const agenda = prompt("Повестка (через запятую):", "блокеры, прогресс");
+  try { fail(""); await api(`/v1/teams/${teamId}/meetings`, { method: "POST", body: JSON.stringify({ kind: "daily", agenda: (agenda || "").split(",").map((s) => s.trim()).filter(Boolean) }) }); await loadTeams(); }
+  catch (error) { fail(error.message); }
+}
+
+async function closeMeeting(meetingId) {
+  const text = prompt("Решение встречи:");
+  if (!text) return;
+  try { fail(""); await api(`/v1/meetings/${meetingId}/close`, { method: "POST", body: JSON.stringify({ decisions: [{ kind: "decision", text }], minutes: "" }) }); await loadTeams(); }
+  catch (error) { fail(error.message); }
+}
+
+async function report(teamId) {
+  try { fail(""); const data = await api(`/v1/teams/${teamId}/report`, { method: "POST" }); fail(data.summary); }
+  catch (error) { fail(error.message); }
+}
+
+async function reportUp(teamId) {
+  try {
+    fail("");
+    const data = await api(`/v1/teams/${teamId}/report/up`, { method: "POST" });
+    fail(data.delivered ? `Отчёт доставлен: ${data.to_session}` : `Не доставлен: ${data.reason}`);
+  } catch (error) { fail(error.message); }
+}
+
+Object.assign(SCREENS, { live: loadOverview, board: loadBoards, sessions: loadSessions, team: loadTeams });
+
 if (!token()) showToken(""); else { connectStream(); route(); }
