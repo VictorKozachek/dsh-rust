@@ -5,6 +5,8 @@
 #   bin/dsh-board.sh status   — жив ли
 #   bin/dsh-board.sh stop     — остановить
 #   bin/dsh-board.sh logs     — последние строки лога
+#   bin/dsh-board.sh token    — напечатать токен демона
+#   bin/dsh-board.sh copy-token — скопировать токен в буфер обмена
 #
 # Каталог данных — .dsh-data внутри репозитория (в .gitignore), чтобы не трогать ~/Library
 # и не мешать «настоящему» демону. Проекты для автосинхронизации — $DSH_PROJECTS_ROOT
@@ -54,6 +56,22 @@ case "${1:-start}" in
       pkill -f "dsh-server --bind 127.0.0.1:$PORT" 2>/dev/null && echo "остановлен" || echo "не запущен"
     fi
     rm -f "$PIDFILE" ;;
+  token)
+    if [ -f "$TOKENFILE" ]; then
+      cat "$TOKENFILE"
+    else
+      echo "токена нет: запусти $0 start" >&2
+      exit 1
+    fi ;;
+  copy-token)
+    if [ -f "$TOKENFILE" ]; then
+      if command -v pbcopy >/dev/null 2>&1; then pbcopy < "$TOKENFILE" && echo "токен скопирован в буфер"; 
+      elif command -v wl-copy >/dev/null 2>&1; then wl-copy < "$TOKENFILE" && echo "токен скопирован в буфер";
+      else cat "$TOKENFILE"; fi
+    else
+      echo "токена нет: запусти $0 start" >&2
+      exit 1
+    fi ;;
   status)
     curl -s --max-time 2 "http://127.0.0.1:$PORT/v1/health" && echo || echo "не отвечает" ;;
   logs) tail -40 "$LOG" ;;
