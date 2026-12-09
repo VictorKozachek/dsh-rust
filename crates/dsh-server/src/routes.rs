@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Ошибка API в формате problem+json.
+#[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     code: &'static str,
@@ -631,7 +632,7 @@ async fn open_reader(state: &AppState, id: &str) -> Result<SessionReader, ApiErr
 }
 
 /// Внутренняя ошибка.
-fn internal(error: impl std::fmt::Display) -> ApiError {
+pub(crate) fn internal(error: impl std::fmt::Display) -> ApiError {
     ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,
         "internal",
@@ -829,7 +830,7 @@ pub async fn get_preset_version(
 }
 
 /// Ошибки воркспейсов → HTTP.
-fn workspace_error(error: dsh_workspace::WorkspaceError) -> ApiError {
+pub(crate) fn workspace_error(error: dsh_workspace::WorkspaceError) -> ApiError {
     match error {
         dsh_workspace::WorkspaceError::NotFound(detail) => ApiError::not_found(detail),
         dsh_workspace::WorkspaceError::InvalidPath(detail)
@@ -1037,7 +1038,7 @@ pub async fn memory_stats(State(state): State<Arc<AppState>>) -> Result<Json<Val
 }
 
 /// Ошибки памяти → HTTP.
-fn memory_error(error: dsh_memory::MemoryError) -> ApiError {
+pub(crate) fn memory_error(error: dsh_memory::MemoryError) -> ApiError {
     match error {
         dsh_memory::MemoryError::NotFound(detail) => ApiError::not_found(detail),
         dsh_memory::MemoryError::Invalid(detail) => {
@@ -1368,7 +1369,7 @@ fn validate_name(name: &str) -> Result<(), ApiError> {
 }
 
 /// Ошибки канбана → HTTP.
-fn kanban_error(error: dsh_kanban::KanbanError) -> ApiError {
+pub(crate) fn kanban_error(error: dsh_kanban::KanbanError) -> ApiError {
     match error {
         dsh_kanban::KanbanError::NotFound(detail) => ApiError::not_found(detail),
         dsh_kanban::KanbanError::WipLimit(limit) => ApiError::new(
@@ -1752,7 +1753,7 @@ pub async fn resolve_name(
 }
 
 /// Ошибки каналов → HTTP.
-fn channel_error(error: dsh_channel::ChannelError) -> ApiError {
+pub(crate) fn channel_error(error: dsh_channel::ChannelError) -> ApiError {
     match error {
         dsh_channel::ChannelError::NotFound(detail) => ApiError::not_found(detail),
         dsh_channel::ChannelError::Rule(detail) => {
@@ -2061,7 +2062,7 @@ pub async fn resolve_incident(
 }
 
 /// Ошибки SRE → HTTP.
-fn sre_error(error: dsh_sre::SreError) -> ApiError {
+pub(crate) fn sre_error(error: dsh_sre::SreError) -> ApiError {
     match error {
         dsh_sre::SreError::NotFound(detail) => ApiError::not_found(detail),
     }
@@ -2298,7 +2299,7 @@ pub async fn complete_goal_step(
 }
 
 /// Ошибки целей → HTTP.
-fn goal_error(error: dsh_goal::GoalError) -> ApiError {
+pub(crate) fn goal_error(error: dsh_goal::GoalError) -> ApiError {
     match error {
         dsh_goal::GoalError::NotFound(detail) => ApiError::not_found(detail),
         dsh_goal::GoalError::Rule(detail) => {
@@ -2472,103 +2473,16 @@ pub struct AdvanceRequest {
 
 /// `POST /v1/boards/{id}/advance` — диспетчер: взять готовую работу и отправить наряд в сессию роли.
 ///
-/// Это детерминированная половина автопилота: claim карточки, поиск живой сессии роли, наряд
-/// (сообщение `order`) с критериями приёмки. Решение «сделано или нет» остаётся за ревью-гейтом.
+/// Та же логика, что у таймера автопилота (см. [`crate::pipeline::advance`]).
 pub async fn advance_board(
     State(state): State<Arc<AppState>>,
     Path(board_id): Path<String>,
     Json(request): Json<AdvanceRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let role = request.role.clone().unwrap_or_else(|| "worker".to_owned());
-    let store = state.kanban.clone();
-    let board_for_cards = board_id.clone();
-    let cards = tokio::task::spawn_blocking(move || {
-        store.list_cards(&board_for_cards, Some(dsh_kanban::Column::Ready))
-    })
-    .await
-    .map_err(|error| internal(format!("список карточек упал: {error}")))?
-    .map_err(kanban_error)?;
-
-    let mut issued = Vec::new();
-    let mut skipped = Vec::new();
-
-    for card in cards {
-        let card_role = card.role.clone().unwrap_or_else(|| role.clone());
-        if card_role != role {
-            continue;
-        }
-        let Some(workspace_id) = request
-            .workspace_id
-            .clone()
-            .or_else(|| card.session_id.clone())
-        else {
-            skipped.push(json!({ "card_id": card.id, "reason": "не известен воркспейс" }));
-            continue;
-        };
-        let Some(session) = state.find_session_by_role(&workspace_id, &role).await else {
-            skipped.push(json!({ "card_id": card.id, "reason": "нет живой сессии роли" }));
-            continue;
-        };
-
-        // Назначаем исполнителя и переводим в работу.
-        let store = state.kanban.clone();
-        let card_id = card.id.clone();
-        let owner = session.id.clone();
-        let moved = match tokio::task::spawn_blocking(move || {
-            store.move_card(&card_id, dsh_kanban::Column::InProgress, &owner, None)
-        })
-        .await
-        {
-            Ok(Ok(card)) => card,
-            // Зависимости и WIP — штатный отказ: карточка остаётся в очереди, проход продолжается.
-            Ok(Err(dsh_kanban::KanbanError::Rule(reason))) => {
-                skipped.push(json!({ "card_id": card.id, "reason": reason }));
-                continue;
-            }
-            Ok(Err(dsh_kanban::KanbanError::WipLimit(limit))) => {
-                skipped.push(json!({ "card_id": card.id, "reason": format!("WIP-лимит {limit}") }));
-                continue;
-            }
-            Ok(Err(error)) => return Err(kanban_error(error)),
-            Err(error) => return Err(internal(format!("claim упал: {error}"))),
-        };
-
-        // Наряд уходит в сессию через вертикаль/канал: цель + критерии приёмки.
-        let acceptance: Vec<String> = moved
-            .acceptance
-            .iter()
-            .map(|item| item.text.clone())
-            .collect();
-        let store = state.channels.clone();
-        let workspace = workspace_id.clone();
-        let from = "dispatcher".to_owned();
-        let to = session.id.clone();
-        let title = moved.title.clone();
-        let payload =
-            json!({ "card_id": moved.id, "acceptance": acceptance, "board_id": board_id });
-        let message = tokio::task::spawn_blocking(move || {
-            let channel = store.direct_channel(&workspace, &from, &to)?;
-            store.post_typed_message(
-                &channel.id,
-                &from,
-                &title,
-                &[],
-                dsh_channel::MessageKind::Order,
-                payload,
-            )
-        })
-        .await
-        .map_err(|error| internal(format!("наряд упал: {error}")))?
-        .map_err(channel_error)?;
-
-        issued.push(json!({
-            "card_id": moved.id,
-            "session_id": session.id,
-            "message_id": message.id,
-        }));
-    }
-
-    Ok(Json(json!({ "issued": issued, "skipped": skipped })))
+    let workspace = request.workspace_id.clone();
+    let report = crate::pipeline::advance(&state, &board_id, &role, workspace.as_deref()).await?;
+    Ok(Json(report))
 }
 
 /// Запрос сбора результатов доски.
@@ -2581,103 +2495,15 @@ pub struct CollectRequest {
 
 /// `POST /v1/boards/{id}/collect` — забрать итог работы сессий с карточек.
 ///
-/// Для каждой карточки в работе с известным владельцем-сессией смотрим итог последнего хода:
-/// успех → карточка идёт на ревью; ошибка → возвращается в `ready` с причиной (NACK).
-/// Это вторая половина петли автопилота: диспетчер выдаёт наряд, сборщик принимает результат.
+/// Та же логика, что у таймера автопилота (см. [`crate::pipeline::collect`]).
 pub async fn collect_board(
     State(state): State<Arc<AppState>>,
     Path(board_id): Path<String>,
     Json(request): Json<CollectRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let store = state.kanban.clone();
-    let board = board_id.clone();
-    let cards = tokio::task::spawn_blocking(move || {
-        store.list_cards(&board, Some(dsh_kanban::Column::InProgress))
-    })
-    .await
-    .map_err(|error| internal(format!("список карточек упал: {error}")))?
-    .map_err(kanban_error)?;
-
-    let mut collected = Vec::new();
-    let mut skipped = Vec::new();
-
-    for card in cards {
-        if let Some(role) = &request.role
-            && card.role.as_deref() != Some(role.as_str())
-        {
-            continue;
-        }
-        let Some(owner) = card.owner.clone() else {
-            skipped.push(json!({ "card_id": card.id, "reason": "нет владельца" }));
-            continue;
-        };
-        // Владелец должен быть живой сессией: без неё судить о результате не по чему.
-        if state.session_meta(&owner).await.is_none() {
-            skipped.push(json!({ "card_id": card.id, "reason": "владелец не сессия" }));
-            continue;
-        }
-        let busy = state
-            .runtime(&owner)
-            .await
-            .map(|runtime| runtime.lifecycle == crate::state::Lifecycle::Working)
-            .unwrap_or(false);
-        if busy {
-            skipped.push(json!({ "card_id": card.id, "reason": "ход ещё идёт" }));
-            continue;
-        }
-        let Some((ok, error)) = state.turn_outcome(&owner).await else {
-            skipped.push(json!({ "card_id": card.id, "reason": "сессия ещё не работала" }));
-            continue;
-        };
-
-        if ok {
-            let store = state.kanban.clone();
-            let card_id = card.id.clone();
-            let moved = tokio::task::spawn_blocking(move || {
-                store.move_card(&card_id, dsh_kanban::Column::Review, "collector", None)
-            })
-            .await
-            .map_err(|error| internal(format!("перевод на ревью упал: {error}")))?;
-            match moved {
-                Ok(card) => collected.push(json!({
-                    "card_id": card.id,
-                    "to": "in-review",
-                    "session_id": owner,
-                })),
-                Err(error) => skipped.push(json!({
-                    "card_id": card.id,
-                    "reason": format!("{error}"),
-                })),
-            }
-        } else {
-            let store = state.kanban.clone();
-            let card_id = card.id.clone();
-            let reason = error.unwrap_or_else(|| "ход завершился ошибкой".to_owned());
-            let short: String = reason.chars().take(300).collect();
-            let reason_for_nack = short.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                store.nack(&card_id, &reason_for_nack, "collector")
-            })
-            .await
-            .map_err(|error| internal(format!("NACK упал: {error}")))?;
-            match result {
-                Ok(card) => {
-                    collected.push(json!({
-                        "card_id": card.id,
-                        "to": "ready",
-                        "reason": short,
-                        "session_id": owner,
-                    }));
-                }
-                Err(error) => skipped.push(json!({
-                    "card_id": card.id,
-                    "reason": format!("{error}"),
-                })),
-            }
-        }
-    }
-
-    Ok(Json(json!({ "collected": collected, "skipped": skipped })))
+    let role = request.role.clone();
+    let report = crate::pipeline::collect(&state, &board_id, role.as_deref()).await?;
+    Ok(Json(report))
 }
 
 /// `POST /v1/goals/{id}/plan/sync` — обновить прогресс шагов плана по карточкам доски.
@@ -2760,4 +2586,176 @@ pub async fn sync_goal_plan(
             "steps": steps,
         }
     })))
+}
+
+/// Запрос управления автопилотом.
+#[derive(Debug, Deserialize)]
+pub struct AutopilotRequest {
+    /// Включить/выключить цикл.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Интервал проходов, секунды (минимум 5).
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+    /// Сделать один проход прямо сейчас.
+    #[serde(default)]
+    pub run_now: bool,
+    /// Роль, за которую выдаём работу.
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+/// `GET /v1/autopilot` — состояние цикла и последний отчёт.
+pub async fn autopilot_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({
+        "enabled": state.autopilot.enabled(),
+        "interval_secs": state.autopilot.interval_secs(),
+        "last_report": state.autopilot.last_report(),
+    })))
+}
+
+/// `POST /v1/autopilot` — включить/выключить цикл автопилота или сделать проход.
+pub async fn autopilot_control(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<AutopilotRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(interval) = request.interval_secs {
+        state.autopilot.set_interval_secs(interval);
+    }
+    if let Some(enabled) = request.enabled {
+        state.autopilot.set_enabled(enabled);
+    }
+    let role = request.role.clone().unwrap_or_else(|| "worker".to_owned());
+    let mut report = None;
+    if request.run_now {
+        let value = crate::pipeline::run_pass(&state, &role).await?;
+        state.autopilot.record(now_ms(), value.clone());
+        report = Some(value);
+    }
+    Ok(Json(json!({
+        "enabled": state.autopilot.enabled(),
+        "interval_secs": state.autopilot.interval_secs(),
+        "report": report,
+    })))
+}
+
+/// Запрос стоп-крана.
+#[derive(Debug, Deserialize)]
+pub struct StopGoalRequest {
+    /// Причина остановки.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /v1/goals/{id}/stop` — стоп-кран: карточки цели блокируются, ходы отменяются.
+pub async fn stop_goal(
+    State(state): State<Arc<AppState>>,
+    Path(goal_id): Path<String>,
+    Json(request): Json<StopGoalRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let reason = request
+        .reason
+        .clone()
+        .unwrap_or_else(|| "остановлено человеком".to_owned());
+    let goals = state.goals.clone();
+    let id = goal_id.clone();
+    let reason_for_goal = reason.clone();
+    let goal = tokio::task::spawn_blocking(move || goals.pause(&id, &reason_for_goal))
+        .await
+        .map_err(|error| internal(format!("пауза цели упала: {error}")))?
+        .map_err(goal_error)?;
+
+    let mut blocked = Vec::new();
+    let mut cancelled = Vec::new();
+    for step in &goal.plan {
+        let Some(card_id) = &step.card_id else {
+            continue;
+        };
+        let store = state.kanban.clone();
+        let id = card_id.clone();
+        let card = tokio::task::spawn_blocking(move || store.get_card(&id))
+            .await
+            .map_err(|error| internal(format!("карточка упала: {error}")))?
+            .map_err(kanban_error)?;
+        let Some(card) = card else {
+            continue;
+        };
+        if matches!(
+            card.column,
+            dsh_kanban::Column::Done | dsh_kanban::Column::Backlog | dsh_kanban::Column::Blocked
+        ) {
+            continue;
+        }
+        let owner = card.owner.clone();
+        let store = state.kanban.clone();
+        let id = card.id.clone();
+        let reason = reason.clone();
+        let moved = tokio::task::spawn_blocking(move || {
+            store
+                .move_card(&id, dsh_kanban::Column::Blocked, "stop-crank", None)
+                .map(|card| (card, reason))
+        })
+        .await
+        .map_err(|error| internal(format!("блокировка упала: {error}")))?;
+        match moved {
+            Ok((card, _)) => blocked.push(json!({ "card_id": card.id })),
+            Err(error) => blocked.push(json!({ "card_id": card.id, "error": format!("{error}") })),
+        }
+        if let Some(owner) = owner
+            && state.cancel_turn(&owner).await
+        {
+            cancelled.push(json!({ "session_id": owner }));
+        }
+    }
+
+    Ok(Json(json!({
+        "goal": goal,
+        "blocked": blocked,
+        "cancelled_sessions": cancelled,
+    })))
+}
+
+/// `POST /v1/goals/{id}/resume` — снять стоп-кран: карточки цели возвращаются в очередь, цель снова идёт.
+pub async fn resume_goal(
+    State(state): State<Arc<AppState>>,
+    Path(goal_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let goals = state.goals.clone();
+    let id = goal_id.clone();
+    let goal = tokio::task::spawn_blocking(move || goals.start(&id))
+        .await
+        .map_err(|error| internal(format!("старт цели упал: {error}")))?
+        .map_err(goal_error)?;
+
+    let mut released = Vec::new();
+    for step in &goal.plan {
+        let Some(card_id) = &step.card_id else {
+            continue;
+        };
+        let store = state.kanban.clone();
+        let id = card_id.clone();
+        let card = tokio::task::spawn_blocking(move || store.get_card(&id))
+            .await
+            .map_err(|error| internal(format!("карточка упала: {error}")))?
+            .map_err(kanban_error)?;
+        let Some(card) = card else {
+            continue;
+        };
+        if card.column != dsh_kanban::Column::Blocked {
+            continue;
+        }
+        let store = state.kanban.clone();
+        let id = card.id.clone();
+        let moved = tokio::task::spawn_blocking(move || {
+            store.move_card(&id, dsh_kanban::Column::Ready, "resume", None)
+        })
+        .await
+        .map_err(|error| internal(format!("разблокировка упала: {error}")))?;
+        match moved {
+            Ok(card) => released.push(json!({ "card_id": card.id })),
+            Err(error) => released.push(json!({ "card_id": card.id, "error": format!("{error}") })),
+        }
+    }
+
+    Ok(Json(json!({ "goal": goal, "released": released })))
 }
