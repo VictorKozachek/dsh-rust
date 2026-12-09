@@ -61,8 +61,14 @@ impl IntoResponse for ApiError {
             "code": self.code,
             "detail": self.detail,
         });
-        if let Some(extra) = self.extra {
-            body["extra"] = extra;
+        // Дополнительные поля (retry_after_ms, expected/actual) кладём рядом со стандартными:
+        // ADR-0002 обещает клиенту `retry_after_ms` в теле, а не во вложенном объекте.
+        if let Some(extra) = self.extra
+            && let (Some(target), Some(source)) = (body.as_object_mut(), extra.as_object())
+        {
+            for (key, value) in source {
+                target.insert(key.clone(), value.clone());
+            }
         }
         (self.status, Json(body)).into_response()
     }
@@ -498,6 +504,20 @@ pub async fn post_message(
                 })),
             ));
         }
+    }
+
+    // Занятая сессия отвечает `busy` до проверки слотов: клиенту нужно понимать,
+    // что дело в самой сессии, а не в перегрузке сервера.
+    if state
+        .runtime(&id)
+        .await
+        .map(|runtime| runtime.lifecycle == crate::state::Lifecycle::Working)
+        .unwrap_or(false)
+    {
+        return Err(
+            ApiError::new(StatusCode::CONFLICT, "busy", "в сессии уже выполняется ход")
+                .with(json!({ "retry_after_ms": 1_000 })),
+        );
     }
 
     // Слоты: сверх лимита одновременных ходов — честный отказ с задержкой (ADR-0007 §4).

@@ -793,3 +793,145 @@ async fn adr_0019_team_owns_board_and_triage() {
     .await;
     assert_eq!(cards["count"], 1, "ADR-0019: accept создаёт карточку");
 }
+
+/// Медленный провайдер: нужен, чтобы занять слоты и проверить `busy`/`server_busy`.
+struct SlowProvider {
+    delay: std::time::Duration,
+}
+
+#[async_trait::async_trait]
+impl dsh_core::LlmProvider for SlowProvider {
+    async fn stream(
+        &self,
+        _request: dsh_core::LlmRequest,
+        sink: &mut dyn dsh_core::LlmSink,
+    ) -> Result<dsh_core::LlmUsage, dsh_core::CoreError> {
+        tokio::time::sleep(self.delay).await;
+        sink.on_event(LlmEvent::TextDelta("медленно".to_owned()))?;
+        sink.on_event(LlmEvent::Done {
+            reason: FinishReason::Stop,
+            usage: LlmUsage::new(1, 1, 2),
+        })?;
+        Ok(LlmUsage::new(1, 1, 2))
+    }
+}
+
+/// ADR-0007 §4: сверх лимита одновременных ходов — `server_busy`, а не тишина.
+#[tokio::test]
+async fn adr_0007_slots_return_server_busy() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let provider: Arc<dyn dsh_core::LlmProvider> = Arc::new(SlowProvider {
+        delay: std::time::Duration::from_millis(400),
+    });
+    let state = Arc::new(AppState::new(
+        config(dir.path()),
+        TOKEN.to_owned(),
+        provider,
+        Arc::new(ToolRegistry::new()),
+    ));
+    let app = build_router(state);
+    let workspace_id = workspace(&app, dir.path()).await;
+
+    // Занимаем все слоты: по умолчанию их 4.
+    let mut sessions = Vec::new();
+    for index in 0..4 {
+        let (_, session) = call(
+            app.clone(),
+            "POST",
+            "/v1/sessions",
+            Some(TOKEN),
+            Some(json!({ "workspace_id": workspace_id, "role": format!("w{index}"), "name": format!("w{index}") })),
+        )
+        .await;
+        let id = session["id"].as_str().expect("id").to_owned();
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            &format!("/v1/sessions/{id}/messages"),
+            Some(TOKEN),
+            Some(json!({ "content": "работай" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "ход {index} должен начаться");
+        sessions.push(id);
+    }
+
+    let (_, fifth) = call(
+        app.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "w9", "name": "w9" })),
+    )
+    .await;
+    let fifth_id = fifth["id"].as_str().expect("id").to_owned();
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/sessions/{fifth_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "ещё" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "ADR-0007: слоты кончились"
+    );
+    assert_eq!(body["code"], "server_busy");
+    assert!(body["retry_after_ms"].is_number(), "клиенту нужна задержка");
+
+    // Второй ход в занятую сессию — `busy` с задержкой, а не 500.
+    let (status, body) = call(
+        app,
+        "POST",
+        &format!("/v1/sessions/{}/messages", sessions[0]),
+        Some(TOKEN),
+        Some(json!({ "content": "ещё раз" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "ADR-0002: busy — штатный ответ"
+    );
+    assert_eq!(body["code"], "busy");
+}
+
+/// ADR-0007 §7: после падения незавершённый ход закрывается восстановлением.
+#[tokio::test]
+async fn adr_0007_repair_closes_interrupted_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (state, _app) = state_and_router(dir.path());
+
+    // Сессия с журналом, где ход начался и не закончился (как после kill -9).
+    let root = state.sessions_dir().join("s-broken");
+    let meta = dsh_session::SessionMeta {
+        id: "s-broken".to_owned(),
+        model: "mock".to_owned(),
+        created_at_ms: 0,
+        format_version: 1,
+        truncated_tail: false,
+        workspace_id: Some("ws-1".to_owned()),
+        role: Some("worker".to_owned()),
+        name: None,
+        title: None,
+        preset_id: None,
+        preset_version: None,
+        archived_at_ms: None,
+    };
+    let mut writer = dsh_session::SessionWriter::open_with_meta(&root, meta)
+        .await
+        .expect("журнал");
+    writer
+        .append(dsh_core::SessionEvent::TurnStarted {
+            turn_id: "t-broken".to_owned(),
+        })
+        .await
+        .expect("событие");
+    writer.close().await.expect("закрытие");
+
+    let report = dsh_server::state::repair_all(&state).await.expect("ремонт");
+    assert!(report.changed(), "ADR-0007: ремонт должен что-то починить");
+    assert_eq!(report.closed_turns, 1, "незавершённый ход закрыт");
+}

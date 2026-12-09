@@ -218,7 +218,7 @@ async fn busy_session_returns_conflict() {
     // Первый ход мог уже завершиться (mock мгновенный) — тогда busy не воспроизводится.
     if status == StatusCode::CONFLICT {
         assert_eq!(body["code"], "busy");
-        assert!(body["extra"]["retry_after_ms"].as_u64().is_some());
+        assert!(body["retry_after_ms"].as_u64().is_some());
     } else {
         assert_eq!(status, StatusCode::ACCEPTED);
     }
@@ -418,7 +418,7 @@ async fn slot_limit_returns_server_busy() {
 
     assert_eq!(second, StatusCode::TOO_MANY_REQUESTS, "{body}");
     assert_eq!(body["code"], "server_busy");
-    assert!(body["extra"]["retry_after_ms"].as_u64().is_some());
+    assert!(body["retry_after_ms"].as_u64().is_some());
 }
 
 /// Идемпотентность: повтор с тем же ключом не создаёт второй ход.
