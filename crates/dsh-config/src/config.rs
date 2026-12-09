@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::ConfigError;
 use crate::paths;
@@ -118,6 +118,37 @@ pub struct Config {
     pub tools: ToolsConfig,
     /// Пути.
     pub paths: PathsConfig,
+    /// Пределы ресурсов сервиса.
+    #[serde(default)]
+    pub limits: LimitsConfig,
+}
+
+/// Пределы ресурсов: сколько можно завести, чтобы одна команда не съела машину.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitsConfig {
+    /// Максимум живых сессий в одном воркспейсе.
+    #[serde(default = "default_max_sessions_per_workspace")]
+    pub max_sessions_per_workspace: usize,
+    /// Максимум живых сессий во всём сервисе.
+    #[serde(default = "default_max_sessions_total")]
+    pub max_sessions_total: usize,
+}
+
+fn default_max_sessions_per_workspace() -> usize {
+    12
+}
+
+fn default_max_sessions_total() -> usize {
+    64
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_sessions_per_workspace: default_max_sessions_per_workspace(),
+            max_sessions_total: default_max_sessions_total(),
+        }
+    }
 }
 
 impl Config {

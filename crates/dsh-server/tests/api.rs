@@ -4602,3 +4602,77 @@ async fn delegate_sends_order_to_duty_role() {
         "модель не должна писать сама"
     );
 }
+
+/// Предел сессий: сверх лимита сервис отказывает с `session_limit`.
+#[tokio::test]
+async fn session_limit_is_enforced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let mut config = test_config(dir.path());
+    config.limits.max_sessions_per_workspace = 2;
+    config.limits.max_sessions_total = 32;
+    let state = Arc::new(AppState::new(
+        config,
+        TOKEN.to_owned(),
+        Arc::new(MockProvider::new(vec![])),
+        Arc::new(ToolRegistry::new()),
+    ));
+    let router = build_router(state);
+
+    let (_, ws) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = ws["workspace"]["id"].as_str().expect("id").to_owned();
+
+    for (role, name) in [("analyst", "a1"), ("worker", "w1")] {
+        let (status, body) = call(
+            router.clone(),
+            "POST",
+            "/v1/sessions",
+            Some(TOKEN),
+            Some(json!({ "workspace_id": workspace_id, "role": role, "name": name })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+
+    // Третья сессия в том же воркспейсе — отказ.
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "tester", "name": "t1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "session_limit");
+
+    // В другом воркспейсе лимит свой.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).expect("каталог");
+    let (_, ws2) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": other })),
+    )
+    .await;
+    let other_id = ws2["workspace"]["id"].as_str().expect("id").to_owned();
+    let (status, body) = call(
+        router,
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": other_id, "role": "tester", "name": "t1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
