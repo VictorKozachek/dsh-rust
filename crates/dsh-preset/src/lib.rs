@@ -29,6 +29,15 @@ pub enum PresetError {
     Invalid(String),
 }
 
+/// Правило делегирования: инструмент исполняет не эта роль, а дежурная.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delegation {
+    /// Инструмент, который делегируется.
+    pub tool: String,
+    /// Роль, которой передаётся действие.
+    pub to_role: String,
+}
+
 /// Параметры, которые снимок пресета задаёт сессии.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PresetSpec {
@@ -50,6 +59,9 @@ pub struct PresetSpec {
     /// Запрещённые инструменты (приоритетнее разрешённых).
     #[serde(default)]
     pub tools_deny: Vec<String>,
+    /// Инструменты, действие которых передаётся дежурной роли (ADR-0011).
+    #[serde(default)]
+    pub delegations: Vec<Delegation>,
     /// Секция промпта: персона/роль.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<String>,
