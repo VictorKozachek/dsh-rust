@@ -4037,3 +4037,165 @@ async fn period_plan_and_close() {
     .await;
     assert_eq!(list["count"], 1);
 }
+
+/// Иерархия команд: сводка по дочерним командам и отчёт наверх по дереву.
+#[tokio::test]
+async fn team_rollup_and_report_up() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let direction_dir = dir.path().join("direction");
+    let team_dir = direction_dir.join("backend");
+    std::fs::create_dir_all(&team_dir).expect("каталоги");
+
+    // Направление (родитель) и команда внутри.
+    let (_, direction) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": direction_dir })),
+    )
+    .await;
+    let direction_ws = direction["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let (_, child_ws) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": team_dir, "parent_id": direction_ws })),
+    )
+    .await;
+    let child_ws_id = child_ws["workspace"]["id"].as_str().expect("id").to_owned();
+
+    // Лиды обеих команд.
+    for (workspace, name) in [
+        (&direction_ws, "orch-direction"),
+        (&child_ws_id, "orch-backend"),
+    ] {
+        let (_, session) = call(
+            router.clone(),
+            "POST",
+            "/v1/sessions",
+            Some(TOKEN),
+            Some(json!({ "workspace_id": workspace, "role": "orchestrator", "name": name })),
+        )
+        .await;
+        assert!(session["id"].is_string(), "лид создан: {session}");
+    }
+
+    let (_, parent_team) = call(
+        router.clone(),
+        "POST",
+        "/v1/teams",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": direction_ws, "name": "direction" })),
+    )
+    .await;
+    let parent_team_id = parent_team["team"]["id"].as_str().expect("id").to_owned();
+    let parent_lead = parent_team["team"]["lead_session_id"]
+        .as_str()
+        .expect("lead")
+        .to_owned();
+
+    let (_, child_team) = call(
+        router.clone(),
+        "POST",
+        "/v1/teams",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": child_ws_id, "name": "backend" })),
+    )
+    .await;
+    let child_team_id = child_team["team"]["id"].as_str().expect("id").to_owned();
+    let child_board = child_team["team"]["board_id"]
+        .as_str()
+        .expect("board")
+        .to_owned();
+
+    // В дочерней команде одна карточка в работе.
+    let (_, card) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{child_board}/cards"),
+        Some(TOKEN),
+        Some(json!({ "title": "ручка", "role": "worker", "acceptance": ["готово"] })),
+    )
+    .await;
+    let card_id = card["card"]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{card_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "ready", "actor": "lead" })),
+    )
+    .await;
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{child_board}/claim"),
+        Some(TOKEN),
+        Some(json!({ "role": "worker", "owner": "session-1" })),
+    )
+    .await;
+
+    // Сводка направления включает дочернюю команду.
+    let (status, rollup) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/teams/{parent_team_id}/rollup"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rollup}");
+    assert_eq!(rollup["children_total"], 1);
+    assert_eq!(rollup["children"][0]["team_id"], child_team_id);
+    assert_eq!(rollup["children"][0]["in_progress"], 1);
+    assert_eq!(rollup["in_progress_total"], 1);
+
+    // Отчёт дочерней команды доставлен лиду родительской.
+    let (status, up) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/teams/{child_team_id}/report/up"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{up}");
+    assert_eq!(up["delivered"], true);
+    assert_eq!(up["to_team"], parent_team_id);
+
+    let (_, inbox) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/inbox/{parent_lead}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(inbox["count"], 1, "{inbox}");
+    assert_eq!(inbox["items"][0]["message"]["kind"], "report");
+    assert!(
+        inbox["items"][0]["message"]["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("backend")
+    );
+
+    // У верхней команды родителя нет — отчёт не доставляется, но и не ошибка.
+    let (status, top) = call(
+        router,
+        "POST",
+        &format!("/v1/teams/{parent_team_id}/report/up"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{top}");
+    assert_eq!(top["delivered"], false);
+}

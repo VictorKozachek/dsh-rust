@@ -173,6 +173,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/teams/{id}/status", get(routes::team_status))
         .route("/v1/teams/{id}/report", post(routes::team_report))
+        .route("/v1/teams/{id}/rollup", get(routes::team_rollup))
+        .route("/v1/teams/{id}/report/up", post(routes::team_report_up))
         .route(
             "/v1/teams/{id}/meetings",
             get(routes::list_meetings).post(routes::open_meeting),

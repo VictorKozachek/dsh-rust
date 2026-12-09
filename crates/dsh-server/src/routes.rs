@@ -3836,3 +3836,171 @@ pub async fn close_period(
         .map_err(team_error)?;
     Ok(Json(json!(report)))
 }
+
+/// `GET /v1/teams/{id}/rollup` — сводка команды вместе с дочерними командами по дереву воркспейсов.
+///
+/// Иерархия берётся из дерева (ADR-0015): команда живёт в воркспейсе, дочерние команды — в дочерних
+/// воркспейсах. Так «направление» складывается из команд, не требуя второй иерархии.
+pub async fn team_rollup(
+    State(state): State<Arc<AppState>>,
+    Path(team_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let id = team_id.clone();
+    let team = tokio::task::spawn_blocking(move || teams.get(&id))
+        .await
+        .map_err(|error| internal(format!("команда упала: {error}")))?
+        .map_err(team_error)?
+        .ok_or_else(|| ApiError::not_found(format!("команда `{team_id}` не найдена")))?;
+
+    let workspaces = state.workspaces.list().await.map_err(workspace_error)?;
+    let children_workspaces: Vec<String> = workspaces
+        .iter()
+        .filter(|workspace| workspace.parent_id.as_deref() == Some(team.workspace_id.as_str()))
+        .map(|workspace| workspace.id.clone())
+        .collect();
+
+    let all_teams = state.teams.clone();
+    let teams_all = tokio::task::spawn_blocking(move || all_teams.list(None))
+        .await
+        .map_err(|error| internal(format!("команды упали: {error}")))?
+        .map_err(team_error)?;
+    let child_teams: Vec<dsh_team::Team> = teams_all
+        .into_iter()
+        .filter(|candidate| children_workspaces.contains(&candidate.workspace_id))
+        .collect();
+
+    let mut entries = Vec::new();
+    for child in &child_teams {
+        let kanban = state.kanban.clone();
+        let board_id = child.board_id.clone();
+        let cards = tokio::task::spawn_blocking(move || kanban.list_cards(&board_id, None))
+            .await
+            .map_err(|error| internal(format!("карточки упали: {error}")))?
+            .map_err(kanban_error)?;
+        let in_progress = cards
+            .iter()
+            .filter(|card| card.column.as_str() == "in-progress")
+            .count();
+        let blocked = cards
+            .iter()
+            .filter(|card| card.column.as_str() == "blocked")
+            .count();
+        let merged = cards
+            .iter()
+            .filter(|card| card.column.as_str() == "merged")
+            .count();
+        entries.push(json!({
+            "team_id": child.id,
+            "team": child.name,
+            "workspace_id": child.workspace_id,
+            "in_progress": in_progress,
+            "blocked": blocked,
+            "merged": merged,
+            "cards_total": cards.len(),
+        }));
+    }
+
+    Ok(Json(json!({
+        "team": team,
+        "children": entries,
+        "children_total": entries.len(),
+        "in_progress_total": entries.iter().filter_map(|entry| entry["in_progress"].as_u64()).sum::<u64>(),
+        "blocked_total": entries.iter().filter_map(|entry| entry["blocked"].as_u64()).sum::<u64>(),
+    })))
+}
+
+/// `POST /v1/teams/{id}/report/up` — отправить отчёт родительской команде (вверх по дереву).
+///
+/// Отчёт собирается по фактам (как `/report`) и уходит сообщением `report` лиду родительской команды.
+/// Если родителя нет — отчёт возвращается без доставки и это не ошибка: верхняя команда есть не всегда.
+pub async fn team_report_up(
+    State(state): State<Arc<AppState>>,
+    Path(team_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let id = team_id.clone();
+    let team = tokio::task::spawn_blocking(move || teams.get(&id))
+        .await
+        .map_err(|error| internal(format!("команда упала: {error}")))?
+        .map_err(team_error)?
+        .ok_or_else(|| ApiError::not_found(format!("команда `{team_id}` не найдена")))?;
+
+    let workspaces = state.workspaces.list().await.map_err(workspace_error)?;
+    let parent_workspace = workspaces
+        .iter()
+        .find(|workspace| Some(workspace.id.as_str()) == Some(team.workspace_id.as_str()))
+        .and_then(|workspace| workspace.parent_id.clone());
+
+    let summary = format!(
+        "Отчёт команды «{}»: карточек {}, идёт периодов {}, открытых встреч {}",
+        team.name,
+        state
+            .kanban
+            .list_cards(&team.board_id, None)
+            .map(|cards| cards.len())
+            .unwrap_or(0),
+        state
+            .teams
+            .periods(&team.id)
+            .map(|list| list.len())
+            .unwrap_or(0),
+        state
+            .teams
+            .meetings(&team.id, true)
+            .map(|list| list.len())
+            .unwrap_or(0)
+    );
+
+    let Some(parent_workspace) = parent_workspace else {
+        return Ok(Json(json!({
+            "delivered": false,
+            "summary": summary,
+            "reason": "у команды нет родительского воркспейса",
+        })));
+    };
+
+    let parent_team = {
+        let teams = state.teams.clone();
+        let workspace = parent_workspace.clone();
+        tokio::task::spawn_blocking(move || teams.by_workspace(&workspace))
+            .await
+            .map_err(|error| internal(format!("родительская команда упала: {error}")))?
+            .map_err(team_error)?
+    };
+    let Some(parent_team) = parent_team else {
+        return Ok(Json(json!({
+            "delivered": false,
+            "summary": summary,
+            "reason": "в родительском воркспейсе нет команды",
+        })));
+    };
+
+    let store = state.channels.clone();
+    let workspace = parent_team.workspace_id.clone();
+    let to = parent_team.lead_session_id.clone();
+    let body = summary.clone();
+    let payload = json!({ "report_from_team": team.id, "team": team.name }).to_owned();
+    let message = tokio::task::spawn_blocking(move || {
+        let channel = store.direct_channel(&workspace, "dispatcher", &to)?;
+        store.post_typed_message(
+            &channel.id,
+            "dispatcher",
+            &body,
+            &[],
+            dsh_channel::MessageKind::Report,
+            payload,
+        )
+    })
+    .await
+    .map_err(|error| internal(format!("доставка отчёта упала: {error}")))?
+    .map_err(channel_error)?;
+
+    Ok(Json(json!({
+        "delivered": true,
+        "summary": summary,
+        "to_team": parent_team.id,
+        "to_session": parent_team.lead_session_id,
+        "message_id": message.id,
+    })))
+}

@@ -1609,3 +1609,14 @@ mod period_tests {
         assert!(teams.close_period(&kanban, &period.id).is_err());
     }
 }
+
+impl TeamStore {
+    /// Команда, работающая в воркспейсе (первая найденная).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn by_workspace(&self, workspace_id: &str) -> Result<Option<Team>, TeamError> {
+        Ok(self.list(Some(workspace_id))?.into_iter().next())
+    }
+}
