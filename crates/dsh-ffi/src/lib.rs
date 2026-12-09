@@ -1,0 +1,416 @@
+//! FFI-ядро для клиентов (uniffi): тонкая обёртка над `/v1` сервиса DSH.
+//!
+//! Зачем: мобильный (Swift/Kotlin) и десктопный клиенты не должны заново реализовывать протокол —
+//! авторизацию, пути, обработку ошибок, SSE. Общее ядро одно, UI нативный.
+//!
+//! Решения:
+//! * методы возвращают **JSON-строки**, а не десятки FFI-типов: контракт — это протокол `/v1`,
+//!   и он остаётся единственным источником правды. UI парсит JSON своим штатным средством.
+//! * ошибки типизированы (`FfiError`) и разделены на «нет сети» / «сервер ответил ошибкой» /
+//!   «неверная конфигурация» — клиенту нужно разное поведение (retry, показать текст, показать настройки).
+//! * асинхронность — `async`-методы uniffi; на Kotlin это `suspend`, на Swift — `async/await`.
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+
+/// Ошибка FFI-клиента.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum FfiError {
+    /// Сеть недоступна, таймаут, DNS — словом, «сервис не ответил».
+    #[error("сеть: {message}")]
+    Network {
+        /// Текст ошибки транспорта.
+        message: String,
+    },
+    /// Сервер ответил ошибкой протокола (problem+json или иначе).
+    #[error("сервер {status}: {detail}")]
+    Http {
+        /// HTTP-статус.
+        status: u16,
+        /// Код из problem+json или текст.
+        detail: String,
+    },
+    /// Неверная конфигурация клиента (пустой адрес, битый URL).
+    #[error("конфигурация: {message}")]
+    Config {
+        /// Что именно не так.
+        message: String,
+    },
+}
+
+impl FfiError {
+    /// Короткий машинный код для UI.
+    #[must_use]
+    pub fn code(&self) -> String {
+        match self {
+            Self::Network { .. } => "network".to_owned(),
+            Self::Http { status, .. } => format!("http_{status}"),
+            Self::Config { .. } => "config".to_owned(),
+        }
+    }
+}
+
+/// Клиент сервиса DSH для нативных приложений.
+#[derive(uniffi::Object, Debug)]
+pub struct DshClient {
+    base: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+fn normalize_base(base: &str) -> Result<String, FfiError> {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(FfiError::Config {
+            message: "пустой адрес сервиса".to_owned(),
+        });
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(FfiError::Config {
+            message: format!("адрес должен начинаться с http:// или https://: {trimmed}"),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+impl DshClient {
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, FfiError> {
+        let url = format!("{}{}", self.base, path);
+        let mut request = self
+            .http
+            .request(method, &url)
+            .header("authorization", format!("Bearer {}", self.token));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.map_err(|error| FfiError::Network {
+            message: error.to_string(),
+        })?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| FfiError::Network {
+            message: error.to_string(),
+        })?;
+        if !status.is_success() {
+            let detail = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("detail")
+                        .or_else(|| value.get("title"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| text.chars().take(300).collect());
+            return Err(FfiError::Http {
+                status: status.as_u16(),
+                detail,
+            });
+        }
+        if text.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|error| FfiError::Network {
+            message: format!("некорректный JSON ответа: {error}"),
+        })
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl DshClient {
+    /// Создать клиент: адрес сервиса и токен.
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Config`], если адрес пустой или не http(s); [`FfiError::Network`] при сборке HTTP-клиента.
+    #[uniffi::constructor]
+    pub fn new(base_url: String, token: String) -> Result<Arc<Self>, FfiError> {
+        let base = normalize_base(&base_url)?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|error| FfiError::Network {
+                message: error.to_string(),
+            })?;
+        Ok(Arc::new(Self { base, token, http }))
+    }
+
+    /// Здоровье сервиса (JSON).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Network`] или [`FfiError::Http`].
+    pub async fn health(&self) -> Result<String, FfiError> {
+        let value = self
+            .request(reqwest::Method::GET, "/v1/health", None)
+            .await?;
+        Ok(value.to_string())
+    }
+
+    /// Снимок «кто работает сейчас» (JSON): сессии по воркспейсам и счётчики.
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Network`] или [`FfiError::Http`].
+    pub async fn overview(&self) -> Result<String, FfiError> {
+        let value = self
+            .request(reqwest::Method::GET, "/v1/overview", None)
+            .await?;
+        Ok(value.to_string())
+    }
+
+    /// Доски (JSON).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Network`] или [`FfiError::Http`].
+    pub async fn boards(&self) -> Result<String, FfiError> {
+        let value = self
+            .request(reqwest::Method::GET, "/v1/boards", None)
+            .await?;
+        Ok(value.to_string())
+    }
+
+    /// Доска с карточками (JSON).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Network`] или [`FfiError::Http`].
+    pub async fn board(&self, board_id: String) -> Result<String, FfiError> {
+        let path = format!("/v1/boards/{board_id}");
+        let value = self.request(reqwest::Method::GET, &path, None).await?;
+        Ok(value.to_string())
+    }
+
+    /// Переместить карточку (JSON с обновлённой карточкой).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Network`] или [`FfiError::Http`] (например `kanban_rule` при нарушении правил).
+    pub async fn move_card(
+        &self,
+        card_id: String,
+        to: String,
+        actor: String,
+    ) -> Result<String, FfiError> {
+        let path = format!("/v1/cards/{card_id}/move");
+        let body = serde_json::json!({ "to": to, "actor": actor });
+        let value = self
+            .request(reqwest::Method::POST, &path, Some(body))
+            .await?;
+        Ok(value.to_string())
+    }
+
+    /// Взять следующую работу роли (JSON; `null`, если свободной нет).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Network`] или [`FfiError::Http`].
+    pub async fn claim(
+        &self,
+        board_id: String,
+        role: String,
+        owner: String,
+    ) -> Result<String, FfiError> {
+        let path = format!("/v1/boards/{board_id}/claim");
+        let body = serde_json::json!({ "role": role, "owner": owner });
+        let value = self
+            .request(reqwest::Method::POST, &path, Some(body))
+            .await?;
+        Ok(value.to_string())
+    }
+
+    /// Сессии (JSON).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Network`] или [`FfiError::Http`].
+    pub async fn sessions(&self) -> Result<String, FfiError> {
+        let value = self
+            .request(reqwest::Method::GET, "/v1/sessions", None)
+            .await?;
+        Ok(value.to_string())
+    }
+
+    /// Команды (JSON).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Network`] или [`FfiError::Http`].
+    pub async fn teams(&self) -> Result<String, FfiError> {
+        let value = self
+            .request(reqwest::Method::GET, "/v1/teams", None)
+            .await?;
+        Ok(value.to_string())
+    }
+
+    /// Статус команды (JSON): колонки, заявки, карточки.
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Network`] или [`FfiError::Http`].
+    pub async fn team_status(&self, team_id: String) -> Result<String, FfiError> {
+        let path = format!("/v1/teams/{team_id}/status");
+        let value = self.request(reqwest::Method::GET, &path, None).await?;
+        Ok(value.to_string())
+    }
+
+    /// Отправить сообщение по имени сессии (JSON).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Network`] или [`FfiError::Http`].
+    pub async fn send_message(
+        &self,
+        workspace_id: String,
+        from: String,
+        to: String,
+        body: String,
+    ) -> Result<String, FfiError> {
+        let payload = serde_json::json!({
+            "workspace_id": workspace_id,
+            "from": from,
+            "to": to,
+            "body": body,
+        });
+        let value = self
+            .request(reqwest::Method::POST, "/v1/messages", Some(payload))
+            .await?;
+        Ok(value.to_string())
+    }
+}
+
+uniffi::setup_scaffolding!();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    /// Мини-сервер, повторяющий контракт `/v1` для проверки FFI-клиента.
+    async fn start_stub(seen: Arc<Mutex<Vec<String>>>) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::extract::State;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+
+        type Ctx = (Arc<Mutex<Vec<String>>>, u16);
+
+        async fn record(
+            State((seen, port)): State<Ctx>,
+            method: &str,
+            path: &str,
+            auth: Option<String>,
+        ) {
+            let mut log = seen.lock().await;
+            log.push(format!(
+                "{} {} auth={}",
+                method,
+                path,
+                auth.unwrap_or_default()
+            ));
+            let _ = port;
+        }
+
+        let app = Router::new()
+            .route(
+                "/v1/health",
+                get(|State(ctx): State<Ctx>| async move {
+                    record(State(ctx.clone()), "GET", "/v1/health", None).await;
+                    Json(serde_json::json!({"status": "ok"}))
+                }),
+            )
+            .route(
+                "/v1/overview",
+                get(|State(ctx): State<Ctx>| async move {
+                    record(State(ctx.clone()), "GET", "/v1/overview", None).await;
+                    Json(serde_json::json!({"sessions_total": 1}))
+                }),
+            )
+            .route(
+                "/v1/cards/{id}/move",
+                post(|State(ctx): State<Ctx>, headers: axum::http::HeaderMap, body: String| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    record(State(ctx.clone()), "POST", "/v1/cards/c1/move", auth).await;
+                    let _ = body;
+                    Json(serde_json::json!({"card": {"id": "c1"}}))
+                }),
+            )
+            .with_state((seen, 0u16));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn client_calls_protocol_and_reports_errors() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (base, handle) = start_stub(seen.clone()).await;
+
+        let client = DshClient::new(base.clone(), "secret".to_owned()).expect("клиент");
+        let health = client.health().await.expect("health");
+        assert!(health.contains("\"ok\""), "{health}");
+
+        let overview = client.overview().await.expect("overview");
+        assert!(overview.contains("sessions_total"), "{overview}");
+
+        let moved = client
+            .move_card("c1".to_owned(), "ready".to_owned(), "ffi".to_owned())
+            .await
+            .expect("move");
+        assert!(moved.contains("\"c1\""), "{moved}");
+
+        // Авторизация уходит заголовком, а не в query.
+        let log = seen.lock().await.clone();
+        assert!(
+            log.iter()
+                .any(|line| line.contains("POST /v1/cards/c1/move auth=Bearer secret")),
+            "{log:?}"
+        );
+
+        // Ошибка сервера: 404 на неизвестном пути через board().
+        let error = client.board("nope".to_owned()).await.expect_err("404");
+        assert_eq!(error.code(), "http_404");
+
+        handle.abort();
+    }
+
+    #[test]
+    fn config_validation() {
+        let Err(error) = DshClient::new("localhost:7822".to_owned(), "t".to_owned()) else {
+            panic!("ожидалась ошибка схемы");
+        };
+        assert_eq!(error.code(), "config");
+        assert!(matches!(error, FfiError::Config { .. }));
+
+        let Err(error) = DshClient::new("   ".to_owned(), "t".to_owned()) else {
+            panic!("ожидалась ошибка пустого адреса");
+        };
+        assert_eq!(error.code(), "config");
+    }
+
+    #[test]
+    fn trailing_slash_is_trimmed() {
+        let base = normalize_base("http://127.0.0.1:7822/").expect("нормализация");
+        assert_eq!(base, "http://127.0.0.1:7822");
+    }
+}
