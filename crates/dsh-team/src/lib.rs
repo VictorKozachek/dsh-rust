@@ -166,6 +166,91 @@ pub struct Meeting {
     pub closed_at_ms: Option<i64>,
 }
 
+/// Состояние периода.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeriodState {
+    /// Запланирован, работа ещё не начата.
+    Planned,
+    /// Идёт.
+    Active,
+    /// Закрыт: снят план/факт.
+    Closed,
+}
+
+impl PeriodState {
+    /// Строковое значение.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Active => "active",
+            Self::Closed => "closed",
+        }
+    }
+
+    /// Разобрать из строки.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "active" => Self::Active,
+            "closed" => Self::Closed,
+            _ => Self::Planned,
+        }
+    }
+}
+
+/// Период работы команды (спринт).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Period {
+    /// Идентификатор.
+    pub id: String,
+    /// Команда.
+    pub team_id: String,
+    /// Цель периода (по желанию).
+    pub goal_id: Option<String>,
+    /// Название периода.
+    pub name: String,
+    /// Состояние.
+    pub state: PeriodState,
+    /// Начало, ms UNIX.
+    pub start_ms: i64,
+    /// Конец, ms UNIX.
+    pub end_ms: i64,
+    /// Карточки, отобранные в период.
+    pub cards: Vec<String>,
+    /// Время создания, ms UNIX.
+    pub created_at_ms: i64,
+}
+
+/// План/факт периода.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriodReport {
+    /// Период.
+    pub period: Period,
+    /// Запланировано карточек.
+    pub planned: usize,
+    /// Влито.
+    pub done: usize,
+    /// Ещё в работе (переносятся в следующий период).
+    pub carry_over: usize,
+    /// Заблокировано.
+    pub blocked: usize,
+    /// Карточки с состоянием.
+    pub items: Vec<PeriodItem>,
+}
+
+/// Карточка периода.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriodItem {
+    /// Карточка.
+    pub card_id: String,
+    /// Заголовок.
+    pub title: String,
+    /// Колонка.
+    pub column: String,
+}
+
 /// Заявка на работу.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -271,6 +356,23 @@ CREATE TABLE IF NOT EXISTS team_members (
     role TEXT NOT NULL,
     capacity INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (team_id, session_id)
+);
+
+CREATE TABLE IF NOT EXISTS periods (
+    id TEXT PRIMARY KEY,
+    team_id TEXT NOT NULL,
+    goal_id TEXT,
+    name TEXT NOT NULL,
+    state TEXT NOT NULL,
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS period_cards (
+    period_id TEXT NOT NULL,
+    card_id TEXT NOT NULL,
+    PRIMARY KEY (period_id, card_id)
 );
 
 CREATE TABLE IF NOT EXISTS meetings (
@@ -432,6 +534,242 @@ impl TeamStore {
         )?;
         self.load(&connection, team_id)?
             .ok_or_else(|| TeamError::NotFound(team_id.to_owned()))
+    }
+
+    /// Создать период (спринт) команды.
+    ///
+    /// # Errors
+    ///
+    /// [`TeamError::NotFound`], [`TeamError::Rule`] при пустом имени или неверном сроке.
+    pub fn create_period(
+        &self,
+        team_id: &str,
+        goal_id: Option<&str>,
+        name: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Period, TeamError> {
+        if name.trim().is_empty() {
+            return Err(TeamError::Rule("пустое имя периода".to_owned()));
+        }
+        if end_ms <= start_ms {
+            return Err(TeamError::Rule(
+                "конец периода должен быть позже начала".to_owned(),
+            ));
+        }
+        if self.get(team_id)?.is_none() {
+            return Err(TeamError::NotFound(team_id.to_owned()));
+        }
+        let period = Period {
+            id: format!("per-{}-{}", now_ms(), suffix()),
+            team_id: team_id.to_owned(),
+            goal_id: goal_id.map(str::to_owned),
+            name: name.to_owned(),
+            state: PeriodState::Planned,
+            start_ms,
+            end_ms,
+            cards: Vec::new(),
+            created_at_ms: now_ms(),
+        };
+        let connection = self.lock();
+        connection.execute(
+            "INSERT INTO periods (id, team_id, goal_id, name, state, start_ms, end_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 'planned', ?5, ?6, ?7)",
+            params![
+                period.id,
+                period.team_id,
+                period.goal_id,
+                period.name,
+                period.start_ms,
+                period.end_ms,
+                period.created_at_ms
+            ],
+        )?;
+        Ok(period)
+    }
+
+    /// Отобрать карточки бэклога в период: они переходят в `ready` и попадают в план периода.
+    ///
+    /// # Errors
+    ///
+    /// [`TeamError::NotFound`], [`TeamError::Rule`], [`TeamError::Kanban`] (зависимости, WIP).
+    pub fn plan_period(
+        &self,
+        kanban: &KanbanStore,
+        period_id: &str,
+        card_ids: &[String],
+    ) -> Result<Period, TeamError> {
+        let period = {
+            let connection = self.lock();
+            self.load_period(&connection, period_id)?
+                .ok_or_else(|| TeamError::NotFound(period_id.to_owned()))?
+        };
+        if period.state == PeriodState::Closed {
+            return Err(TeamError::Rule("период уже закрыт".to_owned()));
+        }
+        let team = self
+            .get(&period.team_id)?
+            .ok_or_else(|| TeamError::NotFound(period.team_id.clone()))?;
+
+        for card_id in card_ids {
+            let card = kanban
+                .get_card(card_id)?
+                .ok_or_else(|| TeamError::NotFound(card_id.clone()))?;
+            if card.board_id != team.board_id {
+                return Err(TeamError::Rule(format!(
+                    "карточка {card_id} не с доски команды"
+                )));
+            }
+            if card.column != Column::Backlog && card.column != Column::Ready {
+                return Err(TeamError::Rule(format!(
+                    "карточка {card_id} уже в работе ({})",
+                    card.column.as_str()
+                )));
+            }
+            if card.column == Column::Backlog {
+                kanban.move_card(card_id, Column::Ready, "period", None)?;
+            }
+            let connection = self.lock();
+            connection.execute(
+                "INSERT OR IGNORE INTO period_cards (period_id, card_id) VALUES (?1, ?2)",
+                params![period_id, card_id],
+            )?;
+            connection.execute(
+                "UPDATE periods SET state = 'active' WHERE id = ?1 AND state = 'planned'",
+                params![period_id],
+            )?;
+        }
+
+        let connection = self.lock();
+        self.load_period(&connection, period_id)?
+            .ok_or_else(|| TeamError::NotFound(period_id.to_owned()))
+    }
+
+    /// Закрыть период и снять план/факт.
+    ///
+    /// # Errors
+    ///
+    /// [`TeamError::NotFound`], [`TeamError::Rule`] если уже закрыт.
+    pub fn close_period(
+        &self,
+        kanban: &KanbanStore,
+        period_id: &str,
+    ) -> Result<PeriodReport, TeamError> {
+        let period = {
+            let connection = self.lock();
+            self.load_period(&connection, period_id)?
+                .ok_or_else(|| TeamError::NotFound(period_id.to_owned()))?
+        };
+        if period.state == PeriodState::Closed {
+            return Err(TeamError::Rule("период уже закрыт".to_owned()));
+        }
+
+        let mut items = Vec::new();
+        let (mut done, mut carry, mut blocked) = (0, 0, 0);
+        for card_id in &period.cards {
+            let Some(card) = kanban.get_card(card_id)? else {
+                continue;
+            };
+            match card.column {
+                Column::Done => done += 1,
+                Column::Blocked => blocked += 1,
+                _ => carry += 1,
+            }
+            items.push(PeriodItem {
+                card_id: card.id,
+                title: card.title,
+                column: card.column.as_str().to_owned(),
+            });
+        }
+
+        let connection = self.lock();
+        connection.execute(
+            "UPDATE periods SET state = 'closed' WHERE id = ?1",
+            params![period_id],
+        )?;
+        let closed = self
+            .load_period(&connection, period_id)?
+            .ok_or_else(|| TeamError::NotFound(period_id.to_owned()))?;
+        Ok(PeriodReport {
+            period: closed,
+            planned: items.len(),
+            done,
+            carry_over: carry,
+            blocked,
+            items,
+        })
+    }
+
+    /// Периоды команды.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn periods(&self, team_id: &str) -> Result<Vec<Period>, TeamError> {
+        let connection = self.lock();
+        let mut statement = connection
+            .prepare("SELECT id FROM periods WHERE team_id = ?1 ORDER BY created_at_ms DESC")?;
+        let ids = statement
+            .query_map(params![team_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut periods = Vec::new();
+        for id in ids {
+            if let Some(period) = self.load_period(&connection, &id)? {
+                periods.push(period);
+            }
+        }
+        Ok(periods)
+    }
+
+    /// Период по идентификатору.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn get_period(&self, id: &str) -> Result<Option<Period>, TeamError> {
+        let connection = self.lock();
+        self.load_period(&connection, id)
+    }
+
+    fn load_period(&self, connection: &Connection, id: &str) -> Result<Option<Period>, TeamError> {
+        let row = connection
+            .query_row(
+                "SELECT id, team_id, goal_id, name, state, start_ms, end_ms, created_at_ms
+                   FROM periods WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((id, team_id, goal_id, name, state, start, end, created)) = row else {
+            return Ok(None);
+        };
+        let mut statement =
+            connection.prepare("SELECT card_id FROM period_cards WHERE period_id = ?1")?;
+        let cards = statement
+            .query_map(params![id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(Period {
+            id,
+            team_id,
+            goal_id,
+            name,
+            state: PeriodState::parse(&state),
+            start_ms: start,
+            end_ms: end,
+            cards,
+            created_at_ms: created,
+        }))
     }
 
     /// Открыть встречу команды.
@@ -1137,5 +1475,137 @@ mod meeting_tests {
             .expect("2");
         assert_eq!(teams.meetings(&team.id, true).expect("список").len(), 2);
         assert!(teams.meetings(&team.id, true).expect("список")[0].open);
+    }
+}
+
+#[cfg(test)]
+mod period_tests {
+    use super::*;
+
+    fn setup() -> (TeamStore, KanbanStore, Team, String) {
+        let teams = TeamStore::open_in_memory().expect("команды");
+        let kanban = KanbanStore::open_in_memory().expect("канбан");
+        let board = kanban.create_board("ws-1", "команда", 3).expect("доска");
+        let team = teams
+            .create(NewTeam {
+                workspace_id: "ws-1".to_owned(),
+                name: "backend".to_owned(),
+                lead_session_id: "session-orch".to_owned(),
+                board_id: board.id.clone(),
+                wip_limit: 3,
+            })
+            .expect("команда");
+        (teams, kanban, team, board.id)
+    }
+
+    fn card(kanban: &KanbanStore, board_id: &str, title: &str) -> String {
+        kanban
+            .create_card(dsh_kanban::NewCard {
+                board_id: board_id.to_owned(),
+                title: title.to_owned(),
+                description: String::new(),
+                role: Some("worker".to_owned()),
+                priority: 0,
+                acceptance: vec!["готово".to_owned()],
+                depends: Vec::new(),
+                session_id: None,
+                branch: None,
+            })
+            .expect("карточка")
+            .id
+    }
+
+    #[test]
+    fn period_plan_moves_cards_to_ready() {
+        let (teams, kanban, team, board_id) = setup();
+        let first = card(&kanban, &board_id, "первая");
+        let second = card(&kanban, &board_id, "вторая");
+        let period = teams
+            .create_period(&team.id, Some("goal-1"), "спринт 1", 0, 1_000_000)
+            .expect("период");
+
+        let planned = teams
+            .plan_period(&kanban, &period.id, &[first.clone(), second.clone()])
+            .expect("план");
+        assert_eq!(planned.state, PeriodState::Active);
+        assert_eq!(planned.cards.len(), 2);
+        assert_eq!(
+            kanban
+                .get_card(&first)
+                .expect("чтение")
+                .expect("есть")
+                .column,
+            Column::Ready
+        );
+    }
+
+    #[test]
+    fn period_plan_rejects_foreign_or_busy_cards() {
+        let (teams, kanban, team, board_id) = setup();
+        let own = card(&kanban, &board_id, "своя");
+        kanban
+            .move_card(&own, Column::Ready, "lead", None)
+            .expect("ready");
+        kanban
+            .move_card(&own, Column::InProgress, "worker", None)
+            .expect("в работу");
+
+        let period = teams
+            .create_period(&team.id, None, "спринт", 0, 1_000_000)
+            .expect("период");
+        assert!(matches!(
+            teams.plan_period(&kanban, &period.id, std::slice::from_ref(&own)),
+            Err(TeamError::Rule(_))
+        ));
+
+        let other_board = kanban.create_board("ws-2", "чужая", 3).expect("доска");
+        let foreign = card(&kanban, &other_board.id, "чужая карточка");
+        assert!(matches!(
+            teams.plan_period(&kanban, &period.id, &[foreign]),
+            Err(TeamError::Rule(_))
+        ));
+    }
+
+    #[test]
+    fn closing_period_reports_plan_and_actual() {
+        let (teams, kanban, team, board_id) = setup();
+        let done_card = card(&kanban, &board_id, "готова");
+        let carry_card = card(&kanban, &board_id, "в работе");
+        let period = teams
+            .create_period(&team.id, None, "спринт", 0, 1_000_000)
+            .expect("период");
+        teams
+            .plan_period(
+                &kanban,
+                &period.id,
+                &[done_card.clone(), carry_card.clone()],
+            )
+            .expect("план");
+
+        // Одну доводим до merged, вторую оставляем в работе.
+        for to in [
+            Column::InProgress,
+            Column::Review,
+            Column::Testing,
+            Column::ReadyToMerge,
+        ] {
+            kanban
+                .move_card(&done_card, to, "worker", None)
+                .expect("шаг");
+        }
+        kanban.complete_acceptance(&done_card, 0).expect("критерий");
+        kanban
+            .move_card(&done_card, Column::Done, "lead", None)
+            .expect("merge");
+        kanban
+            .move_card(&carry_card, Column::InProgress, "worker", None)
+            .expect("в работу");
+
+        let report = teams.close_period(&kanban, &period.id).expect("закрытие");
+        assert_eq!(report.planned, 2);
+        assert_eq!(report.done, 1);
+        assert_eq!(report.carry_over, 1);
+        assert_eq!(report.period.state, PeriodState::Closed);
+        assert!(teams.close_period(&kanban, &period.id).is_err());
     }
 }
