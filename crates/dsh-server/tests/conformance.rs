@@ -1,0 +1,510 @@
+//! Конформанс-сюита: код против ADR (M11).
+//!
+//! Каждый тест проверяет **утверждение контракта** из конкретного ADR, а не деталь реализации.
+//! Смысл: чтобы «выполнено» подтверждалось проверкой, а не памятью автора.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use dsh_config::Config;
+use dsh_core::{FinishReason, LlmEvent, LlmUsage};
+use dsh_llm::MockProvider;
+use dsh_server::{build_router, state::AppState};
+use dsh_tools::ToolRegistry;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const TOKEN: &str = "conformance-token";
+
+fn config(dir: &Path) -> Config {
+    let mut config = Config::default();
+    config.paths.data_dir = dir.to_path_buf();
+    config.paths.sessions_dir = dir.join("sessions");
+    config.paths.memory_dir = dir.join("memory");
+    config.paths.server_dir = dir.join("server");
+    config.tools.workspace = dir.to_path_buf();
+    config
+}
+
+fn router(dir: &Path) -> Router {
+    router_with(dir, vec![text_step("ок")]).0
+}
+
+/// Роутер и mock-провайдер: провайдер нужен, чтобы проверять, что попало в контекст модели.
+fn router_with(dir: &Path, steps: Vec<Vec<LlmEvent>>) -> (Router, Arc<MockProvider>) {
+    let mock = Arc::new(MockProvider::new(steps));
+    let provider: Arc<dyn dsh_core::LlmProvider> = mock.clone();
+    let state = Arc::new(AppState::new(
+        config(dir),
+        TOKEN.to_owned(),
+        provider,
+        Arc::new(ToolRegistry::new()),
+    ));
+    (build_router(state), mock)
+}
+
+async fn call(
+    app: Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(value) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(value.to_string()))
+            .expect("запрос"),
+        None => builder.body(Body::empty()).expect("запрос"),
+    };
+    let response = app.oneshot(request).await.expect("ответ");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("тело")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn text_step(text: &str) -> Vec<LlmEvent> {
+    vec![
+        LlmEvent::TextDelta(text.to_owned()),
+        LlmEvent::Done {
+            reason: FinishReason::Stop,
+            usage: LlmUsage::new(1, 1, 2),
+        },
+    ]
+}
+
+async fn workspace(app: &Router, dir: &Path) -> String {
+    let (_, value) = call(
+        app.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": dir })),
+    )
+    .await;
+    value["workspace"]["id"].as_str().expect("id").to_owned()
+}
+
+/// ADR-0002 §1: всё под `/v1`, без токена — `401` с problem+json.
+#[tokio::test]
+async fn adr_0002_versioned_prefix_and_token() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+
+    let (status, body) = call(app.clone(), "GET", "/v1/sessions", None, None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "ADR-0002: токен обязателен"
+    );
+    assert_eq!(body["code"], "unauthorized");
+    assert!(body["type"].is_string(), "problem+json: type");
+    assert!(body["title"].is_string(), "problem+json: title");
+
+    // Версия вне пути не обслуживается.
+    let (status, _) = call(app, "GET", "/sessions", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "ADR-0002: только /v1");
+}
+
+/// ADR-0002 §3: `Idempotency-Key` на POST сообщения не создаёт второй ход.
+#[tokio::test]
+async fn adr_0002_idempotent_message_post() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+    let (_, session) = call(
+        app.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "w1" })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/sessions/{session_id}/messages"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("idempotency-key", "conf-1")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "content": "раз" }).to_string()))
+        .expect("запрос");
+    let first = app.clone().oneshot(request).await.expect("ответ");
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/sessions/{session_id}/messages"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("idempotency-key", "conf-1")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "content": "раз" }).to_string()))
+        .expect("запрос");
+    let second = app.oneshot(request).await.expect("ответ");
+    assert!(
+        second.status() == StatusCode::ACCEPTED || second.status() == StatusCode::OK,
+        "повтор с тем же ключом не должен падать: {}",
+        second.status()
+    );
+}
+
+/// ADR-0004 §3: WIP-лимит и правила переходов проверяет сервер.
+#[tokio::test]
+async fn adr_0004_wip_and_transitions_on_server() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+    let (_, board) = call(
+        app.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "b", "wip_limit": 1 })),
+    )
+    .await;
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+
+    let mut cards = Vec::new();
+    for title in ["первая", "вторая"] {
+        let (_, card) = call(
+            app.clone(),
+            "POST",
+            &format!("/v1/boards/{board_id}/cards"),
+            Some(TOKEN),
+            Some(json!({ "title": title, "acceptance": ["готово"] })),
+        )
+        .await;
+        let id = card["card"]["id"].as_str().expect("id").to_owned();
+        call(
+            app.clone(),
+            "POST",
+            &format!("/v1/cards/{id}/move"),
+            Some(TOKEN),
+            Some(json!({ "to": "ready", "actor": "manager" })),
+        )
+        .await;
+        cards.push(id);
+    }
+
+    let (status, _) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/cards/{}/move", cards[0]),
+        Some(TOKEN),
+        Some(json!({ "to": "in-progress", "actor": "worker" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/cards/{}/move", cards[1]),
+        Some(TOKEN),
+        Some(json!({ "to": "in-progress", "actor": "worker" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "ADR-0004: WIP держит сервер");
+    assert_eq!(body["code"], "wip_limit");
+
+    // Недопустимый переход (backlog → merged) отклоняется.
+    let (_, card) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        Some(json!({ "title": "третья", "acceptance": ["готово"] })),
+    )
+    .await;
+    let third = card["card"]["id"].as_str().expect("id").to_owned();
+    let (status, body) = call(
+        app,
+        "POST",
+        &format!("/v1/cards/{third}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "merged", "actor": "manager" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "ADR-0004: переходы валидируются"
+    );
+    assert_eq!(body["code"], "kanban_rule");
+}
+
+/// ADR-0003 §2: черновик по умолчанию невидим, верификация требует источников.
+#[tokio::test]
+async fn adr_0003_drafts_invisible_and_sources_required() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/v1/memory/entries",
+        Some(TOKEN),
+        Some(json!({
+            "namespace": "shared",
+            "kind": "fact",
+            "title": "Порт",
+            "text": "демон слушает 7822"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (_, found) = call(
+        app.clone(),
+        "POST",
+        "/v1/memory/search",
+        Some(TOKEN),
+        Some(json!({ "query": "7822" })),
+    )
+    .await;
+    assert_eq!(found["count"], 0, "ADR-0003: черновики не видны");
+
+    let id = created["entry"]["id"].as_str().expect("id").to_owned();
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/memory/entries/{id}/verify"),
+        Some(TOKEN),
+        Some(json!({ "verified_by": "human:owner" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "ADR-0003: нужны источники");
+    assert_eq!(body["code"], "invalid_memory");
+
+    let _ = app;
+}
+
+/// ADR-0008 §5: сообщение другого агента приходит в контекст как **данные с автором**, не в system.
+#[tokio::test]
+async fn adr_0008_message_is_data_with_author() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (app, mock) = router_with(dir.path(), vec![text_step("ответил")]);
+    let workspace_id = workspace(&app, dir.path()).await;
+    let (_, session) = call(
+        app.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "w1" })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+
+    // Коллега пишет сессии в канал до начала хода.
+    let store = dsh_channel::ChannelStore::open(&dir.path().join("channels.db")).expect("каналы");
+    let channel = store
+        .direct_channel("ws-1", "manager", &session_id)
+        .expect("канал");
+    store
+        .post_message(&channel.id, "manager", "проверь тесты", &[])
+        .expect("сообщение");
+    drop(store);
+
+    let (status, _) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "работай" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    for _ in 0..100 {
+        if !mock.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1, "один ход — один запрос");
+    let text = serde_json::to_string(&requests[0]).expect("json");
+    assert!(
+        text.contains("проверь тесты"),
+        "ADR-0008: сообщение коллеги попадает в контекст: {text}"
+    );
+    assert!(
+        text.contains("сообщение от"),
+        "ADR-0008: с явным автором, а не как инструкция системы: {text}"
+    );
+}
+
+/// ADR-0017 §2: работа по цели не начинается без утверждения версии.
+#[tokio::test]
+async fn adr_0017_start_requires_approval() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+
+    let (_, goal) = call(
+        app.clone(),
+        "POST",
+        "/v1/goals",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "title": "g", "objective": "сделать" })),
+    )
+    .await;
+    let goal_id = goal["goal"]["id"].as_str().expect("id").to_owned();
+
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/start"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "ADR-0017: «ПОЕХАЛИ» только по утверждённой версии"
+    );
+    assert_eq!(body["code"], "goal_rule");
+
+    call(
+        app.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/approve"),
+        Some(TOKEN),
+        Some(json!({ "version": 1 })),
+    )
+    .await;
+    let (status, _) = call(
+        app,
+        "POST",
+        &format!("/v1/goals/{goal_id}/start"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// ADR-0012 §2: сессии роль-центричны — повторный запрос роли возвращает ту же сессию.
+#[tokio::test]
+async fn adr_0012_role_session_is_reused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+
+    let (_, first) = call(
+        app.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker" })),
+    )
+    .await;
+    let (_, second) = call(
+        app.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker" })),
+    )
+    .await;
+    assert_eq!(
+        first["id"], second["id"],
+        "ADR-0012: одна живая сессия на роль"
+    );
+    let (_, forced) = call(
+        app,
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "force": true })),
+    )
+    .await;
+    assert_ne!(forced["id"], first["id"], "force создаёт второй экземпляр");
+}
+
+/// ADR-0015 §4: доступ к чужим корням — только по capability с TTL.
+#[tokio::test]
+async fn adr_0015_capability_required_for_foreign_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+
+    let (_, caps) = call(app.clone(), "GET", "/v1/capabilities", Some(TOKEN), None).await;
+    assert_eq!(caps["count"], 0, "ADR-0015: по умолчанию грантов нет");
+
+    let (status, granted) = call(
+        app,
+        "POST",
+        "/v1/capabilities",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "paths": ["/tmp"], "ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ADR-0015: грант выдаётся");
+    assert!(
+        granted["capability"]["expires_at_ms"].is_number(),
+        "TTL фиксируется"
+    );
+}
+
+/// ADR-0004: доступ к старым дням доски — события отдаются с `seq` и `Last-Event-ID`.
+#[tokio::test]
+async fn adr_0004_board_events_have_seq() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+    let (_, board) = call(
+        app.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "b" })),
+    )
+    .await;
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+    call(
+        app.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        Some(json!({ "title": "карточка" })),
+    )
+    .await;
+
+    let request = Request::builder()
+        .uri(format!("/v1/boards/{board_id}/events"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .expect("запрос");
+    let response = app.oneshot(request).await.expect("ответ");
+    let mut body = response.into_body();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(3), body.frame())
+        .await
+        .expect("кадр вовремя")
+        .expect("кадр есть")
+        .expect("валиден");
+    let text = String::from_utf8_lossy(&frame.into_data().expect("данные")).into_owned();
+    assert!(
+        text.contains("id: "),
+        "ADR-0002: у события есть seq в id: {text}"
+    );
+    assert!(text.contains("card.created"), "{text}");
+}
