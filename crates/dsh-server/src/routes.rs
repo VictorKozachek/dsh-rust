@@ -3738,3 +3738,101 @@ pub async fn team_report(
         "open_meetings": open_meetings,
     })))
 }
+
+/// Запрос создания периода.
+#[derive(Debug, Deserialize)]
+pub struct CreatePeriodRequest {
+    /// Название.
+    pub name: String,
+    /// Цель периода.
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    /// Сколько дней длится период (по умолчанию 14).
+    #[serde(default)]
+    pub days: Option<u64>,
+}
+
+/// `POST /v1/teams/{id}/periods` — создать период (спринт) команды.
+pub async fn create_period(
+    State(state): State<Arc<AppState>>,
+    Path(team_id): Path<String>,
+    Json(request): Json<CreatePeriodRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let now = now_ms();
+    let end = now + (request.days.unwrap_or(14) as i64) * 24 * 3600 * 1000;
+    let teams = state.teams.clone();
+    let goal = request.goal_id.clone();
+    let period = tokio::task::spawn_blocking(move || {
+        teams.create_period(&team_id, goal.as_deref(), &request.name, now, end)
+    })
+    .await
+    .map_err(|error| internal(format!("период упал: {error}")))?
+    .map_err(team_error)?;
+    Ok((StatusCode::CREATED, Json(json!({ "period": period }))))
+}
+
+/// `GET /v1/teams/{id}/periods` — периоды команды.
+pub async fn list_periods(
+    State(state): State<Arc<AppState>>,
+    Path(team_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let periods = tokio::task::spawn_blocking(move || teams.periods(&team_id))
+        .await
+        .map_err(|error| internal(format!("периоды упали: {error}")))?
+        .map_err(team_error)?;
+    Ok(Json(json!({ "periods": periods, "count": periods.len() })))
+}
+
+/// `GET /v1/periods/{id}` — период.
+pub async fn get_period(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let look_id = id.clone();
+    let period = tokio::task::spawn_blocking(move || teams.get_period(&look_id))
+        .await
+        .map_err(|error| internal(format!("период упал: {error}")))?
+        .map_err(team_error)?
+        .ok_or_else(|| ApiError::not_found(format!("период `{id}` не найден")))?;
+    Ok(Json(json!({ "period": period })))
+}
+
+/// Запрос отбора карточек в период.
+#[derive(Debug, Deserialize)]
+pub struct PlanPeriodRequest {
+    /// Карточки бэклога, которые берём в период.
+    pub cards: Vec<String>,
+}
+
+/// `POST /v1/periods/{id}/plan` — отобрать карточки бэклога в период (они переходят в `ready`).
+pub async fn plan_period(
+    State(state): State<Arc<AppState>>,
+    Path(period_id): Path<String>,
+    Json(request): Json<PlanPeriodRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let kanban = state.kanban.clone();
+    let cards = request.cards.clone();
+    let period =
+        tokio::task::spawn_blocking(move || teams.plan_period(&kanban, &period_id, &cards))
+            .await
+            .map_err(|error| internal(format!("план периода упал: {error}")))?
+            .map_err(team_error)?;
+    Ok(Json(json!({ "period": period })))
+}
+
+/// `POST /v1/periods/{id}/close` — закрыть период: план/факт, что переносится.
+pub async fn close_period(
+    State(state): State<Arc<AppState>>,
+    Path(period_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let kanban = state.kanban.clone();
+    let report = tokio::task::spawn_blocking(move || teams.close_period(&kanban, &period_id))
+        .await
+        .map_err(|error| internal(format!("закрытие периода упало: {error}")))?
+        .map_err(team_error)?;
+    Ok(Json(json!(report)))
+}

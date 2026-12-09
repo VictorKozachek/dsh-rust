@@ -179,6 +179,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/meetings/{id}/close", post(routes::close_meeting))
         .route(
+            "/v1/teams/{id}/periods",
+            get(routes::list_periods).post(routes::create_period),
+        )
+        .route("/v1/periods/{id}", get(routes::get_period))
+        .route("/v1/periods/{id}/plan", post(routes::plan_period))
+        .route("/v1/periods/{id}/close", post(routes::close_period))
+        .route(
             "/v1/goals",
             get(routes::list_goals).post(routes::create_goal),
         )

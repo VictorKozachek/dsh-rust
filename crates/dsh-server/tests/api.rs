@@ -3912,3 +3912,128 @@ async fn team_report_summarises_work() {
     assert!(summary.contains("в работе 1"), "{summary}");
     assert_eq!(report["cards_total"], 2);
 }
+
+/// Период: отбор карточек бэклога в работу и «план/факт» по закрытию.
+#[tokio::test]
+async fn period_plan_and_close() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "orchestrator", "name": "orch-1" })),
+    )
+    .await;
+    let (_, team) = call(
+        router.clone(),
+        "POST",
+        "/v1/teams",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "backend" })),
+    )
+    .await;
+    let team_id = team["team"]["id"].as_str().expect("id").to_owned();
+    let board_id = team["team"]["board_id"].as_str().expect("board").to_owned();
+
+    let mut cards = Vec::new();
+    for title in ["первая", "вторая"] {
+        let (_, card) = call(
+            router.clone(),
+            "POST",
+            &format!("/v1/boards/{board_id}/cards"),
+            Some(TOKEN),
+            Some(json!({ "title": title, "role": "worker", "acceptance": ["готово"] })),
+        )
+        .await;
+        cards.push(card["card"]["id"].as_str().expect("id").to_owned());
+    }
+
+    let (status, period) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/teams/{team_id}/periods"),
+        Some(TOKEN),
+        Some(json!({ "name": "спринт 1", "days": 7 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{period}");
+    let period_id = period["period"]["id"].as_str().expect("id").to_owned();
+    assert_eq!(period["period"]["state"], "planned");
+
+    // Отбор карточек: бэклог → ready, период становится активным.
+    let (status, planned) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/periods/{period_id}/plan"),
+        Some(TOKEN),
+        Some(json!({ "cards": cards })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{planned}");
+    assert_eq!(planned["period"]["state"], "active");
+    assert_eq!(
+        planned["period"]["cards"]
+            .as_array()
+            .expect("карточки")
+            .len(),
+        2
+    );
+
+    let (_, board) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let ready = board["cards"]
+        .as_array()
+        .expect("карточки")
+        .iter()
+        .filter(|card| card["column"] == "ready")
+        .count();
+    assert_eq!(ready, 2, "карточки периода в очереди");
+
+    // Закрытие периода: план/факт.
+    let (status, report) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/periods/{period_id}/close"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["planned"], 2);
+    assert_eq!(report["done"], 0);
+    assert_eq!(report["carry_over"], 2);
+    assert_eq!(report["period"]["state"], "closed");
+
+    let (_, list) = call(
+        router,
+        "GET",
+        &format!("/v1/teams/{team_id}/periods"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(list["count"], 1);
+}
