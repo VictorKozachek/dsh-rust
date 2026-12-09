@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dsh_channel::ChannelStore;
@@ -234,6 +235,76 @@ fn random_id() -> u64 {
     COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Автопилот: идёт ли цикл, как часто и что было в последнем проходе.
+#[derive(Debug, Default)]
+pub struct Autopilot {
+    enabled: AtomicBool,
+    interval_secs: AtomicU64,
+    last_run_ms: AtomicI64,
+    last_report: std::sync::Mutex<Option<serde_json::Value>>,
+}
+
+impl Autopilot {
+    /// Автопилот выключен по умолчанию: включается только явной командой человека.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            interval_secs: AtomicU64::new(60),
+            last_run_ms: AtomicI64::new(0),
+            last_report: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Включён ли цикл.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Включить/выключить цикл.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Интервал проходов, секунды.
+    #[must_use]
+    pub fn interval_secs(&self) -> u64 {
+        self.interval_secs.load(Ordering::Relaxed).max(5)
+    }
+
+    /// Задать интервал.
+    pub fn set_interval_secs(&self, secs: u64) {
+        self.interval_secs.store(secs.max(5), Ordering::Relaxed);
+    }
+
+    /// Пора ли делать проход.
+    #[must_use]
+    pub fn due(&self, now_ms: i64) -> bool {
+        self.enabled()
+            && now_ms - self.last_run_ms.load(Ordering::Relaxed)
+                >= self.interval_secs() as i64 * 1000
+    }
+
+    /// Отметить проход и сохранить отчёт.
+    pub fn record(&self, now_ms: i64, report: serde_json::Value) {
+        self.last_run_ms.store(now_ms, Ordering::Relaxed);
+        *self
+            .last_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+    }
+
+    /// Последний отчёт.
+    #[must_use]
+    pub fn last_report(&self) -> Option<serde_json::Value> {
+        self.last_report
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// Общее состояние демона.
 pub struct AppState {
     /// Конфигурация.
@@ -272,6 +343,8 @@ pub struct AppState {
     pub sre: Arc<Sre>,
     /// Цели с версиями и планом.
     pub goals: Arc<GoalStore>,
+    /// Автопилот: цикл выдачи и сбора по таймеру.
+    pub autopilot: Arc<Autopilot>,
     /// Корни для автосинхронизации досок (`DSH_PROJECTS_ROOT` или `$HOME/projects`).
     pub sync_roots: Vec<PathBuf>,
 }
@@ -313,6 +386,7 @@ impl AppState {
             memory,
             capabilities: Capabilities::default(),
             sre: Arc::new(Sre::new(dsh_sre::Thresholds::default())),
+            autopilot: Arc::new(Autopilot::new()),
             sync_roots: Self::default_sync_roots(),
             goals: Arc::new(
                 GoalStore::open(&data_dir.join("goals.db")).unwrap_or_else(|error| {

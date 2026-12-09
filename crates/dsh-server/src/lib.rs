@@ -27,6 +27,7 @@
 pub mod auth;
 pub mod board_ui;
 pub mod kanban_sync;
+pub mod pipeline;
 pub mod routes;
 pub mod runner;
 pub mod state;
@@ -108,6 +109,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/boards/{id}/import", post(routes::import_cards))
         .route("/v1/boards/{id}/advance", post(routes::advance_board))
         .route("/v1/boards/{id}/collect", post(routes::collect_board))
+        .route(
+            "/v1/autopilot",
+            get(routes::autopilot_status).post(routes::autopilot_control),
+        )
         .route("/v1/sync", post(routes::sync_now))
         .route(
             "/v1/boards/{id}/maintenance",
@@ -154,6 +159,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(routes::materialize_plan),
         )
         .route("/v1/goals/{id}/plan/sync", post(routes::sync_goal_plan))
+        .route("/v1/goals/{id}/stop", post(routes::stop_goal))
+        .route("/v1/goals/{id}/resume", post(routes::resume_goal))
         .route(
             "/v1/goals/{id}/plan/{position}/complete",
             post(routes::complete_goal_step),
@@ -277,6 +284,34 @@ pub async fn serve_with(config: Config, token: String, addr: SocketAddr) -> anyh
         && expired > 0
     {
         eprintln!("dsh-server: память: помечено устаревшими {expired} записей по TTL");
+    }
+
+    // Автопилот: раз в 5 секунд проверяем, не пора ли сделать проход (интервал задаёт человек).
+    {
+        let auto_state = state.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|value| value.as_millis() as i64)
+                    .unwrap_or_default();
+                if !auto_state.autopilot.due(now) {
+                    continue;
+                }
+                match pipeline::run_pass(&auto_state, "worker").await {
+                    Ok(report) => {
+                        eprintln!("dsh-server: автопилот: проход по доскам выполнен");
+                        auto_state.autopilot.record(now, report);
+                    }
+                    Err(error) => {
+                        eprintln!("dsh-server: автопилот: проход не удался: {error:?}");
+                    }
+                }
+            }
+        });
     }
 
     // Автосинхронизация досок: находим проекты с `.kanban`, заводим доски и подтягиваем карточки.

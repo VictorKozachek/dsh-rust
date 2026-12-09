@@ -2807,3 +2807,175 @@ async fn goal_progress_follows_cards() {
     assert_eq!(synced["progress"]["percent"], 100);
     assert_eq!(synced["progress"]["steps"][0]["column"], "merged");
 }
+
+/// Автопилот: включение, ручной проход, стоп-кран цели и снятие стоп-крана.
+#[tokio::test]
+async fn autopilot_pass_and_goal_stop_crank() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).expect("каталог");
+    let mut config = test_config(dir.path());
+    config.tools.workspace = workspace.clone();
+    let state = Arc::new(AppState::new(
+        config,
+        TOKEN.to_owned(),
+        Arc::new(MockProvider::new(vec![text_step("сделано")])),
+        Arc::new(ToolRegistry::new()),
+    ));
+    let router = build_router(state);
+
+    let (_, ws) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": workspace })),
+    )
+    .await;
+    let workspace_id = ws["workspace"]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "worker-1" })),
+    )
+    .await;
+    let (_, board) = call(
+        router.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "проект" })),
+    )
+    .await;
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+
+    // Цель + план + карточка.
+    let (_, goal) = call(
+        router.clone(),
+        "POST",
+        "/v1/goals",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "title": "FSD", "objective": "цель" })),
+    )
+    .await;
+    let goal_id = goal["goal"]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/approve"),
+        Some(TOKEN),
+        Some(json!({ "version": 1 })),
+    )
+    .await;
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/start"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/plan"),
+        Some(TOKEN),
+        Some(json!({ "steps": [{ "title": "шаг", "role": "worker" }] })),
+    )
+    .await;
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/plan/materialize"),
+        Some(TOKEN),
+        Some(json!({ "board_id": board_id })),
+    )
+    .await;
+    let (_, cards) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let card_id = cards["cards"][0]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{card_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "ready", "actor": "manager" })),
+    )
+    .await;
+
+    // Автопилот: включаем и делаем проход — карточка уходит в работу.
+    let (status, autopilot) = call(
+        router.clone(),
+        "POST",
+        "/v1/autopilot",
+        Some(TOKEN),
+        Some(json!({ "enabled": true, "interval_secs": 30, "run_now": true, "role": "worker" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{autopilot}");
+    assert_eq!(autopilot["enabled"], true);
+    let (_, card) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/cards/{card_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(card["card"]["column"], "in-progress", "{card}");
+
+    let (_, status_json) = call(router.clone(), "GET", "/v1/autopilot", Some(TOKEN), None).await;
+    assert_eq!(status_json["interval_secs"], 30);
+    assert!(status_json["last_report"].is_object());
+
+    // Стоп-кран: карточка блокируется, цель на паузе.
+    let (status, stopped) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/stop"),
+        Some(TOKEN),
+        Some(json!({ "reason": "решили пересмотреть цель" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert_eq!(stopped["goal"]["status"], "paused");
+    assert_eq!(stopped["blocked"].as_array().expect("карточки").len(), 1);
+    let (_, card) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/cards/{card_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(card["card"]["column"], "blocked", "{card}");
+
+    // Снятие стоп-крана: карточка возвращается в очередь, цель снова идёт.
+    let (status, resumed) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/resume"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["goal"]["status"], "started");
+    let (_, card) = call(
+        router,
+        "GET",
+        &format!("/v1/cards/{card_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(card["card"]["column"], "ready", "{card}");
+}
