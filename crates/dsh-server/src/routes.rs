@@ -3488,3 +3488,253 @@ pub async fn live_page(
     }
     response
 }
+
+/// Запрос открытия встречи.
+#[derive(Debug, Deserialize)]
+pub struct OpenMeetingRequest {
+    /// Вид: daily | review | planning | retro.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Повестка.
+    #[serde(default)]
+    pub agenda: Vec<String>,
+    /// Участники (сессии).
+    #[serde(default)]
+    pub participants: Vec<String>,
+}
+
+/// `POST /v1/teams/{id}/meetings` — открыть встречу команды.
+pub async fn open_meeting(
+    State(state): State<Arc<AppState>>,
+    Path(team_id): Path<String>,
+    Json(request): Json<OpenMeetingRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let teams = state.teams.clone();
+    let kind = dsh_team::MeetingKind::parse(request.kind.as_deref().unwrap_or("daily"));
+    let agenda = request.agenda.clone();
+    let participants = request.participants.clone();
+    let meeting = tokio::task::spawn_blocking(move || {
+        teams.open_meeting(&team_id, kind, &agenda, &participants)
+    })
+    .await
+    .map_err(|error| internal(format!("встреча упала: {error}")))?
+    .map_err(team_error)?;
+    Ok((StatusCode::CREATED, Json(json!({ "meeting": meeting }))))
+}
+
+/// `GET /v1/teams/{id}/meetings` — встречи команды.
+pub async fn list_meetings(
+    State(state): State<Arc<AppState>>,
+    Path(team_id): Path<String>,
+    Query(query): Query<TeamRequestsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let open_only = query.open_only.unwrap_or(false);
+    let meetings = tokio::task::spawn_blocking(move || teams.meetings(&team_id, open_only))
+        .await
+        .map_err(|error| internal(format!("список встреч упал: {error}")))?
+        .map_err(team_error)?;
+    Ok(Json(
+        json!({ "meetings": meetings, "count": meetings.len() }),
+    ))
+}
+
+/// Запрос закрытия встречи.
+#[derive(Debug, Deserialize)]
+pub struct CloseMeetingRequest {
+    /// Решения.
+    #[serde(default)]
+    pub decisions: Vec<DecisionRequest>,
+    /// Минутки.
+    #[serde(default)]
+    pub minutes: String,
+    /// Причина, если решений нет.
+    #[serde(default)]
+    pub no_decisions_reason: Option<String>,
+}
+
+/// Решение в запросе.
+#[derive(Debug, Deserialize)]
+pub struct DecisionRequest {
+    /// Вид: decision | blocker_resolution | goal_change | card_create.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// Текст.
+    pub text: String,
+    /// Ссылка (карточка, цель).
+    #[serde(default)]
+    pub reference: Option<String>,
+}
+
+/// `POST /v1/meetings/{id}/close` — закрыть встречу с решениями.
+///
+/// Решение вида `card_create` создаёт карточку на доске команды — решения встречи не теряются.
+pub async fn close_meeting(
+    State(state): State<Arc<AppState>>,
+    Path(meeting_id): Path<String>,
+    Json(request): Json<CloseMeetingRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let teams = state.teams.clone();
+    let id = meeting_id.clone();
+    let meeting = tokio::task::spawn_blocking(move || teams.get_meeting(&id))
+        .await
+        .map_err(|error| internal(format!("встреча упала: {error}")))?
+        .map_err(team_error)?
+        .ok_or_else(|| ApiError::not_found(format!("встреча `{meeting_id}` не найдена")))?;
+
+    let mut decisions: Vec<dsh_team::MeetingDecision> = request
+        .decisions
+        .iter()
+        .map(|decision| dsh_team::MeetingDecision {
+            kind: decision
+                .kind
+                .clone()
+                .unwrap_or_else(|| "decision".to_owned()),
+            text: decision.text.clone(),
+            reference: decision.reference.clone(),
+        })
+        .collect();
+
+    // Решения «создать карточку» материализуются до закрытия встречи.
+    let board_id = {
+        let teams = state.teams.clone();
+        let team_id = meeting.team_id.clone();
+        let team = tokio::task::spawn_blocking(move || teams.get(&team_id))
+            .await
+            .map_err(|error| internal(format!("команда упала: {error}")))?
+            .map_err(team_error)?
+            .ok_or_else(|| ApiError::not_found("команда встречи не найдена"))?;
+        team.board_id
+    };
+    for decision in &mut decisions {
+        if decision.kind != "card_create" {
+            continue;
+        }
+        let kanban = state.kanban.clone();
+        let board_id = board_id.clone();
+        let title = decision.text.clone();
+        let card = tokio::task::spawn_blocking(move || {
+            kanban.create_card(dsh_kanban::NewCard {
+                board_id,
+                title,
+                description: "Создано решением встречи".to_owned(),
+                role: None,
+                priority: 0,
+                acceptance: vec!["сделано и проверено".to_owned()],
+                depends: Vec::new(),
+                session_id: None,
+                branch: None,
+            })
+        })
+        .await
+        .map_err(|error| internal(format!("карточка встречи упала: {error}")))?
+        .map_err(kanban_error)?;
+        decision.reference = Some(card.id);
+    }
+
+    let teams = state.teams.clone();
+    let minutes = request.minutes.clone();
+    let reason = request.no_decisions_reason.clone();
+    let closed = tokio::task::spawn_blocking(move || {
+        teams.close_meeting(&meeting_id, &decisions, &minutes, reason.as_deref())
+    })
+    .await
+    .map_err(|error| internal(format!("закрытие встречи упало: {error}")))?
+    .map_err(team_error)?;
+    Ok(Json(json!({ "meeting": closed })))
+}
+
+/// `POST /v1/teams/{id}/report` — отчёт команды наверх: доска, заявки, блокеры, встречи.
+///
+/// Детерминированная часть собирается из данных (без модели): карточки по колонкам, открытые
+/// и просроченные заявки, заблокированные карточки, последняя встреча. Модель может дополнить
+/// текст, но факты не выдумываются.
+pub async fn team_report(
+    State(state): State<Arc<AppState>>,
+    Path(team_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let id = team_id.clone();
+    let teams = state.teams.clone();
+    let team = tokio::task::spawn_blocking(move || teams.get(&id))
+        .await
+        .map_err(|error| internal(format!("команда упала: {error}")))?
+        .map_err(team_error)?
+        .ok_or_else(|| ApiError::not_found(format!("команда `{team_id}` не найдена")))?;
+
+    let kanban = state.kanban.clone();
+    let board_id = team.board_id.clone();
+    let cards = tokio::task::spawn_blocking(move || kanban.list_cards(&board_id, None))
+        .await
+        .map_err(|error| internal(format!("карточки упали: {error}")))?
+        .map_err(kanban_error)?;
+
+    let mut columns = serde_json::Map::new();
+    for column in [
+        "backlog",
+        "ready",
+        "in-progress",
+        "in-review",
+        "testing",
+        "ready-to-merge",
+        "merged",
+        "blocked",
+    ] {
+        let count = cards
+            .iter()
+            .filter(|card| card.column.as_str() == column)
+            .count();
+        columns.insert(column.to_owned(), json!(count));
+    }
+
+    let blocked: Vec<Value> = cards
+        .iter()
+        .filter(|card| card.column.as_str() == "blocked")
+        .map(|card| {
+            json!({
+                "id": card.id,
+                "title": card.title,
+                "reason": card.blocked_reason,
+            })
+        })
+        .collect();
+
+    let teams = state.teams.clone();
+    let id = team_id.clone();
+    let open_requests = tokio::task::spawn_blocking(move || teams.requests(&id, true))
+        .await
+        .map_err(|error| internal(format!("заявки упали: {error}")))?
+        .map_err(team_error)?;
+    let teams = state.teams.clone();
+    let id = team_id.clone();
+    let open_meetings = tokio::task::spawn_blocking(move || teams.meetings(&id, true))
+        .await
+        .map_err(|error| internal(format!("встречи упали: {error}")))?
+        .map_err(team_error)?;
+
+    let summary = format!(
+        "{}: в работе {}, на ревью {}, влито {}, заблокировано {}, открытых заявок {}, встреч идёт {}",
+        team.name,
+        columns
+            .get("in-progress")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        columns
+            .get("in-review")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        columns.get("merged").and_then(Value::as_u64).unwrap_or(0),
+        blocked.len(),
+        open_requests.len(),
+        open_meetings.len()
+    );
+
+    Ok(Json(json!({
+        "team": team,
+        "summary": summary,
+        "columns": columns,
+        "cards_total": cards.len(),
+        "blocked": blocked,
+        "open_requests": open_requests,
+        "open_meetings": open_meetings,
+    })))
+}
