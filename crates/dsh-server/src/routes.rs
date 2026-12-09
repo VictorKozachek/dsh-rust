@@ -3312,3 +3312,125 @@ pub(crate) fn team_error(error: dsh_team::TeamError) -> ApiError {
         other => internal(other),
     }
 }
+
+/// Запрос внешнего блокера.
+#[derive(Debug, Deserialize)]
+pub struct BlockerRequest {
+    /// Карточка-блокер (на другой доске команды).
+    pub blocker_card_id: String,
+    /// Доска блокера.
+    pub blocker_board_id: String,
+    /// Кому сообщить о снятии блокера (сессия/канал); необязательно.
+    #[serde(default)]
+    pub notify_session_id: Option<String>,
+}
+
+/// `POST /v1/cards/{id}/blockers` — поставить карточку в ожидание чужой карточки (другая команда).
+///
+/// Карточка уходит в `blocked`, исполнитель берёт другую работу. Когда блокер влит, карточка
+/// автоматически вернётся в `ready` (событие `card.unblocked`), а ожидающая сторона получит сообщение.
+pub async fn add_card_blocker(
+    State(state): State<Arc<AppState>>,
+    Path(card_id): Path<String>,
+    Json(request): Json<BlockerRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let card = {
+        let store = state.kanban.clone();
+        let id = card_id.clone();
+        let blocker = request.blocker_card_id.clone();
+        let board = request.blocker_board_id.clone();
+        tokio::task::spawn_blocking(move || store.add_blocker(&id, &blocker, &board))
+            .await
+            .map_err(|error| internal(format!("блокер упал: {error}")))?
+            .map_err(kanban_error)?
+    };
+
+    // Сообщаем ожидающей стороне, что карточка встала в ожидание: у неё есть «якорь» в канале.
+    if let Some(session_id) = request.notify_session_id.clone() {
+        let store = state.channels.clone();
+        let from = "dispatcher".to_owned();
+        let body = format!(
+            "Карточка {} ждёт {} из команды-владельца доски {}",
+            card.title, request.blocker_card_id, request.blocker_board_id
+        );
+        let workspace = state
+            .session_meta(&session_id)
+            .await
+            .and_then(|meta| meta.workspace_id);
+        if let Some(workspace) = workspace {
+            let to = session_id.clone();
+            tokio::task::spawn_blocking(move || {
+                let channel = store.direct_channel(&workspace, &from, &to)?;
+                store.post_typed_message(
+                    &channel.id,
+                    &from,
+                    &body,
+                    &[],
+                    dsh_channel::MessageKind::Message,
+                    json!({ "blocker": request.blocker_card_id }).to_owned(),
+                )
+            })
+            .await
+            .map_err(|error| internal(format!("уведомление упало: {error}")))?
+            .map_err(channel_error)?;
+        }
+    }
+
+    Ok(Json(json!({ "card": card })))
+}
+
+/// `GET /v1/cards/{id}/blockers` — блокеры карточки.
+pub async fn list_card_blockers(
+    State(state): State<Arc<AppState>>,
+    Path(card_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.kanban.clone();
+    let blockers = tokio::task::spawn_blocking(move || store.blockers(&card_id))
+        .await
+        .map_err(|error| internal(format!("блокеры упали: {error}")))?
+        .map_err(kanban_error)?;
+    Ok(Json(
+        json!({ "blockers": blockers, "count": blockers.len() }),
+    ))
+}
+
+/// `POST /v1/cards/{id}/release` — снять блокеры, закрытые этой карточкой (если merge сделан в обход).
+pub async fn release_card_blockers(
+    State(state): State<Arc<AppState>>,
+    Path(card_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.kanban.clone();
+    let released = tokio::task::spawn_blocking(move || store.release_blocked_by(&card_id))
+        .await
+        .map_err(|error| internal(format!("освобождение упало: {error}")))?
+        .map_err(kanban_error)?;
+
+    // Оповещаем владельцев освободившихся карточек.
+    for card in &released {
+        if let Some(owner) = card.owner.clone() {
+            let store = state.channels.clone();
+            let workspace = state
+                .session_meta(&owner)
+                .await
+                .and_then(|meta| meta.workspace_id);
+            if let Some(workspace) = workspace {
+                let body = format!("Блокер снят, карточка «{}» снова в очереди", card.title);
+                let to = owner.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let channel = store.direct_channel(&workspace, "dispatcher", &to)?;
+                    store.post_typed_message(
+                        &channel.id,
+                        "dispatcher",
+                        &body,
+                        &[],
+                        dsh_channel::MessageKind::Message,
+                        json!({ "unblocked": true }).to_owned(),
+                    )
+                })
+                .await;
+            }
+        }
+    }
+
+    Ok(Json(json!({ "released": released })))
+}
