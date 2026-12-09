@@ -4006,8 +4006,27 @@ pub async fn team_report_up(
 }
 
 /// `GET /app` — веб-клиент (страница).
-pub async fn web_app() -> axum::response::Html<&'static str> {
-    axum::response::Html(crate::web_ui::INDEX_HTML)
+///
+/// С localhost ставит HttpOnly-cookie с токеном (как `/board` и `/live`): клиент открывается сразу,
+/// без ввода токена. С других адресов cookie не выдаётся — там токен вводится руками.
+pub async fn web_app(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut response = axum::response::Html(crate::web_ui::INDEX_HTML).into_response();
+    if crate::auth::is_loopback_host(&headers) {
+        let cookie = format!(
+            "dsh_token={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800",
+            state.token
+        );
+        if let Ok(value) = axum::http::HeaderValue::from_str(&cookie) {
+            response
+                .headers_mut()
+                .append(axum::http::header::SET_COOKIE, value);
+        }
+    }
+    response
 }
 
 /// `GET /` — тот же клиент (чтобы не требовать помнить путь).

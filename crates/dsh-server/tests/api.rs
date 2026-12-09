@@ -4253,3 +4253,52 @@ async fn web_client_is_served() {
         .expect("ответ");
     assert!(root.status().is_redirection(), "{}", root.status());
 }
+
+/// Веб-клиент с loopback получает cookie с токеном и не требует ввода.
+#[tokio::test]
+async fn web_app_sets_loopback_cookie() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/app")
+                .header("host", "127.0.0.1:7822")
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with("dsh_token="))
+        .expect("cookie с токеном")
+        .to_owned();
+    assert!(cookie.contains(TOKEN), "{cookie}");
+
+    // С чужого хоста cookie не выдаётся.
+    let external = router
+        .oneshot(
+            Request::builder()
+                .uri("/app")
+                .header("host", "example.com")
+                .body(Body::empty())
+                .expect("запрос"),
+        )
+        .await
+        .expect("ответ");
+    assert!(
+        external
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .all(|value| !value.to_str().unwrap_or_default().starts_with("dsh_token=")),
+        "с внешнего хоста cookie быть не должно"
+    );
+}
