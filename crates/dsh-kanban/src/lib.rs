@@ -213,6 +213,8 @@ pub struct Board {
     pub name: String,
     /// Предел одновременно идущих работ (in-progress + review).
     pub wip_limit: usize,
+    /// Команда-владелец доски (ADR-0019).
+    pub team_id: Option<String>,
     /// Время создания, ms UNIX.
     pub created_at_ms: i64,
 }
@@ -306,6 +308,7 @@ CREATE TABLE IF NOT EXISTS boards (
     workspace_id TEXT NOT NULL,
     name TEXT NOT NULL,
     wip_limit INTEGER NOT NULL,
+    team_id TEXT,
     created_at_ms INTEGER NOT NULL
 );
 
@@ -398,6 +401,7 @@ impl KanbanStore {
         connection.execute_batch(SCHEMA)?;
         // Миграции старых баз: добавляем колонки, если их ещё нет.
         for statement in [
+            "ALTER TABLE boards ADD COLUMN team_id TEXT",
             "ALTER TABLE cards ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE cards ADD COLUMN leased_at_ms INTEGER",
             "ALTER TABLE cards ADD COLUMN review_started_at_ms INTEGER",
@@ -436,12 +440,13 @@ impl KanbanStore {
             workspace_id: workspace_id.to_owned(),
             name: name.to_owned(),
             wip_limit,
+            team_id: None,
             created_at_ms: now_ms(),
         };
         let connection = self.lock();
         connection.execute(
-            "INSERT INTO boards (id, workspace_id, name, wip_limit, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO boards (id, workspace_id, name, wip_limit, team_id, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
             params![
                 board.id,
                 board.workspace_id,
@@ -461,7 +466,7 @@ impl KanbanStore {
     pub fn list_boards(&self, workspace_id: Option<&str>) -> Result<Vec<Board>, KanbanError> {
         let connection = self.lock();
         let mut statement = connection.prepare(
-            "SELECT id, workspace_id, name, wip_limit, created_at_ms FROM boards
+            "SELECT id, workspace_id, name, wip_limit, team_id, created_at_ms FROM boards
               WHERE (?1 IS NULL OR workspace_id = ?1) ORDER BY created_at_ms",
         )?;
         let boards = statement
@@ -471,7 +476,8 @@ impl KanbanStore {
                     workspace_id: row.get(1)?,
                     name: row.get(2)?,
                     wip_limit: row.get::<_, i64>(3)? as usize,
-                    created_at_ms: row.get(4)?,
+                    team_id: row.get(4)?,
+                    created_at_ms: row.get(5)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -487,7 +493,7 @@ impl KanbanStore {
         let connection = self.lock();
         let board = connection
             .query_row(
-                "SELECT id, workspace_id, name, wip_limit, created_at_ms FROM boards WHERE id = ?1",
+                "SELECT id, workspace_id, name, wip_limit, team_id, created_at_ms FROM boards WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok(Board {
@@ -495,12 +501,31 @@ impl KanbanStore {
                         workspace_id: row.get(1)?,
                         name: row.get(2)?,
                         wip_limit: row.get::<_, i64>(3)? as usize,
-                        created_at_ms: row.get(4)?,
+                        team_id: row.get(4)?,
+                        created_at_ms: row.get(5)?,
                     })
                 },
             )
             .optional()?;
         Ok(board)
+    }
+
+    /// Привязать доску к команде (ADR-0019).
+    ///
+    /// # Errors
+    ///
+    /// [`KanbanError::NotFound`], если доски нет.
+    pub fn set_board_team(&self, board_id: &str, team_id: &str) -> Result<Board, KanbanError> {
+        let connection = self.lock();
+        let changed = connection.execute(
+            "UPDATE boards SET team_id = ?1 WHERE id = ?2",
+            params![team_id, board_id],
+        )?;
+        if changed == 0 {
+            return Err(KanbanError::NotFound(board_id.to_owned()));
+        }
+        self.board_ref(&connection, board_id)?
+            .ok_or_else(|| KanbanError::NotFound(board_id.to_owned()))
     }
 
     /// Создать карточку в `backlog`.
@@ -1259,7 +1284,7 @@ impl KanbanStore {
     ) -> Result<Option<Board>, KanbanError> {
         Ok(connection
             .query_row(
-                "SELECT id, workspace_id, name, wip_limit, created_at_ms FROM boards WHERE id = ?1",
+                "SELECT id, workspace_id, name, wip_limit, team_id, created_at_ms FROM boards WHERE id = ?1",
                 params![board_id],
                 |row| {
                     Ok(Board {
@@ -1267,7 +1292,8 @@ impl KanbanStore {
                         workspace_id: row.get(1)?,
                         name: row.get(2)?,
                         wip_limit: row.get::<_, i64>(3)? as usize,
-                        created_at_ms: row.get(4)?,
+                        team_id: row.get(4)?,
+                        created_at_ms: row.get(5)?,
                     })
                 },
             )

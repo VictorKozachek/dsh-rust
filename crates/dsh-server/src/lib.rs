@@ -154,6 +154,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             axum::routing::delete(routes::revoke_capability),
         )
         .route(
+            "/v1/teams",
+            get(routes::list_teams).post(routes::create_team),
+        )
+        .route("/v1/teams/{id}", get(routes::get_team))
+        .route("/v1/teams/{id}/members", post(routes::add_team_member))
+        .route(
+            "/v1/teams/{id}/requests",
+            get(routes::list_team_requests).post(routes::submit_team_request),
+        )
+        .route(
+            "/v1/teams/{id}/requests/{rid}/decide",
+            post(routes::decide_team_request),
+        )
+        .route("/v1/teams/{id}/status", get(routes::team_status))
+        .route(
             "/v1/goals",
             get(routes::list_goals).post(routes::create_goal),
         )
