@@ -112,6 +112,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/boards/{id}/import", post(routes::import_cards))
         .route("/v1/boards/{id}/advance", post(routes::advance_board))
         .route("/v1/boards/{id}/collect", post(routes::collect_board))
+        .route(
+            "/v1/budget",
+            get(routes::budget_status).post(routes::set_budget),
+        )
         .route("/v1/overview", get(routes::overview))
         .route("/v1/overview/events", get(routes::overview_events))
         .route(

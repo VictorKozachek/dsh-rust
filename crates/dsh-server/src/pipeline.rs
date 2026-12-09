@@ -217,6 +217,16 @@ pub async fn collect(
 ///
 /// Порядок важен: сбор освобождает слоты WIP, иначе выдача упирается в лимит при живых результатах.
 pub async fn run_pass(state: &Arc<AppState>, role: &str) -> Result<Value, ApiError> {
+    // Деньги кончились — автопилот останавливается сам, а не «продолжает тихо».
+    if state.budget.exhausted() {
+        state.autopilot.set_enabled(false);
+        return Ok(json!({
+            "stopped": "budget",
+            "used_tokens": state.budget.used(),
+            "limit_tokens": state.budget.limit(),
+            "boards": [],
+        }));
+    }
     let boards = state.kanban.list_boards(None).map_err(kanban_error)?;
     let mut reports = Vec::new();
     for board in boards {

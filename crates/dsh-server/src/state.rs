@@ -306,6 +306,85 @@ impl Autopilot {
     }
 }
 
+/// Бюджет токенов: сколько израсходовано и сколько разрешено.
+///
+/// Считается по факту (`TurnFinished.usage`), а не по оценке модели. Лимит 0 — без ограничения.
+/// День фиксируется по UTC: при смене суток счётчик обнуляется.
+#[derive(Debug, Default)]
+pub struct Budget {
+    limit_tokens: AtomicI64,
+    used_tokens: AtomicI64,
+    day: AtomicI64,
+}
+
+impl Budget {
+    /// Новый бюджет без ограничения.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            limit_tokens: AtomicI64::new(0),
+            used_tokens: AtomicI64::new(0),
+            day: AtomicI64::new(utc_day()),
+        }
+    }
+
+    /// Задать суточный лимит (0 — без ограничения).
+    pub fn set_limit(&self, tokens: i64) {
+        self.rollover();
+        self.limit_tokens.store(tokens.max(0), Ordering::Relaxed);
+    }
+
+    /// Текущий лимит.
+    #[must_use]
+    pub fn limit(&self) -> i64 {
+        self.limit_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Израсходовано за сутки.
+    #[must_use]
+    pub fn used(&self) -> i64 {
+        self.rollover();
+        self.used_tokens.load(Ordering::Relaxed)
+    }
+
+    /// Учесть расход хода.
+    pub fn add(&self, tokens: i64) {
+        self.rollover();
+        if tokens > 0 {
+            self.used_tokens.fetch_add(tokens, Ordering::Relaxed);
+        }
+    }
+
+    /// Исчерпан ли бюджет.
+    #[must_use]
+    pub fn exhausted(&self) -> bool {
+        let limit = self.limit();
+        limit > 0 && self.used() >= limit
+    }
+
+    /// Обнулить счётчик при смене суток (UTC).
+    fn rollover(&self) {
+        let today = utc_day();
+        let stored = self.day.load(Ordering::Relaxed);
+        if stored != today
+            && self
+                .day
+                .compare_exchange(stored, today, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.used_tokens.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Номер суток по UTC (для суточного бюджета).
+fn utc_day() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| (value.as_secs() / 86_400) as i64)
+        .unwrap_or_default()
+}
+
 /// Общее состояние демона.
 pub struct AppState {
     /// Конфигурация.
@@ -346,6 +425,8 @@ pub struct AppState {
     pub goals: Arc<GoalStore>,
     /// Команды: лид, участники, заявки.
     pub teams: Arc<TeamStore>,
+    /// Бюджет токенов: останавливает автопилот, когда деньги кончились.
+    pub budget: Arc<Budget>,
     /// Автопилот: цикл выдачи и сбора по таймеру.
     pub autopilot: Arc<Autopilot>,
     /// Корни для автосинхронизации досок (только явный `DSH_PROJECTS_ROOT`; по умолчанию пусто).
@@ -395,6 +476,7 @@ impl AppState {
                     TeamStore::open_in_memory().expect("команды в ОЗУ должны открываться")
                 }),
             ),
+            budget: Arc::new(Budget::new()),
             autopilot: Arc::new(Autopilot::new()),
             sync_roots: Self::default_sync_roots(),
             goals: Arc::new(

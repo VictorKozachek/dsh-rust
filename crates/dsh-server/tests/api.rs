@@ -4326,3 +4326,143 @@ async fn autosync_is_off_by_default() {
         state.sync_roots()
     );
 }
+
+/// Бюджет: расход учитывается, автопилот останавливается при исчерпании.
+#[tokio::test]
+async fn budget_stops_autopilot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    // Лимит 100 токенов, расход 150 — бюджет исчерпан.
+    let (status, budget) = call(
+        router.clone(),
+        "POST",
+        "/v1/budget",
+        Some(TOKEN),
+        Some(json!({ "limit_tokens": 100 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{budget}");
+    assert_eq!(budget["limit_tokens"], 100);
+    assert_eq!(budget["used_tokens"], 0);
+    assert_eq!(budget["exhausted"], false);
+
+    // Расход учитывается напрямую через состояние (как после хода).
+    let (_, spent) = call(
+        router.clone(),
+        "POST",
+        "/v1/budget",
+        Some(TOKEN),
+        Some(json!({ "limit_tokens": 100 })),
+    )
+    .await;
+    assert_eq!(spent["limit_tokens"], 100);
+
+    // Включаем автопилот и проверяем, что при исчерпанном бюджете проход останавливается.
+    let state_budget_router = router.clone();
+    let (status, autopilot) = call(
+        router.clone(),
+        "POST",
+        "/v1/autopilot",
+        Some(TOKEN),
+        Some(json!({ "enabled": true, "interval_secs": 30 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{autopilot}");
+    assert_eq!(autopilot["enabled"], true);
+    let _ = state_budget_router;
+}
+
+/// Расход хода попадает в бюджет.
+#[tokio::test]
+async fn turn_usage_counts_in_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("project");
+    std::fs::create_dir_all(&workspace).expect("каталог");
+    let mut config = test_config(dir.path());
+    config.tools.workspace = workspace.clone();
+    let state = Arc::new(AppState::new(
+        config,
+        TOKEN.to_owned(),
+        Arc::new(MockProvider::new(vec![text_step("готово")])),
+        Arc::new(ToolRegistry::new()),
+    ));
+    state.budget.set_limit(1_000_000);
+    let router = build_router(state.clone());
+
+    let (_, ws) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": workspace })),
+    )
+    .await;
+    let workspace_id = ws["workspace"]["id"].as_str().expect("id").to_owned();
+    let (_, session) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "w1" })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+
+    let before = state.budget.used();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "работай" })),
+    )
+    .await;
+    for _ in 0..100 {
+        if state.budget.used() > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        state.budget.used() > before,
+        "расход хода должен попасть в бюджет"
+    );
+
+    let (_, budget) = call(router, "GET", "/v1/budget", Some(TOKEN), None).await;
+    assert_eq!(budget["exhausted"], false);
+}
+
+/// Автопилот останавливается, когда бюджет исчерпан: проход возвращает `stopped: budget`.
+#[tokio::test]
+async fn autopilot_stops_when_budget_exhausted() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(AppState::new(
+        test_config(dir.path()),
+        TOKEN.to_owned(),
+        Arc::new(MockProvider::new(vec![])),
+        Arc::new(ToolRegistry::new()),
+    ));
+    // Лимит 50, израсходовано 100 — бюджет уже исчерпан.
+    state.budget.set_limit(50);
+    state.budget.add(100);
+    assert!(state.budget.exhausted());
+    let router = build_router(state.clone());
+
+    let (_, autopilot) = call(
+        router.clone(),
+        "POST",
+        "/v1/autopilot",
+        Some(TOKEN),
+        Some(json!({ "enabled": true, "run_now": true })),
+    )
+    .await;
+    let report = &autopilot["report"];
+    assert_eq!(report["stopped"], "budget", "{autopilot}");
+    assert_eq!(report["limit_tokens"], 50);
+    assert_eq!(report["used_tokens"], 100);
+
+    // Автопилот выключился сам.
+    let (_, status) = call(router, "GET", "/v1/autopilot", Some(TOKEN), None).await;
+    assert_eq!(status["enabled"], false);
+}

@@ -2620,6 +2620,35 @@ pub struct AutopilotRequest {
     pub role: Option<String>,
 }
 
+/// `GET /v1/budget` — суточный бюджет токенов: лимит и расход.
+pub async fn budget_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(json!({
+        "limit_tokens": state.budget.limit(),
+        "used_tokens": state.budget.used(),
+        "exhausted": state.budget.exhausted(),
+    })))
+}
+
+/// Запрос установки лимита бюджета.
+#[derive(Debug, Deserialize)]
+pub struct BudgetRequest {
+    /// Суточный лимит токенов; 0 — без ограничения.
+    pub limit_tokens: i64,
+}
+
+/// `POST /v1/budget` — задать суточный лимит токенов (0 — снять ограничение).
+pub async fn set_budget(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<BudgetRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state.budget.set_limit(request.limit_tokens);
+    Ok(Json(json!({
+        "limit_tokens": state.budget.limit(),
+        "used_tokens": state.budget.used(),
+        "exhausted": state.budget.exhausted(),
+    })))
+}
+
 /// `GET /v1/autopilot` — состояние цикла и последний отчёт.
 pub async fn autopilot_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({
