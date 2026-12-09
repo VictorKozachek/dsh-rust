@@ -106,6 +106,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/boards/{id}/claim", post(routes::claim_card))
         .route("/v1/boards/{id}/import", post(routes::import_cards))
+        .route("/v1/boards/{id}/advance", post(routes::advance_board))
         .route("/v1/sync", post(routes::sync_now))
         .route(
             "/v1/boards/{id}/maintenance",
@@ -147,6 +148,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/goals/{id}/pause", post(routes::pause_goal))
         .route("/v1/goals/{id}/complete", post(routes::complete_goal))
         .route("/v1/goals/{id}/plan", post(routes::set_goal_plan))
+        .route(
+            "/v1/goals/{id}/plan/materialize",
+            post(routes::materialize_plan),
+        )
         .route(
             "/v1/goals/{id}/plan/{position}/complete",
             post(routes::complete_goal_step),

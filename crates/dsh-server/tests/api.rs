@@ -2398,3 +2398,171 @@ async fn board_page_sets_loopback_cookie() {
         .expect("ответ");
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }
+
+/// План цели материализуется в карточки, диспетчер выдаёт работу сессии роли.
+#[tokio::test]
+async fn goal_plan_materializes_and_dispatcher_issues_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // Живая сессия роли worker, к которой пойдёт наряд.
+    let (_, worker) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "worker-1" })),
+    )
+    .await;
+    let worker_id = worker["id"].as_str().expect("id").to_owned();
+
+    let (_, board) = call(
+        router.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "проект", "wip_limit": 3 })),
+    )
+    .await;
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+
+    // Цель: утвердить и начать, затем план из двух шагов.
+    let (_, goal) = call(
+        router.clone(),
+        "POST",
+        "/v1/goals",
+        Some(TOKEN),
+        Some(json!({
+            "workspace_id": workspace_id,
+            "title": "FSD",
+            "objective": "сервис ведёт работу сам"
+        })),
+    )
+    .await;
+    let goal_id = goal["goal"]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/approve"),
+        Some(TOKEN),
+        Some(json!({ "version": 1 })),
+    )
+    .await;
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/start"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let (_, planned) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/plan"),
+        Some(TOKEN),
+        Some(json!({ "steps": [
+            { "title": "Спроектировать", "role": "worker" },
+            { "title": "Реализовать", "role": "worker" }
+        ]})),
+    )
+    .await;
+    assert_eq!(planned["goal"]["plan"].as_array().expect("план").len(), 2);
+
+    // Материализация: две карточки, вторая зависит от первой.
+    let (status, materialized) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/goals/{goal_id}/plan/materialize"),
+        Some(TOKEN),
+        Some(json!({ "board_id": board_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{materialized}");
+    let created = materialized["created"].as_array().expect("карточки");
+    assert_eq!(created.len(), 2);
+
+    let (_, cards) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let cards = cards["cards"].as_array().expect("карточки");
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0]["column"], "backlog");
+    assert_eq!(cards[1]["depends"][0], cards[0]["id"]);
+
+    // Оба шага в очередь, диспетчер выдаёт первый.
+    for card in cards {
+        call(
+            router.clone(),
+            "POST",
+            &format!("/v1/cards/{}/move", card["id"].as_str().expect("id")),
+            Some(TOKEN),
+            Some(json!({ "to": "ready", "actor": "manager" })),
+        )
+        .await;
+    }
+
+    let (status, advanced) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/advance"),
+        Some(TOKEN),
+        Some(json!({ "role": "worker", "workspace_id": workspace_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{advanced}");
+    let issued = advanced["issued"].as_array().expect("наряды");
+    assert_eq!(
+        issued.len(),
+        1,
+        "вторая карточка ждёт зависимости: {advanced}"
+    );
+    assert_eq!(issued[0]["session_id"], worker_id);
+
+    // Наряд дошёл до сессии: карточка в работе, во входящих есть order.
+    let (_, inbox) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/inbox/{worker_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(inbox["count"], 1, "{inbox}");
+    assert_eq!(inbox["items"][0]["message"]["kind"], "order");
+    assert_eq!(
+        inbox["items"][0]["message"]["payload"]["card_id"],
+        issued[0]["card_id"]
+    );
+
+    // Цель помнит, какая карточка соответствует шагу.
+    let (_, goal_after) = call(
+        router,
+        "GET",
+        &format!("/v1/goals/{goal_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert!(goal_after["goal"]["plan"][0]["card_id"].is_string());
+}
