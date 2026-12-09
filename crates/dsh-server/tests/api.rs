@@ -4233,6 +4233,13 @@ async fn web_client_is_served() {
             content_type.contains(expected_type),
             "{path}: {content_type}"
         );
+        let cache = response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(cache, "no-store", "{path}: клиент не должен кэшироваться");
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
             .expect("тело");

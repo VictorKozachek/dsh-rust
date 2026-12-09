@@ -4014,7 +4014,7 @@ pub async fn web_app(
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let mut response = axum::response::Html(crate::web_ui::INDEX_HTML).into_response();
+    let mut response = axum::response::Html(crate::web_ui::index_html()).into_response();
     if crate::auth::is_loopback_host(&headers) {
         let cookie = format!(
             "dsh_token={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800",
@@ -4026,6 +4026,11 @@ pub async fn web_app(
                 .append(axum::http::header::SET_COOKIE, value);
         }
     }
+    // Клиент — часть бинаря: после обновления демона браузер не должен показывать старый JS.
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
     response
 }
 
@@ -4037,10 +4042,13 @@ pub async fn web_app_root() -> axum::response::Redirect {
 /// `GET /app/app.js` — скрипт клиента.
 pub async fn web_app_js() -> impl IntoResponse {
     (
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "text/javascript; charset=utf-8",
-        )],
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/javascript; charset=utf-8",
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
         crate::web_ui::APP_JS,
     )
 }
@@ -4048,7 +4056,10 @@ pub async fn web_app_js() -> impl IntoResponse {
 /// `GET /app/styles.css` — стили клиента.
 pub async fn web_app_css() -> impl IntoResponse {
     (
-        [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        [
+            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
         crate::web_ui::STYLES_CSS,
     )
 }
