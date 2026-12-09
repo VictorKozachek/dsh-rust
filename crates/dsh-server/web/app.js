@@ -225,6 +225,15 @@ async function renderChat(center) {
 }
 
 /* ── правая панель: доска / сессии / команда ───────────────────── */
+async function loadPanelBacklog() {
+  const board = boardOf(state.projectId);
+  if (!board) { state.backlog = []; return; }
+  try {
+    const data = await api(`/v1/boards/${board.id}/cards?column=backlog`);
+    state.backlog = data.cards || [];
+  } catch (_) { state.backlog = []; }
+}
+
 function renderPanel() {
   const tabs = [["board", "Доска"], ["sessions", "Сессии"], ["team", "Команда"]];
   $("panel").innerHTML = `
@@ -235,7 +244,7 @@ function renderPanel() {
     button.addEventListener("click", () => { state.tab = button.dataset.tab; route(); }));
   if (state.tab === "board") renderPanelBoard();
   if (state.tab === "sessions") renderPanelSessions();
-  if (state.tab === "team") renderPanelTeam();
+  if (state.tab === "team") loadPanelBacklog().then(renderPanelTeam).catch((error) => fail(error.message));
 }
 
 async function renderPanelBoard() {
@@ -317,38 +326,142 @@ async function renderPanelTeam() {
   const teams = teamsOf(state.projectId);
   const body = $("panelBody");
   if (!teams.length) {
-    body.innerHTML = '<div class="empty">у проекта нет команды<br><span class="muted" style="font-size:11px">POST /v1/teams {workspace_id, name}</span></div>';
+    body.innerHTML = `<div class="empty">У этого проекта нет команды.<br>
+      <span class="muted" style="font-size:11px">Команда — это «кто делает работу»: у неё своя доска и свой лид.</span></div>`;
     return;
   }
   const team = teams[0];
-  const status = await api(`/v1/teams/${team.id}/status`);
+  const [status, periods, meetings] = await Promise.all([
+    api(`/v1/teams/${team.id}/status`),
+    api(`/v1/teams/${team.id}/periods`),
+    api(`/v1/teams/${team.id}/meetings?open_only=true`),
+  ]);
+  const columns = status.columns || {};
   const requests = status.requests || [];
+  const active = (periods.periods || []).find((p) => p.state !== "closed");
+
+  const columnLabels = {
+    backlog: "бэклог", ready: "в очереди", "in-progress": "в работе", "in-review": "на ревью",
+    testing: "на тестах", "ready-to-merge": "к слиянию", merged: "влито", blocked: "заблокировано",
+  };
+  const summary = Object.entries(columns)
+    .filter(([, value]) => value)
+    .map(([key, value]) => `${columnLabels[key] || key}: ${value}`)
+    .join(" · ");
+
   body.innerHTML = `
-    <div class="ws" style="margin-bottom:8px"><div class="ws-head"><b>${esc(team.name)}</b>
-      <span class="count">${status.cards_total} карточек</span></div>
-      <div class="sessions" style="gap:4px">${Object.entries(status.columns || {}).filter(([, v]) => v).map(([k, v]) =>
-        `<span class="board-pill">${esc(k)}: ${v}</span>`).join("") || '<span class="muted" style="font-size:11px">пусто</span>'}</div>
-    </div>
-    <div class="ws"><div class="ws-head"><b>Заявки</b><span class="count">${requests.length}</span></div>
-      <div class="sessions" style="flex-direction:column;align-items:stretch">
+    <section class="ws" style="margin-bottom:10px">
+      <div class="ws-head"><b>${esc(team.name)}</b><span class="count">доска команды</span></div>
+      <div class="sessions" style="font-size:12px">${summary || '<span class="muted">на доске пусто</span>'}</div>
+    </section>
+
+    <section class="ws" style="margin-bottom:10px">
+      <div class="ws-head"><b>Просят другие команды</b><span class="count">${requests.length}</span></div>
+      <div class="sessions" style="flex-direction:column;align-items:stretch;gap:8px">
+        <div class="muted" style="font-size:11px">Заявка — это запрос на работу от другой команды.
+          Принять = поставить карточку на свою доску.</div>
         ${requests.map((r) => `<div class="card">
           <div class="meta"><span class="pill line">${esc(r.from)}</span></div>
           <div class="title">${esc(r.title)}</div>
+          ${r.body ? `<div class="meta">${esc(String(r.body).slice(0, 120))}</div>` : ""}
           <div class="actions">
-            <button class="small" data-accept-req="${r.id}">принять</button>
+            <button class="small primary" data-accept-req="${r.id}">принять в работу</button>
             <button class="small" data-reject-req="${r.id}">отклонить</button>
-          </div></div>`).join("") || '<span class="muted" style="font-size:11px">нет заявок</span>'}
-      </div></div>`;
+          </div></div>`).join("") || '<span class="muted" style="font-size:11px">заявок нет</span>'}
+      </div>
+    </section>
+
+    <section class="ws" style="margin-bottom:10px">
+      <div class="ws-head"><b>${active ? "План на неделю" : "Что делаем на этой неделе"}</b>
+        <span class="count">${active ? (active.cards || []).length + " карточек" : "не выбрано"}</span></div>
+      <div class="sessions" style="flex-direction:column;align-items:stretch;gap:8px">
+        <div class="muted" style="font-size:11px">Отметь из бэклога то, что команда будет делать на этой неделе —
+          только отмеченное попадает в очередь исполнителей.</div>
+        ${(state.backlog || []).length ? (state.backlog || []).map((card) =>
+          `<label class="meta" style="display:flex;gap:8px;align-items:center">
+            <input type="checkbox" data-plan-card="${card.id}"> ${esc(card.title)}</label>`).join("")
+          : '<span class="muted" style="font-size:11px">в бэклоге пусто</span>'}
+        ${active
+          ? `<button class="small" id="closePeriodBtn" data-period="${active.id}">закрыть неделю и посмотреть итог</button>`
+          : ((state.backlog || []).length ? `<button class="small primary" id="planBtn">взять выбранные на неделю</button>` : "")}
+      </div>
+    </section>
+
+    <section class="ws">
+      <div class="ws-head"><b>Встречи</b><span class="count">${(meetings.meetings || []).length}</span></div>
+      <div class="sessions" style="flex-direction:column;align-items:stretch;gap:8px">
+        <div class="muted" style="font-size:11px">Разбор блокеров и прогресса. Встречу нельзя закрыть без решения —
+          иначе это просто разговор.</div>
+        ${(meetings.meetings || []).map((m) => `<div class="card">
+          <div class="meta"><span class="pill line">${esc(m.kind)}</span><span>идёт</span></div>
+          <div class="title">${esc((m.agenda || []).join(" · ") || "без повестки")}</div>
+          <div class="actions"><button class="small" data-close-meeting="${m.id}">закрыть с решением</button></div>
+        </div>`).join("") || '<span class="muted" style="font-size:11px">встреч нет</span>'}
+        <button class="small" id="newMeetingBtn">открыть встречу</button>
+      </div>
+    </section>`;
+
   body.querySelectorAll("[data-accept-req]").forEach((b) => b.addEventListener("click", async () => {
     try {
-      await api(`/v1/teams/${team.id}/requests/${b.dataset.acceptReq}/decide`, { method: "POST", body: JSON.stringify({ action: "accept", acceptance: ["сделано и проверено"], role: "worker" }) });
+      await api(`/v1/teams/${team.id}/requests/${b.dataset.acceptReq}/decide`, {
+        method: "POST",
+        body: JSON.stringify({ action: "accept", acceptance: ["сделано и проверено"], role: "worker" }),
+      });
       route();
     } catch (error) { fail(error.message); }
   }));
   body.querySelectorAll("[data-reject-req]").forEach((b) => b.addEventListener("click", async () => {
     const reason = prompt("Причина отказа:") || "отклонено";
     try {
-      await api(`/v1/teams/${team.id}/requests/${b.dataset.rejectReq}/decide`, { method: "POST", body: JSON.stringify({ action: "reject", reason }) });
+      await api(`/v1/teams/${team.id}/requests/${b.dataset.rejectReq}/decide`, {
+        method: "POST",
+        body: JSON.stringify({ action: "reject", reason }),
+      });
+      route();
+    } catch (error) { fail(error.message); }
+  }));
+  const planBtn = $("planBtn");
+  if (planBtn) planBtn.addEventListener("click", async () => {
+    const cards = Array.from(document.querySelectorAll("[data-plan-card]:checked")).map((el) => el.dataset.planCard);
+    if (!cards.length) { fail("Отметь карточки из бэклога"); return; }
+    try {
+      let period = active;
+      if (!period) {
+        period = (await api(`/v1/teams/${team.id}/periods`, {
+          method: "POST",
+          body: JSON.stringify({ name: "неделя", days: 7 }),
+        })).period;
+      }
+      await api(`/v1/periods/${period.id}/plan`, { method: "POST", body: JSON.stringify({ cards }) });
+      route();
+    } catch (error) { fail(error.message); }
+  });
+  const closePeriodBtn = $("closePeriodBtn");
+  if (closePeriodBtn) closePeriodBtn.addEventListener("click", async () => {
+    try {
+      const report = await api(`/v1/periods/${closePeriodBtn.dataset.period}/close`, { method: "POST" });
+      fail(`Итог недели: взято ${report.planned}, влито ${report.done}, перенесено ${report.carry_over}`);
+      route();
+    } catch (error) { fail(error.message); }
+  });
+  const newMeetingBtn = $("newMeetingBtn");
+  if (newMeetingBtn) newMeetingBtn.addEventListener("click", async () => {
+    try {
+      await api(`/v1/teams/${team.id}/meetings`, {
+        method: "POST",
+        body: JSON.stringify({ kind: "daily", agenda: ["блокеры", "прогресс"] }),
+      });
+      route();
+    } catch (error) { fail(error.message); }
+  });
+  body.querySelectorAll("[data-close-meeting]").forEach((b) => b.addEventListener("click", async () => {
+    const text = prompt("Решение встречи:");
+    if (!text) return;
+    try {
+      await api(`/v1/meetings/${b.dataset.closeMeeting}/close`, {
+        method: "POST",
+        body: JSON.stringify({ decisions: [{ kind: "decision", text }], minutes: "" }),
+      });
       route();
     } catch (error) { fail(error.message); }
   }));
