@@ -348,7 +348,7 @@ pub struct AppState {
     pub teams: Arc<TeamStore>,
     /// Автопилот: цикл выдачи и сбора по таймеру.
     pub autopilot: Arc<Autopilot>,
-    /// Корни для автосинхронизации досок (`DSH_PROJECTS_ROOT` или `$HOME/projects`).
+    /// Корни для автосинхронизации досок (только явный `DSH_PROJECTS_ROOT`; по умолчанию пусто).
     pub sync_roots: Vec<PathBuf>,
 }
 
@@ -522,30 +522,27 @@ impl AppState {
 
     /// Корни, под которыми ищем проекты с досками `.kanban`.
     ///
-    /// `DSH_PROJECTS_ROOT` — список через `:`; по умолчанию `$HOME/projects`, если он есть.
+    /// `DSH_PROJECTS_ROOT` — список через `:`; без него автопоиск выключен.
     #[must_use]
     pub fn sync_roots(&self) -> Vec<PathBuf> {
         self.sync_roots.clone()
     }
 
-    /// Значение корней по умолчанию.
+    /// Значение корней по умолчанию — **пусто**: автопоиск досок выключен.
+    ///
+    /// Сканировать домашний каталог пользователя по умолчанию неправильно: демон не должен сам
+    /// залезать в реальные проекты. Корни задаются явно: `DSH_PROJECTS_ROOT=/путь1:/путь2`.
     #[must_use]
     pub fn default_sync_roots() -> Vec<PathBuf> {
-        if let Ok(value) = std::env::var("DSH_PROJECTS_ROOT") {
-            let roots: Vec<PathBuf> = value
-                .split(':')
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .map(PathBuf::from)
-                .collect();
-            if !roots.is_empty() {
-                return roots;
-            }
-        }
-        match dirs::home_dir().map(|home| home.join("projects")) {
-            Some(path) if path.is_dir() => vec![path],
-            _ => Vec::new(),
-        }
+        let Ok(value) = std::env::var("DSH_PROJECTS_ROOT") else {
+            return Vec::new();
+        };
+        value
+            .split(':')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(PathBuf::from)
+            .collect()
     }
 
     /// Текущее состояние сессии.

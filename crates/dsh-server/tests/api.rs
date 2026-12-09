@@ -4302,3 +4302,20 @@ async fn web_app_sets_loopback_cookie() {
         "с внешнего хоста cookie быть не должно"
     );
 }
+
+/// По умолчанию автопоиск проектов выключен: демон не залезает в реальные каталоги.
+#[tokio::test]
+async fn autosync_is_off_by_default() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = Arc::new(AppState::new(
+        test_config(dir.path()),
+        TOKEN.to_owned(),
+        Arc::new(MockProvider::new(vec![])),
+        Arc::new(ToolRegistry::new()),
+    ));
+    assert!(
+        state.sync_roots().is_empty(),
+        "без DSH_PROJECTS_ROOT корней быть не должно: {:?}",
+        state.sync_roots()
+    );
+}
