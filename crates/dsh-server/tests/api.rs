@@ -3383,3 +3383,211 @@ async fn team_intake_and_status() {
     assert_eq!(cards["count"], 1, "отклонённая заявка не создаёт карточку");
     assert_eq!(card_id, cards["cards"][0]["id"]);
 }
+
+/// Межкомандная зависимость: фронт ждёт ручку бека, но не стоит — блокер снимается сам.
+#[tokio::test]
+async fn cross_team_blocker_releases_after_merge() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let backend_dir = dir.path().join("backend");
+    let frontend_dir = dir.path().join("frontend");
+    std::fs::create_dir_all(&backend_dir).expect("be");
+    std::fs::create_dir_all(&frontend_dir).expect("fe");
+
+    let mut ids = Vec::new();
+    for path in [backend_dir, frontend_dir] {
+        let (_, workspace) = call(
+            router.clone(),
+            "POST",
+            "/v1/workspaces",
+            Some(TOKEN),
+            Some(json!({ "path": path })),
+        )
+        .await;
+        let workspace_id = workspace["workspace"]["id"]
+            .as_str()
+            .expect("id")
+            .to_owned();
+        call(
+            router.clone(),
+            "POST",
+            "/v1/sessions",
+            Some(TOKEN),
+            Some(json!({ "workspace_id": workspace_id, "role": "orchestrator", "name": "orch" })),
+        )
+        .await;
+        let (_, team) = call(
+            router.clone(),
+            "POST",
+            "/v1/teams",
+            Some(TOKEN),
+            Some(json!({ "workspace_id": workspace_id, "name": "team" })),
+        )
+        .await;
+        let board_id = team["team"]["board_id"].as_str().expect("board").to_owned();
+        ids.push((workspace_id, board_id));
+    }
+    let (be_ws, be_board) = ids[0].clone();
+    let (_fe_ws, fe_board) = ids[1].clone();
+
+    // Заявка фронта в команду бека.
+    let (_, be_team) = call(router.clone(), "GET", "/v1/teams", Some(TOKEN), None).await;
+    let be_team_id = be_team["teams"]
+        .as_array()
+        .expect("команды")
+        .iter()
+        .find(|team| team["board_id"] == be_board)
+        .and_then(|team| team["id"].as_str())
+        .expect("id команды бека")
+        .to_owned();
+    let (_, request) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/teams/{be_team_id}/requests"),
+        Some(TOKEN),
+        Some(json!({
+            "from": "frontend-orch",
+            "title": "Ручка GET /orders",
+            "body": "нужна для экрана заказов",
+            "sla_hours": 8
+        })),
+    )
+    .await;
+    let request_id = request["request"]["id"].as_str().expect("id").to_owned();
+
+    // Бек принимает: появляется карточка-блокер.
+    let (_, accepted) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/teams/{be_team_id}/requests/{request_id}/decide"),
+        Some(TOKEN),
+        Some(json!({ "action": "accept", "acceptance": ["ручка отвечает 200"], "role": "worker" })),
+    )
+    .await;
+    let blocker_card = accepted["request"]["card_id"]
+        .as_str()
+        .expect("card")
+        .to_owned();
+
+    // Карточка фронта.
+    let (_, fe_card) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{fe_board}/cards"),
+        Some(TOKEN),
+        Some(json!({ "title": "Экран заказов", "role": "worker", "acceptance": ["экран рендерится"] })),
+    )
+    .await;
+    let fe_card_id = fe_card["card"]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{fe_card_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "ready", "actor": "manager" })),
+    )
+    .await;
+
+    // Фронт ставит блокер на карточку бека.
+    let (status, blocked) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{fe_card_id}/blockers"),
+        Some(TOKEN),
+        Some(json!({ "blocker_card_id": blocker_card, "blocker_board_id": be_board })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["card"]["column"], "blocked");
+
+    // Исполнитель фронта не стоит: он берёт другую карточку из очереди.
+    let (_, other_card) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{fe_board}/cards"),
+        Some(TOKEN),
+        Some(json!({ "title": "Другая задача", "role": "worker", "acceptance": ["готово"] })),
+    )
+    .await;
+    let other_id = other_card["card"]["id"].as_str().expect("id").to_owned();
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{other_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "ready", "actor": "manager" })),
+    )
+    .await;
+    let (_, claimed) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/boards/{fe_board}/claim"),
+        Some(TOKEN),
+        Some(json!({ "role": "worker", "owner": "session-fe-worker" })),
+    )
+    .await;
+    assert_eq!(
+        claimed["card"]["id"], other_id,
+        "исполнитель взял другую работу"
+    );
+
+    // Бек ведёт блокер до merged.
+    for to in [
+        "ready",
+        "in-progress",
+        "in-review",
+        "testing",
+        "ready-to-merge",
+    ] {
+        call(
+            router.clone(),
+            "POST",
+            &format!("/v1/cards/{blocker_card}/move"),
+            Some(TOKEN),
+            Some(json!({ "to": to, "actor": "worker" })),
+        )
+        .await;
+    }
+    call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{blocker_card}/acceptance/0/complete"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    let (status, merged) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/cards/{blocker_card}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "merged", "actor": "manager" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+
+    // Карточка фронта разблокирована автоматически.
+    let (_, released) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/cards/{fe_card_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(released["card"]["column"], "ready", "{released}");
+    let (_, blockers) = call(
+        router,
+        "GET",
+        &format!("/v1/cards/{fe_card_id}/blockers"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert!(
+        blockers["blockers"][0]["resolved_at_ms"].is_number(),
+        "{blockers}"
+    );
+    let _ = be_ws;
+}

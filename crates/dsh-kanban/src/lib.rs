@@ -276,6 +276,21 @@ pub struct Card {
     pub depends: Vec<String>,
 }
 
+/// Внешний блокер: карточка ждёт карточку другой команды (другая доска).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardBlocker {
+    /// Карточка, которая ждёт.
+    pub card_id: String,
+    /// Карточка-блокер (может быть на другой доске).
+    pub blocker_card_id: String,
+    /// Доска блокера.
+    pub blocker_board_id: String,
+    /// Когда поставлен, ms UNIX.
+    pub created_at_ms: i64,
+    /// Когда снят, ms UNIX.
+    pub resolved_at_ms: Option<i64>,
+}
+
 /// Запрос создания карточки.
 #[derive(Debug, Clone)]
 pub struct NewCard {
@@ -351,6 +366,15 @@ CREATE TABLE IF NOT EXISTS card_deps (
     card_id TEXT NOT NULL,
     depends_on TEXT NOT NULL,
     PRIMARY KEY (card_id, depends_on)
+);
+
+CREATE TABLE IF NOT EXISTS card_blockers (
+    card_id TEXT NOT NULL,
+    blocker_card_id TEXT NOT NULL,
+    blocker_board_id TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    resolved_at_ms INTEGER,
+    PRIMARY KEY (card_id, blocker_card_id)
 );
 
 CREATE TABLE IF NOT EXISTS card_events (
@@ -829,10 +853,166 @@ impl KanbanStore {
                 actor,
                 "{}",
             )?;
+            // Влитая карточка снимает внешние блокеры: зависимые карточки возвращаются в очередь.
+            if to == Column::Done {
+                self.release_blocked_by_conn(&connection, id)?;
+            }
             self.load_card(&connection, id)?
                 .ok_or_else(|| KanbanError::NotFound(id.to_owned()))
         })();
         finish_transaction(&connection, result)
+    }
+
+    /// Поставить карточку в ожидание внешнего блокера (другая доска/команда).
+    ///
+    /// Сама карточка уходит в `blocked` с причиной, но исполнитель не ждёт: он берёт другую работу
+    /// из очереди. Когда блокер будет влит, карточка вернётся в `ready` автоматически.
+    ///
+    /// # Errors
+    ///
+    /// [`KanbanError::NotFound`], [`KanbanError::Rule`] при блокировке в саму себя.
+    pub fn add_blocker(
+        &self,
+        card_id: &str,
+        blocker_card_id: &str,
+        blocker_board_id: &str,
+    ) -> Result<Card, KanbanError> {
+        if card_id == blocker_card_id {
+            return Err(KanbanError::Rule(
+                "карточка не может блокировать саму себя".to_owned(),
+            ));
+        }
+        let connection = self.lock();
+        let card = self
+            .load_card(&connection, card_id)?
+            .ok_or_else(|| KanbanError::NotFound(card_id.to_owned()))?;
+        connection.execute(
+            "INSERT OR IGNORE INTO card_blockers
+                (card_id, blocker_card_id, blocker_board_id, created_at_ms, resolved_at_ms)
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![card_id, blocker_card_id, blocker_board_id, now_ms()],
+        )?;
+        if card.column != Column::Blocked && card.column != Column::Done {
+            connection.execute(
+                "UPDATE cards SET column_key = 'blocked', owner = NULL,
+                                  blocked_reason = ?1, version = version + 1, updated_at_ms = ?2
+                  WHERE id = ?3",
+                params![
+                    format!("ждём карточку {blocker_card_id} (доска {blocker_board_id})"),
+                    now_ms(),
+                    card_id
+                ],
+            )?;
+        }
+        self.record_event(
+            &connection,
+            &card.board_id,
+            Some(card_id),
+            "card.blocked_by_external",
+            "api",
+            &serde_json::json!({
+                "blocker_card_id": blocker_card_id,
+                "blocker_board_id": blocker_board_id
+            })
+            .to_string(),
+        )?;
+        self.load_card(&connection, card_id)?
+            .ok_or_else(|| KanbanError::NotFound(card_id.to_owned()))
+    }
+
+    /// Блокеры карточки (включая снятые).
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn blockers(&self, card_id: &str) -> Result<Vec<CardBlocker>, KanbanError> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT card_id, blocker_card_id, blocker_board_id, created_at_ms, resolved_at_ms
+               FROM card_blockers WHERE card_id = ?1 ORDER BY created_at_ms",
+        )?;
+        let blockers = statement
+            .query_map(params![card_id], |row| {
+                Ok(CardBlocker {
+                    card_id: row.get(0)?,
+                    blocker_card_id: row.get(1)?,
+                    blocker_board_id: row.get(2)?,
+                    created_at_ms: row.get(3)?,
+                    resolved_at_ms: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(blockers)
+    }
+
+    /// Снять блокеры, закрытые этой карточкой, и вернуть в очередь освободившиеся карточки.
+    ///
+    /// Вызывается при переводе карточки в `merged`: карточка, у которой больше нет открытых
+    /// блокеров, возвращается в `ready` и снова доступна для claim.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn release_blocked_by(&self, blocker_card_id: &str) -> Result<Vec<Card>, KanbanError> {
+        let connection = self.lock();
+        self.release_blocked_by_conn(&connection, blocker_card_id)
+    }
+
+    /// То же без повторного захвата блокировки (вызывается из `move_card`).
+    fn release_blocked_by_conn(
+        &self,
+        connection: &Connection,
+        blocker_card_id: &str,
+    ) -> Result<Vec<Card>, KanbanError> {
+        let now = now_ms();
+        connection.execute(
+            "UPDATE card_blockers SET resolved_at_ms = ?1
+              WHERE blocker_card_id = ?2 AND resolved_at_ms IS NULL",
+            params![now, blocker_card_id],
+        )?;
+        let mut statement = connection
+            .prepare("SELECT DISTINCT card_id FROM card_blockers WHERE blocker_card_id = ?1")?;
+        let candidates = statement
+            .query_map(params![blocker_card_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+
+        let mut released = Vec::new();
+        for card_id in candidates {
+            let open: i64 = connection.query_row(
+                "SELECT COUNT(*) FROM card_blockers WHERE card_id = ?1 AND resolved_at_ms IS NULL",
+                params![card_id],
+                |row| row.get(0),
+            )?;
+            if open > 0 {
+                continue;
+            }
+            let card = match self.load_card(connection, &card_id)? {
+                Some(card) => card,
+                None => continue,
+            };
+            if card.column != Column::Blocked {
+                continue;
+            }
+            connection.execute(
+                "UPDATE cards SET column_key = 'ready', blocked_reason = NULL, owner = NULL,
+                                  version = version + 1, updated_at_ms = ?1
+                  WHERE id = ?2",
+                params![now, card_id],
+            )?;
+            self.record_event(
+                connection,
+                &card.board_id,
+                Some(&card_id),
+                "card.unblocked",
+                "scheduler",
+                &serde_json::json!({ "by_card": blocker_card_id }).to_string(),
+            )?;
+            if let Some(updated) = self.load_card(connection, &card_id)? {
+                released.push(updated);
+            }
+        }
+        Ok(released)
     }
 
     /// Взять следующую работу для роли: атомарный claim с проверкой WIP.
@@ -1772,5 +1952,114 @@ mod lease_tests {
         let fresh = store.events(&board.id, last_seq, 100).expect("события");
         assert_eq!(fresh.len(), 1);
         assert!(fresh[0].event_type.contains("moved"));
+    }
+}
+
+#[cfg(test)]
+mod blocker_tests {
+    use super::*;
+
+    fn store() -> KanbanStore {
+        KanbanStore::open_in_memory().expect("база")
+    }
+
+    fn card(store: &KanbanStore, board_id: &str, title: &str) -> Card {
+        let card = store
+            .create_card(NewCard {
+                board_id: board_id.to_owned(),
+                title: title.to_owned(),
+                description: String::new(),
+                role: Some("worker".to_owned()),
+                priority: 0,
+                acceptance: vec!["готово".to_owned()],
+                depends: Vec::new(),
+                session_id: None,
+                branch: None,
+            })
+            .expect("карточка");
+        store
+            .move_card(&card.id, Column::Ready, "manager", None)
+            .expect("ready")
+    }
+
+    #[test]
+    fn external_blocker_moves_card_to_blocked() {
+        let store = store();
+        let backend = store.create_board("ws-backend", "backend", 3).expect("1");
+        let frontend = store.create_board("ws-frontend", "frontend", 3).expect("2");
+        let api = card(&store, &backend.id, "ручка");
+        let view = card(&store, &frontend.id, "экран");
+
+        let blocked = store
+            .add_blocker(&view.id, &api.id, &backend.id)
+            .expect("блокер");
+        assert_eq!(blocked.column, Column::Blocked);
+        assert!(blocked.blocked_reason.unwrap_or_default().contains(&api.id));
+
+        let blockers = store.blockers(&view.id).expect("блокеры");
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].blocker_board_id, backend.id);
+        assert!(blockers[0].resolved_at_ms.is_none());
+    }
+
+    #[test]
+    fn merging_blocker_releases_dependent_card() {
+        let store = store();
+        let backend = store.create_board("ws-backend", "backend", 3).expect("1");
+        let frontend = store.create_board("ws-frontend", "frontend", 3).expect("2");
+        let api = card(&store, &backend.id, "ручка");
+        let view = card(&store, &frontend.id, "экран");
+        store
+            .add_blocker(&view.id, &api.id, &backend.id)
+            .expect("блокер");
+
+        // Ведём блокер до merged.
+        for to in [
+            Column::InProgress,
+            Column::Review,
+            Column::Testing,
+            Column::ReadyToMerge,
+        ] {
+            store.move_card(&api.id, to, "worker", None).expect("шаг");
+        }
+        store.complete_acceptance(&api.id, 0).expect("критерий");
+        store
+            .move_card(&api.id, Column::Done, "manager", None)
+            .expect("merge");
+
+        let released_card = store.get_card(&view.id).expect("чтение").expect("есть");
+        assert_eq!(
+            released_card.column,
+            Column::Ready,
+            "зависимая вернулась в очередь"
+        );
+        assert!(released_card.blocked_reason.is_none());
+        let blockers = store.blockers(&view.id).expect("блокеры");
+        assert!(blockers[0].resolved_at_ms.is_some());
+    }
+
+    #[test]
+    fn two_blockers_require_both_to_release() {
+        let store = store();
+        let backend = store.create_board("ws-backend", "backend", 3).expect("1");
+        let frontend = store.create_board("ws-frontend", "frontend", 3).expect("2");
+        let first = card(&store, &backend.id, "ручка 1");
+        let second = card(&store, &backend.id, "ручка 2");
+        let view = card(&store, &frontend.id, "экран");
+        store
+            .add_blocker(&view.id, &first.id, &backend.id)
+            .expect("1");
+        store
+            .add_blocker(&view.id, &second.id, &backend.id)
+            .expect("2");
+
+        let released = store.release_blocked_by(&first.id).expect("освобождение");
+        assert!(released.is_empty(), "второй блокер ещё открыт");
+        let still = store.get_card(&view.id).expect("чтение").expect("есть");
+        assert_eq!(still.column, Column::Blocked);
+
+        let released = store.release_blocked_by(&second.id).expect("освобождение");
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].id, view.id);
     }
 }

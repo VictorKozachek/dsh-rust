@@ -196,6 +196,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/incidents/{id}/resolve", post(routes::resolve_incident))
         .route("/v1/cards/{id}", get(routes::get_card))
         .route("/v1/cards/{id}/move", post(routes::move_card))
+        .route(
+            "/v1/cards/{id}/blockers",
+            get(routes::list_card_blockers).post(routes::add_card_blocker),
+        )
+        .route(
+            "/v1/cards/{id}/release",
+            post(routes::release_card_blockers),
+        )
         .route("/v1/cards/{id}/nack", post(routes::nack_card))
         .route(
             "/v1/cards/{id}/acceptance/{position}/complete",
