@@ -2373,3 +2373,200 @@ pub async fn board_page(
     }
     response
 }
+
+/// Запрос материализации плана цели в карточки доски.
+#[derive(Debug, Deserialize)]
+pub struct MaterializePlanRequest {
+    /// Доска, на которую кладём карточки.
+    pub board_id: String,
+}
+
+/// `POST /v1/goals/{id}/plan/materialize` — превратить шаги плана в карточки доски.
+///
+/// Каждая карточка получает роль шага, критерий приёмки «готово» и зависимость от предыдущего шага,
+/// так что диспетчер не может взять шаг раньше, чем закрыт предыдущий.
+pub async fn materialize_plan(
+    State(state): State<Arc<AppState>>,
+    Path(goal_id): Path<String>,
+    Json(request): Json<MaterializePlanRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let goals = state.goals.clone();
+    let goal = tokio::task::spawn_blocking(move || goals.get(&goal_id))
+        .await
+        .map_err(|error| internal(format!("чтение цели упало: {error}")))?
+        .map_err(goal_error)?
+        .ok_or_else(|| ApiError::not_found("цель не найдена".to_owned()))?;
+
+    if goal.plan.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "goal_rule",
+            "у цели нет плана: сначала задай шаги",
+        ));
+    }
+
+    let store = state.kanban.clone();
+    let board_id = request.board_id.clone();
+    let goal_title = goal.title.clone();
+    let goal_id_value = goal.id.clone();
+    let mut created = Vec::new();
+    let mut previous: Option<String> = None;
+    let mut steps = Vec::new();
+
+    for step in &goal.plan {
+        if let Some(card_id) = &step.card_id {
+            previous = Some(card_id.clone());
+            steps.push(json!({ "position": step.position, "card_id": card_id, "existing": true }));
+            continue;
+        }
+        let title = step.title.clone();
+        let role = step.role.clone();
+        let description = format!("Шаг плана цели «{goal_title}».");
+        let depends: Vec<String> = previous.iter().cloned().collect();
+        let store = store.clone();
+        let board = board_id.clone();
+        let card = tokio::task::spawn_blocking(move || {
+            store.create_card(dsh_kanban::NewCard {
+                board_id: board,
+                title,
+                description,
+                role,
+                priority: 0,
+                acceptance: vec!["шаг выполнен и проверен".to_owned()],
+                depends,
+                session_id: None,
+                branch: None,
+            })
+        })
+        .await
+        .map_err(|error| internal(format!("создание карточки упало: {error}")))?
+        .map_err(kanban_error)?;
+
+        let goal_id = goal_id_value.clone();
+        let card_id = card.id.clone();
+        let position = step.position;
+        let goals = state.goals.clone();
+        tokio::task::spawn_blocking(move || goals.set_step_card(&goal_id, position, &card_id))
+            .await
+            .map_err(|error| internal(format!("привязка карточки упала: {error}")))?
+            .map_err(goal_error)?;
+
+        previous = Some(card.id.clone());
+        created.push(card.id.clone());
+        steps.push(json!({ "position": step.position, "card_id": card.id, "existing": false }));
+    }
+
+    Ok(Json(json!({ "created": created, "steps": steps })))
+}
+
+/// Запрос продвижения доски.
+#[derive(Debug, Deserialize)]
+pub struct AdvanceRequest {
+    /// Роль, за которую выдаём работу (по умолчанию `worker`).
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Воркспейс: в нём ищем сессию роли. Если не задан — доска ищется по всем.
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+}
+
+/// `POST /v1/boards/{id}/advance` — диспетчер: взять готовую работу и отправить наряд в сессию роли.
+///
+/// Это детерминированная половина автопилота: claim карточки, поиск живой сессии роли, наряд
+/// (сообщение `order`) с критериями приёмки. Решение «сделано или нет» остаётся за ревью-гейтом.
+pub async fn advance_board(
+    State(state): State<Arc<AppState>>,
+    Path(board_id): Path<String>,
+    Json(request): Json<AdvanceRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let role = request.role.clone().unwrap_or_else(|| "worker".to_owned());
+    let store = state.kanban.clone();
+    let board_for_cards = board_id.clone();
+    let cards = tokio::task::spawn_blocking(move || {
+        store.list_cards(&board_for_cards, Some(dsh_kanban::Column::Ready))
+    })
+    .await
+    .map_err(|error| internal(format!("список карточек упал: {error}")))?
+    .map_err(kanban_error)?;
+
+    let mut issued = Vec::new();
+    let mut skipped = Vec::new();
+
+    for card in cards {
+        let card_role = card.role.clone().unwrap_or_else(|| role.clone());
+        if card_role != role {
+            continue;
+        }
+        let Some(workspace_id) = request
+            .workspace_id
+            .clone()
+            .or_else(|| card.session_id.clone())
+        else {
+            skipped.push(json!({ "card_id": card.id, "reason": "не известен воркспейс" }));
+            continue;
+        };
+        let Some(session) = state.find_session_by_role(&workspace_id, &role).await else {
+            skipped.push(json!({ "card_id": card.id, "reason": "нет живой сессии роли" }));
+            continue;
+        };
+
+        // Назначаем исполнителя и переводим в работу.
+        let store = state.kanban.clone();
+        let card_id = card.id.clone();
+        let owner = session.id.clone();
+        let moved = match tokio::task::spawn_blocking(move || {
+            store.move_card(&card_id, dsh_kanban::Column::InProgress, &owner, None)
+        })
+        .await
+        {
+            Ok(Ok(card)) => card,
+            // Зависимости и WIP — штатный отказ: карточка остаётся в очереди, проход продолжается.
+            Ok(Err(dsh_kanban::KanbanError::Rule(reason))) => {
+                skipped.push(json!({ "card_id": card.id, "reason": reason }));
+                continue;
+            }
+            Ok(Err(dsh_kanban::KanbanError::WipLimit(limit))) => {
+                skipped.push(json!({ "card_id": card.id, "reason": format!("WIP-лимит {limit}") }));
+                continue;
+            }
+            Ok(Err(error)) => return Err(kanban_error(error)),
+            Err(error) => return Err(internal(format!("claim упал: {error}"))),
+        };
+
+        // Наряд уходит в сессию через вертикаль/канал: цель + критерии приёмки.
+        let acceptance: Vec<String> = moved
+            .acceptance
+            .iter()
+            .map(|item| item.text.clone())
+            .collect();
+        let store = state.channels.clone();
+        let workspace = workspace_id.clone();
+        let from = "dispatcher".to_owned();
+        let to = session.id.clone();
+        let title = moved.title.clone();
+        let payload =
+            json!({ "card_id": moved.id, "acceptance": acceptance, "board_id": board_id });
+        let message = tokio::task::spawn_blocking(move || {
+            let channel = store.direct_channel(&workspace, &from, &to)?;
+            store.post_typed_message(
+                &channel.id,
+                &from,
+                &title,
+                &[],
+                dsh_channel::MessageKind::Order,
+                payload,
+            )
+        })
+        .await
+        .map_err(|error| internal(format!("наряд упал: {error}")))?
+        .map_err(channel_error)?;
+
+        issued.push(json!({
+            "card_id": moved.id,
+            "session_id": session.id,
+            "message_id": message.id,
+        }));
+    }
+
+    Ok(Json(json!({ "issued": issued, "skipped": skipped })))
+}

@@ -403,6 +403,33 @@ impl GoalStore {
             .ok_or_else(|| GoalError::NotFound(id.to_owned()))
     }
 
+    /// Привязать карточку доски к шагу плана (после материализации плана).
+    ///
+    /// # Errors
+    ///
+    /// [`GoalError::Rule`], если шага нет.
+    pub fn set_step_card(
+        &self,
+        id: &str,
+        position: usize,
+        card_id: &str,
+    ) -> Result<Goal, GoalError> {
+        let connection = self.lock();
+        let changed = connection.execute(
+            "UPDATE goal_plan SET card_id = ?1 WHERE goal_id = ?2 AND position = ?3",
+            params![card_id, id, position as i64],
+        )?;
+        if changed == 0 {
+            return Err(GoalError::Rule(format!("шага {position} нет в плане")));
+        }
+        connection.execute(
+            "UPDATE goals SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms(), id],
+        )?;
+        self.load(&connection, id)?
+            .ok_or_else(|| GoalError::NotFound(id.to_owned()))
+    }
+
     /// Отметить шаг плана выполненным.
     ///
     /// # Errors
