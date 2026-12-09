@@ -56,6 +56,50 @@ impl FfiError {
     }
 }
 
+/// Подписчик на поток обзора (`/v1/overview/events`).
+///
+/// Реализуется на стороне платформы (Swift/Kotlin). Вызывается из фонового потока — UI должен
+/// переключиться на свой main/UI-диспетчер сам.
+#[uniffi::export(callback_interface)]
+pub trait OverviewListener: Send + Sync {
+    /// Кадр обзора: JSON того же вида, что отдаёт `GET /v1/overview`.
+    fn on_overview(&self, snapshot_json: String);
+    /// Поток прервался; `code` — `network` или `http_<status>`; клиенту стоит переподключиться.
+    fn on_error(&self, code: String, detail: String);
+}
+
+/// Живая подписка на обзор. Остановить — `stop()`; при потере ссылки поток завершается.
+#[derive(uniffi::Object)]
+pub struct OverviewWatch {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for OverviewWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OverviewWatch").finish_non_exhaustive()
+    }
+}
+
+#[uniffi::export]
+impl OverviewWatch {
+    /// Остановить поток. Повторный вызов безопасен.
+    pub fn stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut guard) = self.task.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for OverviewWatch {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Клиент сервиса DSH для нативных приложений.
 #[derive(uniffi::Object, Debug)]
 pub struct DshClient {
@@ -265,6 +309,77 @@ impl DshClient {
         Ok(value.to_string())
     }
 
+    /// Подписаться на поток обзора: колбэк вызывается на каждый кадр (раз в 2 секунды на сервере).
+    ///
+    /// Возвращает ручку — её нужно вызвать `stop()` при уходе с экрана, иначе поток продолжит работать.
+    /// При обрыве приходит `on_error`, после чего подписка завершается: клиент решает, переподключаться ли.
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::Config`] не возникает; ошибки транспорта приходят через `on_error`.
+    pub fn watch_overview(&self, listener: Box<dyn OverviewListener>) -> Arc<OverviewWatch> {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = Arc::new(OverviewWatch {
+            stop: stop.clone(),
+            task: std::sync::Mutex::new(None),
+        });
+        let url = format!("{}/v1/overview/events", self.base);
+        let token = self.token.clone();
+        let http = self.http.clone();
+        let handle = spawn_background(async move {
+            use futures_util::StreamExt;
+            let request = http
+                .get(&url)
+                .header("authorization", format!("Bearer {token}"));
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    listener.on_error("network".to_owned(), error.to_string());
+                    return;
+                }
+            };
+            if !response.status().is_success() {
+                listener.on_error(
+                    format!("http_{}", response.status().as_u16()),
+                    "поток недоступен".to_owned(),
+                );
+                return;
+            }
+            let mut stream = response.bytes_stream();
+            let mut buffer = String::new();
+            while let Some(chunk) = stream.next().await {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                match chunk {
+                    Ok(bytes) => buffer.push_str(&String::from_utf8_lossy(&bytes)),
+                    Err(error) => {
+                        listener.on_error("network".to_owned(), error.to_string());
+                        return;
+                    }
+                }
+                while let Some(index) = buffer.find("\n\n") {
+                    let frame = buffer[..index].to_owned();
+                    buffer.drain(..index + 2);
+                    for line in frame.lines() {
+                        if let Some(data) = line.strip_prefix("data: ") {
+                            listener.on_overview(data.to_owned());
+                        }
+                    }
+                }
+            }
+            if !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                listener.on_error("network".to_owned(), "поток закрыт сервером".to_owned());
+            }
+        });
+        if let Some(handle) = handle
+            && let Ok(mut guard) = watch.task.lock()
+        {
+            *guard = Some(handle);
+        }
+        watch
+    }
+
     /// Отправить сообщение по имени сессии (JSON).
     ///
     /// # Errors
@@ -288,6 +403,33 @@ impl DshClient {
             .await?;
         Ok(value.to_string())
     }
+}
+
+/// Рантайм для фоновых потоков, когда снаружи нет текущего (например, вызов из Kotlin/Swift).
+/// Живёт до конца процесса: статики не дропаются, поэтому не ловим «runtime dropped in async context».
+fn background_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Запустить фоновую задачу: в текущем рантайме, если он есть, иначе — в фоновом.
+fn spawn_background<F>(future: F) -> Option<tokio::task::JoinHandle<()>>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return Some(handle.spawn(future));
+    }
+    background_runtime().map(|runtime| runtime.spawn(future))
 }
 
 uniffi::setup_scaffolding!();
@@ -412,5 +554,81 @@ mod tests {
     fn trailing_slash_is_trimmed() {
         let base = normalize_base("http://127.0.0.1:7822/").expect("нормализация");
         assert_eq!(base, "http://127.0.0.1:7822");
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    struct Collector {
+        frames: Arc<StdMutex<Vec<String>>>,
+        errors: Arc<StdMutex<Vec<(String, String)>>>,
+    }
+
+    impl OverviewListener for Collector {
+        fn on_overview(&self, snapshot_json: String) {
+            self.frames.lock().expect("lock").push(snapshot_json);
+        }
+        fn on_error(&self, code: String, detail: String) {
+            self.errors.lock().expect("lock").push((code, detail));
+        }
+    }
+
+    async fn start_sse_stub() -> (String, tokio::task::JoinHandle<()>) {
+        use axum::Router;
+        use axum::routing::get;
+
+        async fn events() -> impl axum::response::IntoResponse {
+            use axum::response::sse::{Event, Sse};
+            use futures_util::stream;
+            let frames = (0..3).map(|index| {
+                Ok::<_, std::convert::Infallible>(
+                    Event::default()
+                        .event("overview")
+                        .data(format!("{{\"tick\":{index}}}")),
+                )
+            });
+            Sse::new(stream::iter(frames))
+        }
+
+        let app = Router::new().route("/v1/overview/events", get(events));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_receives_frames_and_stops() {
+        let (base, server) = start_sse_stub().await;
+        let client = DshClient::new(base, "t".to_owned()).expect("клиент");
+        let frames = Arc::new(StdMutex::new(Vec::new()));
+        let errors = Arc::new(StdMutex::new(Vec::new()));
+        let listener = Box::new(Collector {
+            frames: frames.clone(),
+            errors: errors.clone(),
+        });
+
+        let watch = client.watch_overview(listener);
+        for _ in 0..50 {
+            if frames.lock().expect("lock").len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let received = frames.lock().expect("lock").clone();
+        assert!(received.len() >= 3, "{received:?}");
+        assert!(received[0].contains("\"tick\":0"), "{received:?}");
+
+        watch.stop();
+        watch.stop(); // повторный вызов безопасен
+        server.abort();
     }
 }

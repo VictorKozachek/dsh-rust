@@ -17,6 +17,7 @@
 | `sessions()` | сессии |
 | `teams()` / `team_status(id)` | команды и статус команды |
 | `send_message(workspaceId, from, to, body)` | сообщение по имени сессии |
+| `watch_overview(listener)` | живой поток обзора через SSE; возвращает `OverviewWatch` |
 
 Ошибки типизированы: `FfiError.Network` (нет сети/таймаут), `FfiError.Http {status, detail}`
 (problem+json от сервера), `FfiError.Config` (пустой или неверный адрес). У ошибки есть `code()`:
