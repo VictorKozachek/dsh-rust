@@ -131,6 +131,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/inbox/{session}", get(routes::get_inbox))
         .route("/v1/inbox/{session}/ack", post(routes::ack_inbox))
+        .route(
+            "/v1/inbox/{session}/priority",
+            post(routes::inbox_set_priority),
+        )
+        .route("/v1/inbox/{session}/reorder", post(routes::inbox_reorder))
         .route("/v1/messages", post(routes::send_message_by_name))
         .route("/v1/names/{name}", get(routes::resolve_name))
         .route("/v1/orders", post(routes::create_order))

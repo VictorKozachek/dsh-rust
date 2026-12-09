@@ -205,6 +205,10 @@ pub struct InboxItem {
     pub message: Message,
     /// Статус доставки.
     pub status: DeliveryStatus,
+    /// Приоритет доставки (больше — раньше в очереди).
+    pub priority: i32,
+    /// Позиция в очереди получателя.
+    pub position: i64,
 }
 
 const SCHEMA: &str = r#"
@@ -243,6 +247,8 @@ CREATE TABLE IF NOT EXISTS deliveries (
     message_id TEXT NOT NULL,
     recipient TEXT NOT NULL,
     status TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    position INTEGER NOT NULL DEFAULT 0,
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY (message_id, recipient)
 );
@@ -283,6 +289,12 @@ impl ChannelStore {
 
     fn from_connection(connection: Connection) -> Result<Self, ChannelError> {
         connection.execute_batch(SCHEMA)?;
+        for statement in [
+            "ALTER TABLE deliveries ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE deliveries ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let _ = connection.execute(statement, []);
+        }
         Ok(Self {
             conn: Mutex::new(connection),
         })
@@ -455,10 +467,22 @@ impl ChannelStore {
             if member == from {
                 continue;
             }
+            let next_position: i64 = connection.query_row(
+                "SELECT COALESCE(MAX(position), 0) + 1 FROM deliveries WHERE recipient = ?1",
+                params![member],
+                |row| row.get(0),
+            )?;
             connection.execute(
-                "INSERT OR IGNORE INTO deliveries (message_id, recipient, status, updated_at_ms)
-                 VALUES (?1, ?2, 'queued', ?3)",
-                params![message.id, member, now_ms()],
+                "INSERT OR IGNORE INTO deliveries
+                    (message_id, recipient, status, priority, position, updated_at_ms)
+                 VALUES (?1, ?2, 'queued', ?3, ?4, ?5)",
+                params![
+                    message.id,
+                    member,
+                    default_priority(kind),
+                    next_position,
+                    now_ms()
+                ],
             )?;
         }
         Ok(message)
@@ -473,10 +497,10 @@ impl ChannelStore {
         let connection = self.lock();
         let mut statement = connection.prepare(
             "SELECT m.id, m.channel_id, m.seq, m.from_member, m.body, m.refs, m.created_at_ms,
-                    d.status, m.kind, m.payload
+                    d.status, m.kind, m.payload, d.priority, d.position
                FROM deliveries d JOIN messages m ON m.id = d.message_id
               WHERE d.recipient = ?1 AND d.status = 'queued'
-              ORDER BY m.created_at_ms",
+              ORDER BY d.priority DESC, d.position ASC, m.created_at_ms",
         )?;
         let items = statement
             .query_map(params![recipient], |row| {
@@ -491,6 +515,8 @@ impl ChannelStore {
                     row.get::<_, String>(7)?,
                     row.get::<_, String>(8)?,
                     row.get::<_, String>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, i64>(11)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -498,7 +524,20 @@ impl ChannelStore {
         Ok(items
             .into_iter()
             .map(
-                |(id, channel_id, seq, from, body, refs, created_at_ms, status, kind, payload)| {
+                |(
+                    id,
+                    channel_id,
+                    seq,
+                    from,
+                    body,
+                    refs,
+                    created_at_ms,
+                    status,
+                    kind,
+                    payload,
+                    row_priority,
+                    row_position,
+                )| {
                     InboxItem {
                         message: Message {
                             id,
@@ -517,10 +556,157 @@ impl ChannelStore {
                             "read" => DeliveryStatus::Read,
                             _ => DeliveryStatus::Queued,
                         },
+                        priority: row_priority as i32,
+                        position: row_position,
                     }
                 },
             )
             .collect())
+    }
+
+    /// Очередь получателя без повторного захвата блокировки.
+    fn inbox_inner(
+        &self,
+        connection: &Connection,
+        recipient: &str,
+    ) -> Result<Vec<InboxItem>, ChannelError> {
+        let mut statement = connection.prepare(
+            "SELECT m.id, m.channel_id, m.seq, m.from_member, m.body, m.refs, m.created_at_ms,
+                    d.status, m.kind, m.payload, d.priority, d.position
+               FROM deliveries d JOIN messages m ON m.id = d.message_id
+              WHERE d.recipient = ?1 AND d.status = 'queued'
+              ORDER BY d.priority DESC, d.position ASC, m.created_at_ms",
+        )?;
+        let items = statement
+            .query_map(params![recipient], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, i64>(11)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(items
+            .into_iter()
+            .map(
+                |(
+                    id,
+                    channel_id,
+                    seq,
+                    from,
+                    body,
+                    refs,
+                    created_at_ms,
+                    status,
+                    kind,
+                    payload,
+                    row_priority,
+                    row_position,
+                )| InboxItem {
+                    message: Message {
+                        id,
+                        channel_id,
+                        from,
+                        body,
+                        refs: serde_json::from_str(&refs).unwrap_or_default(),
+                        kind: MessageKind::parse(&kind),
+                        payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
+                        seq,
+                        created_at_ms,
+                    },
+                    status: match status.as_str() {
+                        "delivered" => DeliveryStatus::Delivered,
+                        "read" => DeliveryStatus::Read,
+                        _ => DeliveryStatus::Queued,
+                    },
+                    priority: row_priority as i32,
+                    position: row_position,
+                },
+            )
+            .collect())
+    }
+
+    /// Участники канала.
+    ///
+    /// # Errors
+    ///
+    /// Ошибки базы.
+    pub fn channel_members(&self, channel_id: &str) -> Result<Vec<String>, ChannelError> {
+        let connection = self.lock();
+        let mut statement = connection
+            .prepare("SELECT member FROM members WHERE channel_id = ?1 ORDER BY member")?;
+        let members = statement
+            .query_map(params![channel_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(members)
+    }
+
+    /// Поставить приоритет доставке: чем больше, тем раньше сообщение в очереди получателя.
+    ///
+    /// # Errors
+    ///
+    /// [`ChannelError::NotFound`], если доставки нет.
+    pub fn set_priority(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        priority: i64,
+    ) -> Result<(), ChannelError> {
+        let connection = self.lock();
+        let changed = connection.execute(
+            "UPDATE deliveries SET priority = ?1, updated_at_ms = ?2
+              WHERE message_id = ?3 AND recipient = ?4",
+            params![priority, now_ms(), message_id, recipient],
+        )?;
+        if changed == 0 {
+            return Err(ChannelError::NotFound(format!(
+                "доставка {message_id} → {recipient}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Переставить сообщение в очереди получателя: `position = 0` — в начало.
+    ///
+    /// Перестановка явная и меняет только позиции внутри очереди: приоритеты остаются как были.
+    ///
+    /// # Errors
+    ///
+    /// [`ChannelError::NotFound`], если сообщения нет в очереди получателя.
+    pub fn reorder(
+        &self,
+        recipient: &str,
+        message_id: &str,
+        position: usize,
+    ) -> Result<Vec<String>, ChannelError> {
+        let connection = self.lock();
+        let queued = self.inbox_inner(&connection, recipient)?;
+        let mut ids: Vec<String> = queued.iter().map(|item| item.message.id.clone()).collect();
+        if !ids.iter().any(|id| id == message_id) {
+            return Err(ChannelError::NotFound(format!(
+                "сообщения {message_id} нет в очереди {recipient}"
+            )));
+        }
+        ids.retain(|id| id != message_id);
+        let index = position.min(ids.len());
+        ids.insert(index, message_id.to_owned());
+        for (index, id) in ids.iter().enumerate() {
+            connection.execute(
+                "UPDATE deliveries SET position = ?1, updated_at_ms = ?2
+                  WHERE message_id = ?3 AND recipient = ?4",
+                params![index as i64, now_ms(), id, recipient],
+            )?;
+        }
+        Ok(ids)
     }
 
     /// Подтвердить доставку/прочтение сообщения.
@@ -710,6 +896,15 @@ impl ChannelStore {
     }
 }
 
+/// Приоритет по виду сообщения: наряд важнее отчёта, отчёт — важнее обычного сообщения.
+fn default_priority(kind: MessageKind) -> i64 {
+    match kind {
+        MessageKind::Order => 100,
+        MessageKind::Report => 50,
+        MessageKind::Message => 0,
+    }
+}
+
 /// Случайный суффикс.
 fn suffix() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -806,6 +1001,105 @@ mod tests {
         let error = store
             .post_message("ch-nope", "a", "текст", &[])
             .expect_err("нет канала");
+        assert!(matches!(error, ChannelError::NotFound(_)));
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn store() -> ChannelStore {
+        ChannelStore::open_in_memory().expect("база")
+    }
+
+    fn channel(store: &ChannelStore) -> Channel {
+        store.direct_channel("ws-1", "a", "b").expect("канал")
+    }
+
+    #[test]
+    fn priority_orders_inbox_before_position() {
+        let store = store();
+        let channel = channel(&store);
+        let first = store
+            .post_message(&channel.id, "a", "обычное", &[])
+            .expect("сообщение");
+        let order = store
+            .post_typed_message(
+                &channel.id,
+                "a",
+                "наряд",
+                &[],
+                MessageKind::Order,
+                serde_json::json!({}),
+            )
+            .expect("наряд");
+        let last_id = store
+            .post_message(&channel.id, "a", "ещё обычное", &[])
+            .expect("сообщение")
+            .id;
+
+        // Наряд по умолчанию важнее обычных сообщений, хотя пришёл вторым.
+        let inbox = store.inbox("b").expect("очередь");
+        assert_eq!(inbox[0].message.id, order.id);
+        assert_eq!(inbox[0].priority, 100);
+        assert_eq!(inbox[1].message.id, first.id);
+        assert_eq!(inbox[2].message.id, last_id);
+    }
+
+    #[test]
+    fn reorder_moves_message_to_top() {
+        let store = store();
+        let channel = channel(&store);
+        let one = store
+            .post_message(&channel.id, "a", "первое", &[])
+            .expect("1");
+        let two = store
+            .post_message(&channel.id, "a", "второе", &[])
+            .expect("2");
+        let three = store
+            .post_message(&channel.id, "a", "третье", &[])
+            .expect("3");
+
+        let order = store.reorder("b", &three.id, 0).expect("перестановка");
+        assert_eq!(
+            order,
+            vec![three.id.clone(), one.id.clone(), two.id.clone()]
+        );
+
+        let inbox = store.inbox("b").expect("очередь");
+        assert_eq!(inbox[0].message.id, three.id);
+        assert_eq!(inbox[2].message.id, two.id);
+    }
+
+    #[test]
+    fn set_priority_moves_message_up() {
+        let store = store();
+        let channel = channel(&store);
+        let one = store
+            .post_message(&channel.id, "a", "первое", &[])
+            .expect("1");
+        let two = store
+            .post_message(&channel.id, "a", "второе", &[])
+            .expect("2");
+
+        store.set_priority("b", &two.id, 10).expect("приоритет");
+        let inbox = store.inbox("b").expect("очередь");
+        assert_eq!(inbox[0].message.id, two.id);
+        assert_eq!(inbox[0].priority, 10);
+        assert_eq!(inbox[1].message.id, one.id);
+    }
+
+    #[test]
+    fn reorder_unknown_message_is_not_found() {
+        let store = store();
+        let channel = channel(&store);
+        store
+            .post_message(&channel.id, "a", "одно", &[])
+            .expect("1");
+        let error = store
+            .reorder("b", "msg-nope", 0)
+            .expect_err("нет сообщения");
         assert!(matches!(error, ChannelError::NotFound(_)));
     }
 }

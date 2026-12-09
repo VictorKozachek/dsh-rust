@@ -1574,6 +1574,9 @@ pub struct PostChannelMessage {
     /// Ссылки.
     #[serde(default)]
     pub refs: Vec<String>,
+    /// Приоритет доставки (по умолчанию — по виду сообщения: наряд 100, отчёт 50, прочее 0).
+    #[serde(default)]
+    pub priority: Option<i64>,
 }
 
 /// `POST /v1/channels/{id}/messages` — отправить сообщение.
@@ -1583,8 +1586,20 @@ pub async fn post_channel_message(
     Json(request): Json<PostChannelMessage>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let store = state.channels.clone();
+    let priority = request.priority;
     let message = tokio::task::spawn_blocking(move || {
-        store.post_message(&channel_id, &request.from, &request.body, &request.refs)
+        let message =
+            store.post_message(&channel_id, &request.from, &request.body, &request.refs)?;
+        if let Some(priority) = priority {
+            // Приоритет ставим всем получателям канала, кроме отправителя.
+            for recipient in store.channel_members(&channel_id)? {
+                if recipient == request.from {
+                    continue;
+                }
+                store.set_priority(&recipient, &message.id, priority)?;
+            }
+        }
+        Ok::<_, dsh_channel::ChannelError>(message)
     })
     .await
     .map_err(|error| internal(format!("отправка упала: {error}")))?
@@ -2758,4 +2773,72 @@ pub async fn resume_goal(
     }
 
     Ok(Json(json!({ "goal": goal, "released": released })))
+}
+
+/// Запрос приоритета доставки.
+#[derive(Debug, Deserialize)]
+pub struct PriorityRequest {
+    /// Сообщение.
+    pub message_id: String,
+    /// Приоритет: больше — раньше в очереди.
+    pub priority: i64,
+}
+
+/// `POST /v1/inbox/{session}/priority` — поставить приоритет сообщению в очереди.
+pub async fn inbox_set_priority(
+    State(state): State<Arc<AppState>>,
+    Path(session): Path<String>,
+    Json(request): Json<PriorityRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.channels.clone();
+    let session_id = session.clone();
+    tokio::task::spawn_blocking(move || {
+        store.set_priority(&session_id, &request.message_id, request.priority)
+    })
+    .await
+    .map_err(|error| internal(format!("приоритет упал: {error}")))?
+    .map_err(channel_error)?;
+    let (status, inbox) = inbox_after(&state, &session).await?;
+    Ok(Json(
+        json!({ "ok": true, "status": status, "items": inbox }),
+    ))
+}
+
+/// Запрос перестановки в очереди.
+#[derive(Debug, Deserialize)]
+pub struct ReorderRequest {
+    /// Сообщение, которое двигаем.
+    pub message_id: String,
+    /// Куда: 0 — в начало очереди.
+    pub position: usize,
+}
+
+/// `POST /v1/inbox/{session}/reorder` — переставить сообщение в очереди получателя.
+pub async fn inbox_reorder(
+    State(state): State<Arc<AppState>>,
+    Path(session): Path<String>,
+    Json(request): Json<ReorderRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let store = state.channels.clone();
+    let session_id = session.clone();
+    let order = tokio::task::spawn_blocking(move || {
+        store.reorder(&session_id, &request.message_id, request.position)
+    })
+    .await
+    .map_err(|error| internal(format!("перестановка упала: {error}")))?
+    .map_err(channel_error)?;
+    let (_, inbox) = inbox_after(&state, &session).await?;
+    Ok(Json(json!({ "order": order, "items": inbox })))
+}
+
+/// Текущая очередь получателя (для ответов на изменение порядка).
+async fn inbox_after(state: &Arc<AppState>, session: &str) -> Result<(usize, Value), ApiError> {
+    let store = state.channels.clone();
+    let session_id = session.to_owned();
+    let items = tokio::task::spawn_blocking(move || store.inbox(&session_id))
+        .await
+        .map_err(|error| internal(format!("чтение входящих упало: {error}")))?
+        .map_err(channel_error)?;
+    let count = items.len();
+    Ok((count, json!(items)))
 }
