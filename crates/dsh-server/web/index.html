@@ -18,7 +18,12 @@
   <button class="ghost small" id="refresh" title="Обновить">⟳</button>
 </nav>
 <div id="token">
-  <div class="muted" style="font-size:12px;margin-bottom:8px">Нужен токен демона (лежит в каталоге данных, `server/token`).</div>
+  <div class="muted" style="font-size:12px;margin-bottom:8px">
+    Токен демона: <code>bin/dsh-board.sh token</code> (или <code>bin/dsh-board.sh copy-token</code>).
+    Файл лежит в каталоге данных: <code>.dsh-data/server/token</code> при запуске из репозитория,
+    иначе <code>~/Library/Application Support/dsh-rust/server/token</code>.
+    С этой машины токен обычно не нужен — он приходит cookie.
+  </div>
   <input id="tokenInput" type="password" placeholder="токен" autocomplete="off">
   <button class="primary" id="tokenSave">Подключиться</button>
 </div>
