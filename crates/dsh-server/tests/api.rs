@@ -4208,7 +4208,7 @@ async fn web_client_is_served() {
 
     for (path, expected_type, marker) in [
         ("/app", "text/html", "DSH"),
-        ("/app/app.js", "text/javascript", "/v1/teams"),
+        ("/app/app.js", "text/javascript", "/v1/workspaces"),
         ("/app/styles.css", "text/css", "--bg"),
     ] {
         let response = router
