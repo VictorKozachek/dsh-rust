@@ -2979,3 +2979,112 @@ async fn autopilot_pass_and_goal_stop_crank() {
     .await;
     assert_eq!(card["card"]["column"], "ready", "{card}");
 }
+
+/// Очередь входящих: приоритет и перестановка.
+#[tokio::test]
+async fn inbox_queue_priority_and_reorder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("каталог");
+    let (_, workspace) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = workspace["workspace"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let (_, session) = call(
+        router.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "worker-1" })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+
+    // Канал и три сообщения: у второго повышенный приоритет.
+    let (_, channel) = call(
+        router.clone(),
+        "POST",
+        "/v1/channels",
+        Some(TOKEN),
+        Some(json!({
+            "workspace_id": workspace_id,
+            "name": "#work",
+            "kind": "group",
+            "members": ["manager", session_id]
+        })),
+    )
+    .await;
+    let channel_id = channel["channel"]["id"].as_str().expect("id").to_owned();
+
+    let mut ids = Vec::new();
+    for body in ["первое", "второе", "третье"] {
+        let (_, message) = call(
+            router.clone(),
+            "POST",
+            &format!("/v1/channels/{channel_id}/messages"),
+            Some(TOKEN),
+            Some(json!({ "from": "manager", "body": body })),
+        )
+        .await;
+        ids.push(message["message"]["id"].as_str().expect("id").to_owned());
+    }
+
+    // По умолчанию порядок — по времени.
+    let (_, inbox) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/inbox/{session_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(inbox["items"][0]["message"]["body"], "первое");
+
+    // Приоритет поднимает второе сообщение наверх.
+    let (status, bumped) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/inbox/{session_id}/priority"),
+        Some(TOKEN),
+        Some(json!({ "message_id": ids[1], "priority": 100 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bumped}");
+    assert_eq!(bumped["items"][0]["message"]["body"], "второе");
+    assert_eq!(bumped["items"][0]["priority"], 100);
+
+    // Явная перестановка: третье — в начало.
+    let (status, reordered) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/inbox/{session_id}/reorder"),
+        Some(TOKEN),
+        Some(json!({ "message_id": ids[2], "position": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reordered}");
+    // Приоритет по-прежнему важнее позиции: второе (100) остаётся первым.
+    assert_eq!(reordered["items"][0]["message"]["body"], "второе");
+    assert_eq!(reordered["items"][1]["message"]["body"], "третье");
+
+    // Перестановка внутри одного приоритета меняет местами.
+    let (_, reordered) = call(
+        router.clone(),
+        "POST",
+        &format!("/v1/inbox/{session_id}/reorder"),
+        Some(TOKEN),
+        Some(json!({ "message_id": ids[0], "position": 1 })),
+    )
+    .await;
+    assert_eq!(reordered["items"][1]["message"]["body"], "первое");
+}
