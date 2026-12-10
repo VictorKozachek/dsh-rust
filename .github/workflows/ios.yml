@@ -1,0 +1,24 @@
+name: ios-client
+
+on:
+  push:
+    branches: [main]
+    paths: ["clients/ios-live/**", "crates/dsh-ffi/**", ".github/workflows/ios.yml"]
+  pull_request:
+    paths: ["clients/ios-live/**", "crates/dsh-ffi/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+      - name: Собрать приложение для симулятора
+        run: clients/ios-live/build.sh
+      - name: Проверить, что бинарь собран
+        run: |
+          ls -la clients/ios-live/.build/dsh-live.app
+          file clients/ios-live/.build/dsh-live.app/dsh-live

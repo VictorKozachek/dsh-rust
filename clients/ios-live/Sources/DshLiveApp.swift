@@ -1,0 +1,178 @@
+// Мобильный клиент DSH (iOS): «кто работает» на общем ядре через uniffi.
+//
+// Адрес и токен задаются в настройках приложения (шестерёнка) и хранятся в UserDefaults.
+// Поток обновлений — SSE через `watchOverview`, как в десктопном и терминальном клиентах.
+
+import SwiftUI
+
+// MARK: - Модель
+
+/// Строка списка: воркспейс или сессия.
+struct Row: Identifiable {
+    let id: String
+    let title: String
+    let detail: String
+    let activity: String?
+    let isHeader: Bool
+}
+
+/// Наблюдаемое состояние экрана.
+@MainActor
+final class LiveModel: ObservableObject {
+    @Published var rows: [Row] = []
+    @Published var summary = "нет связи"
+    @Published var error: String?
+    @Published var address: String
+    @Published var token: String
+
+    private var client: DshClient?
+    private var watch: OverviewWatch?
+
+    init() {
+        address = UserDefaults.standard.string(forKey: "dsh.address") ?? "http://127.0.0.1:7900"
+        token = UserDefaults.standard.string(forKey: "dsh.token") ?? ""
+    }
+
+    func connect() {
+        disconnect()
+        guard !token.isEmpty else {
+            error = "нужен токен: bin/dsh-board.sh token"
+            return
+        }
+        UserDefaults.standard.set(address, forKey: "dsh.address")
+        UserDefaults.standard.set(token, forKey: "dsh.token")
+        do {
+            let client = try DshClient(baseUrl: address, token: token)
+            self.client = client
+            self.watch = client.watchOverview(listener: Listener(model: self))
+            summary = "поток обновлений"
+            error = nil
+        } catch {
+            self.error = "не подключиться: \(error)"
+        }
+    }
+
+    func disconnect() {
+        watch?.stop()
+        watch = nil
+        client = nil
+    }
+
+    /// Применить кадр обзора.
+    func apply(_ json: String) {
+        guard
+            let data = json.data(using: .utf8),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return }
+        let total = root["sessions_total"] as? Int ?? 0
+        let counts = (root["counts"] as? [String: Int]) ?? [:]
+        summary = "сессий \(total) · думают \(counts["thinking"] ?? 0) · инструменты \(counts["running"] ?? 0)"
+
+        var rows: [Row] = []
+        let workspaces = (root["workspaces"] as? [[String: Any]]) ?? []
+        for workspace in workspaces {
+            let name = (workspace["name"] as? String) ?? "?"
+            let sessions = (workspace["sessions"] as? [[String: Any]]) ?? []
+            guard !sessions.isEmpty else { continue }
+            rows.append(Row(id: "ws-\(name)", title: name, detail: "", activity: nil, isHeader: true))
+            for session in sessions {
+                rows.append(
+                    Row(
+                        id: (session["id"] as? String) ?? UUID().uuidString,
+                        title: (session["name"] as? String) ?? "?",
+                        detail: (session["role"] as? String) ?? "",
+                        activity: (session["activity"] as? String) ?? "idle",
+                        isHeader: false
+                    )
+                )
+            }
+        }
+        self.rows = rows
+    }
+}
+
+/// Слушатель потока: кадры приходят с фонового потока, экран обновляем на главном.
+final class Listener: OverviewListener {
+    private weak var model: LiveModel?
+
+    init(model: LiveModel) {
+        self.model = model
+    }
+
+    func onOverview(snapshotJson: String) {
+        Task { @MainActor [weak model] in model?.apply(snapshotJson) }
+    }
+
+    func onError(code: String, detail: String) {
+        Task { @MainActor [weak model] in model?.error = "поток прерван [\(code)]" }
+    }
+}
+
+// MARK: - Экран
+
+struct ContentView: View {
+    @StateObject private var model = LiveModel()
+    @State private var showSettings = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text(model.summary).font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach(model.rows) { row in
+                    if row.isHeader {
+                        Text(row.title).font(.headline)
+                    } else {
+                        HStack {
+                            Circle()
+                                .fill(color(row.activity ?? "idle"))
+                                .frame(width: 8, height: 8)
+                            Text(row.title)
+                            Spacer()
+                            Text(row.detail).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if let error = model.error {
+                    Text(error).font(.footnote).foregroundStyle(.red)
+                }
+            }
+            .navigationTitle("DSH — кто работает")
+            .toolbar {
+                Button("Обновить") { model.connect() }
+                Button("Настройки") { showSettings = true }
+            }
+            .sheet(isPresented: $showSettings) {
+                Form {
+                    TextField("Адрес", text: $model.address)
+                    TextField("Токен", text: $model.token)
+                    Button("Подключиться") {
+                        model.connect()
+                        showSettings = false
+                    }
+                }
+            }
+        }
+        .onAppear { model.connect() }
+    }
+
+    private func color(_ activity: String) -> Color {
+        switch activity {
+        case "thinking": return .purple
+        case "running": return .blue
+        case "editing": return .orange
+        case "done": return .green
+        default: return .gray
+        }
+    }
+}
+
+@main
+struct DshLiveApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+    }
+}
