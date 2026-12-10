@@ -4136,3 +4136,100 @@ pub async fn web_app_css() -> impl IntoResponse {
         crate::web_ui::STYLES_CSS,
     )
 }
+
+/// Параметры списка файлов.
+#[derive(Debug, Deserialize)]
+pub struct FilesQuery {
+    /// Воркспейс, чей корень показываем.
+    pub workspace_id: String,
+    /// Относительный путь внутри воркспейса (по умолчанию корень).
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// `GET /v1/files` — содержимое каталога воркспейса (для дерева файлов в клиенте).
+///
+/// Только внутри корня воркспейса: `..` и абсолютные пути отклоняются. Симлинки не раскрываются.
+pub async fn list_files(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<FilesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = state
+        .workspaces
+        .get(&query.workspace_id)
+        .await
+        .map_err(workspace_error)?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("воркспейс `{}` не найден", query.workspace_id))
+        })?;
+
+    let root = std::fs::canonicalize(&workspace.path).map_err(|error| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_workspace",
+            format!("корень воркспейса недоступен: {error}"),
+        )
+    })?;
+    let relative = query.path.clone().unwrap_or_default();
+    let requested = root.join(&relative);
+    let canonical = std::fs::canonicalize(&requested).map_err(|error| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("`{relative}`: {error}"),
+        )
+    })?;
+    if !canonical.starts_with(&root) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "outside_workspace",
+            "путь вне корня воркспейса",
+        ));
+    }
+
+    let mut entries = Vec::new();
+    let mut read = tokio::fs::read_dir(&canonical)
+        .await
+        .map_err(|error| internal(format!("каталог не читается: {error}")))?;
+    while let Ok(Some(entry)) = read.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "node_modules" || name == "target" {
+            continue;
+        }
+        let metadata = match entry.metadata().await {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        let is_dir = metadata.is_dir();
+        let path = if relative.is_empty() {
+            name.clone()
+        } else {
+            format!("{relative}/{name}")
+        };
+        entries.push(json!({
+            "name": name,
+            "path": path,
+            "is_dir": is_dir,
+            "size": if is_dir { 0 } else { metadata.len() },
+        }));
+        if entries.len() >= 500 {
+            break;
+        }
+    }
+    entries.sort_by(|left, right| {
+        let left_dir = left["is_dir"].as_bool().unwrap_or(false);
+        let right_dir = right["is_dir"].as_bool().unwrap_or(false);
+        right_dir.cmp(&left_dir).then_with(|| {
+            left["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(right["name"].as_str().unwrap_or(""))
+        })
+    });
+
+    Ok(Json(json!({
+        "workspace_id": workspace.id,
+        "path": relative,
+        "entries": entries,
+    })))
+}

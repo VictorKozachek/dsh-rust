@@ -235,7 +235,7 @@ async function loadPanelBacklog() {
 }
 
 function renderPanel() {
-  const tabs = [["board", "Доска"], ["sessions", "Сессии"], ["team", "Команда"]];
+  const tabs = [["board", "Доска"], ["sessions", "Сессии"], ["team", "Команда"], ["files", "Файлы"]];
   $("panel").innerHTML = `
     <div class="panelTabs">${tabs.map(([id, label]) =>
       `<button class="tab ${state.tab === id ? "active" : ""}" data-tab="${id}">${label}</button>`).join("")}</div>
@@ -245,6 +245,7 @@ function renderPanel() {
   if (state.tab === "board") renderPanelBoard();
   if (state.tab === "sessions") renderPanelSessions();
   if (state.tab === "team") loadPanelBacklog().then(renderPanelTeam).catch((error) => fail(error.message));
+  if (state.tab === "files") renderPanelFiles("").catch((error) => fail(error.message));
 }
 
 async function renderPanelBoard() {
@@ -467,6 +468,40 @@ async function renderPanelTeam() {
   }));
 }
 
+/* ── правая панель: файлы проекта ──────────────────────────────── */
+async function renderPanelFiles(path) {
+  const body = $("panelBody");
+  const project = projectOf(state.projectId);
+  if (!project) { body.innerHTML = '<div class="empty">Выбери проект</div>'; return; }
+  const query = `/v1/files?workspace_id=${encodeURIComponent(project.id)}${path ? `&path=${encodeURIComponent(path)}` : ""}`;
+  const data = await api(query);
+  const entries = data.entries || [];
+  const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+  const human = (size) => size >= 1024 ? Math.round(size / 1024) + " КБ" : size + " Б";
+  body.innerHTML = `
+    <div class="row" style="margin-bottom:6px">
+      <a href="#" id="filesUp" class="muted" style="font-size:11px">${path ? "← " + esc(path) : "корень проекта"}</a>
+    </div>
+    <div class="sessions" style="flex-direction:column;align-items:stretch;gap:2px">
+      ${entries.map((entry) => entry.is_dir
+        ? `<a href="#" class="sessRow" data-dir="${esc(entry.path)}" style="padding:4px 6px">
+             <span class="sessName">📁 ${esc(entry.name)}</span></a>`
+        : `<div class="sessRow" style="padding:4px 6px">
+             <span class="sessName">${esc(entry.name)}</span>
+             <span class="sessRole">${human(entry.size)}</span></div>`).join("")
+        || '<span class="muted" style="font-size:11px">пусто</span>'}
+    </div>`;
+  body.querySelectorAll("[data-dir]").forEach((link) => link.addEventListener("click", (event) => {
+    event.preventDefault();
+    renderPanelFiles(link.dataset.dir).catch((error) => fail(error.message));
+  }));
+  const up = $("filesUp");
+  if (up) up.addEventListener("click", (event) => {
+    event.preventDefault();
+    renderPanelFiles(path === "" ? "" : parent).catch((error) => fail(error.message));
+  });
+}
+
 /* ── поток и маршрутизация ─────────────────────────────────────── */
 function applyStream(data) {
   state.overview = data;
@@ -517,6 +552,7 @@ function route() {
   if (name === "board") state.tab = "board";
   if (name === "sessions") state.tab = "sessions";
   if (name === "team") state.tab = "team";
+  if (name === "files") state.tab = "files";
   fail("");
   renderSidebar();
   renderCenter().catch((error) => fail(error.message));

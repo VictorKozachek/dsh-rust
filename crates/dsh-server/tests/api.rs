@@ -4676,3 +4676,69 @@ async fn session_limit_is_enforced() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
 }
+
+/// Файлы воркспейса: дерево для клиента, только внутри корня.
+#[tokio::test]
+async fn workspace_files_tree_is_bounded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let router = app(dir.path(), vec![]);
+
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(project.join("src")).expect("каталоги");
+    std::fs::write(project.join("README.md"), "проект").expect("файл");
+    std::fs::write(project.join("src/main.rs"), "fn main() {}").expect("файл");
+    std::fs::write(dir.path().join("secret.txt"), "вне проекта").expect("файл");
+
+    let (_, ws) = call(
+        router.clone(),
+        "POST",
+        "/v1/workspaces",
+        Some(TOKEN),
+        Some(json!({ "path": project })),
+    )
+    .await;
+    let workspace_id = ws["workspace"]["id"].as_str().expect("id").to_owned();
+
+    let (status, listing) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/files?workspace_id={workspace_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    let names: Vec<&str> = listing["entries"]
+        .as_array()
+        .expect("записи")
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(names.contains(&"README.md"), "{names:?}");
+    assert!(names.contains(&"src"), "{names:?}");
+    assert!(!names.contains(&"secret.txt"), "вне корня не показываем");
+
+    // Вложенный каталог и отказ на выход из корня.
+    let (status, nested) = call(
+        router.clone(),
+        "GET",
+        &format!("/v1/files?workspace_id={workspace_id}&path=src"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{nested}");
+    assert_eq!(nested["entries"][0]["name"], "main.rs");
+    assert_eq!(nested["entries"][0]["path"], "src/main.rs");
+
+    let (status, body) = call(
+        router,
+        "GET",
+        &format!("/v1/files?workspace_id={workspace_id}&path=../"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "outside_workspace");
+}
