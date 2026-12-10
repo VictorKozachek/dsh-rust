@@ -309,6 +309,11 @@ uint64_t uniffi_dsh_ffi_fn_method_dshclient_claim(void*_Nonnull ptr, RustBuffer 
 uint64_t uniffi_dsh_ffi_fn_method_dshclient_health(void*_Nonnull ptr
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_MESSAGES
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_MESSAGES
+uint64_t uniffi_dsh_ffi_fn_method_dshclient_messages(void*_Nonnull ptr, RustBuffer session_id, uint64_t after_seq
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_MOVE_CARD
 #define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_MOVE_CARD
 uint64_t uniffi_dsh_ffi_fn_method_dshclient_move_card(void*_Nonnull ptr, RustBuffer card_id, RustBuffer to, RustBuffer actor
@@ -322,6 +327,11 @@ uint64_t uniffi_dsh_ffi_fn_method_dshclient_overview(void*_Nonnull ptr
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_SEND_MESSAGE
 #define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_SEND_MESSAGE
 uint64_t uniffi_dsh_ffi_fn_method_dshclient_send_message(void*_Nonnull ptr, RustBuffer workspace_id, RustBuffer from, RustBuffer to, RustBuffer body
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_SEND_TO_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_SEND_TO_SESSION
+uint64_t uniffi_dsh_ffi_fn_method_dshclient_send_to_session(void*_Nonnull ptr, RustBuffer session_id, RustBuffer content
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_SESSIONS
@@ -668,6 +678,12 @@ uint16_t uniffi_dsh_ffi_checksum_method_dshclient_health(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_MESSAGES
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_MESSAGES
+uint16_t uniffi_dsh_ffi_checksum_method_dshclient_messages(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_MOVE_CARD
 #define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_MOVE_CARD
 uint16_t uniffi_dsh_ffi_checksum_method_dshclient_move_card(void
@@ -683,6 +699,12 @@ uint16_t uniffi_dsh_ffi_checksum_method_dshclient_overview(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_SEND_MESSAGE
 #define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_SEND_MESSAGE
 uint16_t uniffi_dsh_ffi_checksum_method_dshclient_send_message(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_SEND_TO_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_SEND_TO_SESSION
+uint16_t uniffi_dsh_ffi_checksum_method_dshclient_send_to_session(void
     
 );
 #endif

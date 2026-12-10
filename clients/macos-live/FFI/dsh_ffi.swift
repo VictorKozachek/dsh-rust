@@ -399,6 +399,22 @@ fileprivate class UniffiHandleMap<T> {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
+    typealias FfiType = UInt64
+    typealias SwiftType = UInt64
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt64 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterString: FfiConverter {
     typealias SwiftType = String
     typealias FfiType = RustBuffer
@@ -482,6 +498,15 @@ public protocol DshClientProtocol : AnyObject {
     func health() async throws  -> String
     
     /**
+     * История сообщений сессии (JSON: `messages`, `last_seq`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если сессия не найдена или сервис недоступен.
+     */
+    func messages(sessionId: String, afterSeq: UInt64) async throws  -> String
+    
+    /**
      * Переместить карточку (JSON с обновлённой карточкой).
      *
      * # Errors
@@ -507,6 +532,15 @@ public protocol DshClientProtocol : AnyObject {
      * [`FfiError::Network`] или [`FfiError::Http`].
      */
     func sendMessage(workspaceId: String, from: String, to: String, body: String) async throws  -> String
+    
+    /**
+     * Отправить сообщение в сессию — начинает ход (JSON: `accepted`, `turn_id`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если сессия занята (`busy`), сервис перегружен или запрос отклонён.
+     */
+    func sendToSession(sessionId: String, content: String) async throws  -> String
     
     /**
      * Сессии (JSON).
@@ -715,6 +749,30 @@ open func health()async throws  -> String {
 }
     
     /**
+     * История сообщений сессии (JSON: `messages`, `last_seq`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если сессия не найдена или сервис недоступен.
+     */
+open func messages(sessionId: String, afterSeq: UInt64)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dsh_ffi_fn_method_dshclient_messages(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(sessionId),FfiConverterUInt64.lower(afterSeq)
+                )
+            },
+            pollFunc: ffi_dsh_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dsh_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dsh_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeFfiError.lift
+        )
+}
+    
+    /**
      * Переместить карточку (JSON с обновлённой карточкой).
      *
      * # Errors
@@ -776,6 +834,30 @@ open func sendMessage(workspaceId: String, from: String, to: String, body: Strin
                 uniffi_dsh_ffi_fn_method_dshclient_send_message(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(workspaceId),FfiConverterString.lower(from),FfiConverterString.lower(to),FfiConverterString.lower(body)
+                )
+            },
+            pollFunc: ffi_dsh_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dsh_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dsh_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeFfiError.lift
+        )
+}
+    
+    /**
+     * Отправить сообщение в сессию — начинает ход (JSON: `accepted`, `turn_id`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если сессия занята (`busy`), сервис перегружен или запрос отклонён.
+     */
+open func sendToSession(sessionId: String, content: String)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dsh_ffi_fn_method_dshclient_send_to_session(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(sessionId),FfiConverterString.lower(content)
                 )
             },
             pollFunc: ffi_dsh_ffi_rust_future_poll_rust_buffer,
@@ -1362,6 +1444,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_dsh_ffi_checksum_method_dshclient_health() != 45643) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_dsh_ffi_checksum_method_dshclient_messages() != 33552) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dsh_ffi_checksum_method_dshclient_move_card() != 29373) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1369,6 +1454,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dsh_ffi_checksum_method_dshclient_send_message() != 37087) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dsh_ffi_checksum_method_dshclient_send_to_session() != 22933) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dsh_ffi_checksum_method_dshclient_sessions() != 28101) {

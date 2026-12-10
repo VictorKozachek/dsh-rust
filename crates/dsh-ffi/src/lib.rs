@@ -380,6 +380,39 @@ impl DshClient {
         watch
     }
 
+    /// История сообщений сессии (JSON: `messages`, `last_seq`).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError`], если сессия не найдена или сервис недоступен.
+    pub async fn messages(&self, session_id: String, after_seq: u64) -> Result<String, FfiError> {
+        let path = format!("/v1/sessions/{session_id}/messages?after_seq={after_seq}");
+        let value = self.request(reqwest::Method::GET, &path, None).await?;
+        serde_json::to_string(&value).map_err(|error| FfiError::Config {
+            message: error.to_string(),
+        })
+    }
+
+    /// Отправить сообщение в сессию — начинает ход (JSON: `accepted`, `turn_id`).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError`], если сессия занята (`busy`), сервис перегружен или запрос отклонён.
+    pub async fn send_to_session(
+        &self,
+        session_id: String,
+        content: String,
+    ) -> Result<String, FfiError> {
+        let path = format!("/v1/sessions/{session_id}/messages");
+        let payload = serde_json::json!({ "content": content });
+        let value = self
+            .request(reqwest::Method::POST, &path, Some(payload))
+            .await?;
+        serde_json::to_string(&value).map_err(|error| FfiError::Config {
+            message: error.to_string(),
+        })
+    }
+
     /// Отправить сообщение по имени сессии (JSON).
     ///
     /// # Errors
@@ -480,6 +513,22 @@ mod tests {
                 }),
             )
             .route(
+                "/v1/sessions/{id}/messages",
+                get(|State(ctx): State<Ctx>, axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    record(State(ctx.clone()), "GET", "/v1/sessions/s1/messages", None).await;
+                    let _ = id;
+                    Json(serde_json::json!({
+                        "messages": [{"role": "user", "content": [{"type": "text", "text": "привет"}]}],
+                        "last_seq": 1
+                    }))
+                })
+                .post(|State(ctx): State<Ctx>, body: String| async move {
+                    record(State(ctx.clone()), "POST", "/v1/sessions/s1/messages", None).await;
+                    let _ = body;
+                    Json(serde_json::json!({"accepted": true, "turn_id": "t-1"}))
+                }),
+            )
+            .route(
                 "/v1/cards/{id}/move",
                 post(|State(ctx): State<Ctx>, headers: axum::http::HeaderMap, body: String| async move {
                     let auth = headers
@@ -514,6 +563,15 @@ mod tests {
 
         let overview = client.overview().await.expect("overview");
         assert!(overview.contains("sessions_total"), "{overview}");
+
+        let history = client.messages("s1".to_owned(), 0).await.expect("история");
+        assert!(history.contains("привет"), "{history}");
+
+        let sent = client
+            .send_to_session("s1".to_owned(), "работай".to_owned())
+            .await
+            .expect("отправка");
+        assert!(sent.contains("accepted"), "{sent}");
 
         let moved = client
             .move_card("c1".to_owned(), "ready".to_owned(), "ffi".to_owned())
