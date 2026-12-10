@@ -24,7 +24,7 @@ cargo run -q -p dsh-ffi --features bindgen --bin uniffi-bindgen -- \
 LIB="$ROOT/target/release/libdsh_ffi.dylib"
 [ -f "$LIB" ] || { echo "нет $LIB — собери: cargo build --release -p dsh-ffi" >&2; exit 1; }
 
-if ! "$KOTLINC" -cp "$JNA:$COROUTINES" "$BUILD/kt/uniffi/dsh_ffi/dsh_ffi.kt" "$HERE/src/Main.kt" \
+if ! "$KOTLINC" -cp "$JNA:$COROUTINES" "$BUILD/kt/uniffi/dsh_ffi/dsh_ffi.kt" "$HERE/src/Main.kt" "$HERE/src/UiMain.kt" "$HERE/src/Json.kt" \
   -include-runtime -d "$BUILD/app.jar" >"$BUILD/kotlinc.log" 2>&1; then
   grep -v "^warning:" "$BUILD/kotlinc.log" | tail -20 >&2
   echo "компиляция не удалась (полный лог: $BUILD/kotlinc.log)" >&2
