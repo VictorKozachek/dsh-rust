@@ -85,7 +85,10 @@ pub async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // Память — SQLite-файл: наличие каталога и файла достаточно для «жива», без блокирующего запроса.
     let memory = state.config.paths.memory_dir.join("memory.db").exists()
         || state.config.paths.memory_dir.join("shared.db").exists();
-    let provider = state.config.model.name != "mock";
+    // «Настроен» = есть ключ и не mock: имя модели по умолчанию есть всегда, поэтому
+    // проверять только имя — значит врать «llm=ok» при пустом ключе.
+    let provider =
+        !state.config.llm.api_key.expose().is_empty() && state.config.model.name != "mock";
     let budget = state.budget.level();
     let mut components = serde_json::Map::new();
     components.insert(
