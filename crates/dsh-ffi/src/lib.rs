@@ -413,6 +413,64 @@ impl DshClient {
         })
     }
 
+    /// Цели воркспейса (JSON: `goals`).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError`], если сервис недоступен.
+    pub async fn goals(&self, workspace_id: String) -> Result<String, FfiError> {
+        let path = format!("/v1/goals?workspace_id={workspace_id}");
+        let value = self.request(reqwest::Method::GET, &path, None).await?;
+        serde_json::to_string(&value).map_err(|error| FfiError::Config {
+            message: error.to_string(),
+        })
+    }
+
+    /// Утвердить версию цели (JSON: `goal`).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError`], если версия не существует или цель уже утверждена.
+    pub async fn approve_goal(&self, goal_id: String, version: u32) -> Result<String, FfiError> {
+        let path = format!("/v1/goals/{goal_id}/approve");
+        let payload = serde_json::json!({ "version": version });
+        let value = self
+            .request(reqwest::Method::POST, &path, Some(payload))
+            .await?;
+        serde_json::to_string(&value).map_err(|error| FfiError::Config {
+            message: error.to_string(),
+        })
+    }
+
+    /// Начать работу по утверждённой цели — «ПОЕХАЛИ» (JSON: `goal`).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError`], если версия не утверждена.
+    pub async fn start_goal(&self, goal_id: String) -> Result<String, FfiError> {
+        let path = format!("/v1/goals/{goal_id}/start");
+        let value = self.request(reqwest::Method::POST, &path, None).await?;
+        serde_json::to_string(&value).map_err(|error| FfiError::Config {
+            message: error.to_string(),
+        })
+    }
+
+    /// Стоп-кран цели (JSON: `goal`).
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError`], если цель не найдена.
+    pub async fn stop_goal(&self, goal_id: String, reason: String) -> Result<String, FfiError> {
+        let path = format!("/v1/goals/{goal_id}/stop");
+        let payload = serde_json::json!({ "reason": reason });
+        let value = self
+            .request(reqwest::Method::POST, &path, Some(payload))
+            .await?;
+        serde_json::to_string(&value).map_err(|error| FfiError::Config {
+            message: error.to_string(),
+        })
+    }
+
     /// Отправить сообщение по имени сессии (JSON).
     ///
     /// # Errors
@@ -529,6 +587,38 @@ mod tests {
                 }),
             )
             .route(
+                "/v1/goals",
+                get(|State(ctx): State<Ctx>| async move {
+                    record(State(ctx.clone()), "GET", "/v1/goals", None).await;
+                    Json(serde_json::json!({
+                        "count": 1,
+                        "goals": [{"id": "g1", "status": "draft", "title": "цель"}]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/goals/{id}/approve",
+                post(|State(ctx): State<Ctx>, body: String| async move {
+                    record(State(ctx.clone()), "POST", "/v1/goals/g1/approve", None).await;
+                    assert!(body.contains("version"));
+                    Json(serde_json::json!({"goal": {"id": "g1", "status": "approved"}}))
+                }),
+            )
+            .route(
+                "/v1/goals/{id}/start",
+                post(|State(ctx): State<Ctx>| async move {
+                    record(State(ctx.clone()), "POST", "/v1/goals/g1/start", None).await;
+                    Json(serde_json::json!({"goal": {"id": "g1", "status": "started"}}))
+                }),
+            )
+            .route(
+                "/v1/goals/{id}/stop",
+                post(|State(ctx): State<Ctx>| async move {
+                    record(State(ctx.clone()), "POST", "/v1/goals/g1/stop", None).await;
+                    Json(serde_json::json!({"goal": {"id": "g1", "status": "paused"}}))
+                }),
+            )
+            .route(
                 "/v1/cards/{id}/move",
                 post(|State(ctx): State<Ctx>, headers: axum::http::HeaderMap, body: String| async move {
                     let auth = headers
@@ -572,6 +662,21 @@ mod tests {
             .await
             .expect("отправка");
         assert!(sent.contains("accepted"), "{sent}");
+
+        let goals = client.goals("ws-1".to_owned()).await.expect("цели");
+        assert!(goals.contains("g1"), "{goals}");
+        let approved = client
+            .approve_goal("g1".to_owned(), 1)
+            .await
+            .expect("утверждение");
+        assert!(approved.contains("approved"), "{approved}");
+        let started = client.start_goal("g1".to_owned()).await.expect("старт");
+        assert!(started.contains("started"), "{started}");
+        let stopped = client
+            .stop_goal("g1".to_owned(), "проверка".to_owned())
+            .await
+            .expect("стоп");
+        assert!(stopped.contains("paused"), "{stopped}");
 
         let moved = client
             .move_card("c1".to_owned(), "ready".to_owned(), "ffi".to_owned())

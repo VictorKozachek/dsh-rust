@@ -399,6 +399,22 @@ fileprivate class UniffiHandleMap<T> {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
+    typealias FfiType = UInt32
+    typealias SwiftType = UInt32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
     typealias FfiType = UInt64
     typealias SwiftType = UInt64
@@ -462,6 +478,15 @@ fileprivate struct FfiConverterString: FfiConverter {
 public protocol DshClientProtocol : AnyObject {
     
     /**
+     * Утвердить версию цели (JSON: `goal`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если версия не существует или цель уже утверждена.
+     */
+    func approveGoal(goalId: String, version: UInt32) async throws  -> String
+    
+    /**
      * Доска с карточками (JSON).
      *
      * # Errors
@@ -487,6 +512,15 @@ public protocol DshClientProtocol : AnyObject {
      * [`FfiError::Network`] или [`FfiError::Http`].
      */
     func claim(boardId: String, role: String, owner: String) async throws  -> String
+    
+    /**
+     * Цели воркспейса (JSON: `goals`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если сервис недоступен.
+     */
+    func goals(workspaceId: String) async throws  -> String
     
     /**
      * Здоровье сервиса (JSON).
@@ -550,6 +584,24 @@ public protocol DshClientProtocol : AnyObject {
      * [`FfiError::Network`] или [`FfiError::Http`].
      */
     func sessions() async throws  -> String
+    
+    /**
+     * Начать работу по утверждённой цели — «ПОЕХАЛИ» (JSON: `goal`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если версия не утверждена.
+     */
+    func startGoal(goalId: String) async throws  -> String
+    
+    /**
+     * Стоп-кран цели (JSON: `goal`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если цель не найдена.
+     */
+    func stopGoal(goalId: String, reason: String) async throws  -> String
     
     /**
      * Статус команды (JSON): колонки, заявки, карточки.
@@ -653,6 +705,30 @@ public convenience init(baseUrl: String, token: String)throws  {
 
     
     /**
+     * Утвердить версию цели (JSON: `goal`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если версия не существует или цель уже утверждена.
+     */
+open func approveGoal(goalId: String, version: UInt32)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dsh_ffi_fn_method_dshclient_approve_goal(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(goalId),FfiConverterUInt32.lower(version)
+                )
+            },
+            pollFunc: ffi_dsh_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dsh_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dsh_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeFfiError.lift
+        )
+}
+    
+    /**
      * Доска с карточками (JSON).
      *
      * # Errors
@@ -714,6 +790,30 @@ open func claim(boardId: String, role: String, owner: String)async throws  -> St
                 uniffi_dsh_ffi_fn_method_dshclient_claim(
                     self.uniffiClonePointer(),
                     FfiConverterString.lower(boardId),FfiConverterString.lower(role),FfiConverterString.lower(owner)
+                )
+            },
+            pollFunc: ffi_dsh_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dsh_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dsh_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeFfiError.lift
+        )
+}
+    
+    /**
+     * Цели воркспейса (JSON: `goals`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если сервис недоступен.
+     */
+open func goals(workspaceId: String)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dsh_ffi_fn_method_dshclient_goals(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(workspaceId)
                 )
             },
             pollFunc: ffi_dsh_ffi_rust_future_poll_rust_buffer,
@@ -882,6 +982,54 @@ open func sessions()async throws  -> String {
                 uniffi_dsh_ffi_fn_method_dshclient_sessions(
                     self.uniffiClonePointer()
                     
+                )
+            },
+            pollFunc: ffi_dsh_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dsh_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dsh_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeFfiError.lift
+        )
+}
+    
+    /**
+     * Начать работу по утверждённой цели — «ПОЕХАЛИ» (JSON: `goal`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если версия не утверждена.
+     */
+open func startGoal(goalId: String)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dsh_ffi_fn_method_dshclient_start_goal(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(goalId)
+                )
+            },
+            pollFunc: ffi_dsh_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_dsh_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_dsh_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeFfiError.lift
+        )
+}
+    
+    /**
+     * Стоп-кран цели (JSON: `goal`).
+     *
+     * # Errors
+     *
+     * [`FfiError`], если цель не найдена.
+     */
+open func stopGoal(goalId: String, reason: String)async throws  -> String {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_dsh_ffi_fn_method_dshclient_stop_goal(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(goalId),FfiConverterString.lower(reason)
                 )
             },
             pollFunc: ffi_dsh_ffi_rust_future_poll_rust_buffer,
@@ -1432,6 +1580,9 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_dsh_ffi_checksum_method_dshclient_approve_goal() != 3765) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_dsh_ffi_checksum_method_dshclient_board() != 5225) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -1439,6 +1590,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dsh_ffi_checksum_method_dshclient_claim() != 6806) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dsh_ffi_checksum_method_dshclient_goals() != 28028) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dsh_ffi_checksum_method_dshclient_health() != 45643) {
@@ -1460,6 +1614,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dsh_ffi_checksum_method_dshclient_sessions() != 28101) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dsh_ffi_checksum_method_dshclient_start_goal() != 50891) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_dsh_ffi_checksum_method_dshclient_stop_goal() != 14165) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_dsh_ffi_checksum_method_dshclient_team_status() != 27380) {

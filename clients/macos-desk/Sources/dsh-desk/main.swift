@@ -25,6 +25,7 @@ final class DeskModel {
     private(set) var counters: [String: Int] = [:]
     private(set) var total = 0
     private(set) var workspaces: [Workspace] = []
+    private(set) var workspaceIDs: [String: String] = [:]
     struct Card {
         let id: String
         let title: String
@@ -59,6 +60,15 @@ final class DeskModel {
                 Workspace(name: (group["name"] as? String) ?? "?", sessions: sessions)
             )
         }
+        workspaceIDs = Dictionary(
+            ((root["workspaces"] as? [[String: Any]]) ?? []).compactMap { group in
+                guard let id = group["id"] as? String, let name = group["name"] as? String else {
+                    return nil
+                }
+                return (name, id)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
         workspaces = parsed.sorted { $0.name < $1.name }
         status = "поток обновлений"
         DispatchQueue.main.async { [weak self] in self?.onChange?() }
@@ -130,6 +140,8 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     private var model = DeskModel()
     private var rows: [(String, DeskModel.Session?, String)] = []
     private var chatWindows: [ChatWindow] = []
+    private var goalWindows: [GoalsWindow] = []
+
     private let baseURL: String
     private let token: String
 
@@ -204,6 +216,7 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         bar.autoresizingMask = [.width, .maxYMargin]
         for (title, selector) in [
             ("Чат", #selector(openChat)),
+            ("Цели", #selector(openGoals)),
             ("Взять работу", #selector(claimWork)),
             ("Дальше", #selector(moveNext)),
             ("Влить", #selector(moveMerged)),
@@ -292,6 +305,31 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         chat.show()
         chatWindows.append(chat)
         actionStatus.stringValue = "открыт чат \(session.name)"
+    }
+
+    @objc private func openGoals() {
+        guard let client else { return }
+        let row = table.selectedRow
+        var workspaceID = ""
+        if row >= 0 && row < rows.count {
+            for index in stride(from: row, through: 0, by: -1) {
+                if rows[index].1 == nil && !rows[index].0.isEmpty {
+                    workspaceID = model.workspaceIDs[rows[index].0] ?? ""
+                    break
+                }
+            }
+        }
+        if workspaceID.isEmpty {
+            workspaceID = model.workspaceIDs.values.first ?? ""
+        }
+        guard !workspaceID.isEmpty else {
+            actionStatus.stringValue = "не нашёл воркспейс"
+            return
+        }
+        let goals = GoalsWindow(client: client, workspaceID: workspaceID)
+        goals.show()
+        goalWindows.append(goals)
+        actionStatus.stringValue = "открыты цели проекта"
     }
 
     @objc private func claimWork() {
@@ -518,6 +556,169 @@ final class ChatWindow: NSObject, NSWindowDelegate {
     }
 }
 
+// MARK: - Окно целей
+
+/// Цели воркспейса: утверждение версии, «ПОЕХАЛИ», стоп-кран.
+final class GoalsWindow: NSObject, NSWindowDelegate {
+    private let window: NSWindow
+    private let text: NSTextView
+    private let status: NSTextField
+    private let client: DshClient
+    private let workspaceID: String
+    private var goals: [[String: Any]] = []
+    private var targetButtons: [(NSButton, Selector)] = []
+
+    init(client: DshClient, workspaceID: String) {
+        self.client = client
+        self.workspaceID = workspaceID
+        let frame = NSRect(x: 0, y: 0, width: 560, height: 420)
+        window = NSWindow(
+            contentRect: frame,
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "DSH — цели проекта"
+        window.center()
+
+        let content = NSView(frame: frame)
+        let scroll = NSScrollView(frame: NSRect(x: 10, y: 46, width: frame.width - 20, height: frame.height - 56))
+        scroll.autoresizingMask = [.width, .height]
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        text = NSTextView(frame: scroll.bounds)
+        text.isEditable = false
+        text.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        scroll.documentView = text
+        content.addSubview(scroll)
+
+        let bar = NSStackView(frame: NSRect(x: 10, y: 12, width: frame.width - 20, height: 26))
+        bar.orientation = .horizontal
+        bar.spacing = 8
+        bar.autoresizingMask = [.width, .maxYMargin]
+        for (title, selector) in [
+            ("утвердить", #selector(approveGoal)),
+            ("ПОЕХАЛИ", #selector(startGoal)),
+            ("стоп-кран", #selector(stopGoal)),
+            ("обновить", #selector(reloadGoals)),
+        ] {
+            let button = NSButton(title: title, target: nil, action: selector)
+            button.bezelStyle = .rounded
+            button.font = NSFont.systemFont(ofSize: 11)
+            targetButtons.append((button, selector))
+            bar.addArrangedSubview(button)
+        }
+        content.addSubview(bar)
+
+        status = NSTextField(labelWithString: "")
+        status.font = NSFont.systemFont(ofSize: 10.5)
+        status.textColor = .secondaryLabelColor
+        status.frame = NSRect(x: 12, y: 30, width: frame.width - 24, height: 14)
+        status.autoresizingMask = [.width]
+        content.addSubview(status)
+
+        super.init()
+        window.contentView = content
+        window.delegate = self
+        for (button, selector) in targetButtons {
+            button.target = self
+            button.action = selector
+        }
+        reload()
+    }
+
+    func show() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func reloadGoals() {
+        reload()
+    }
+
+    func reload() {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let json = try await client.goals(workspaceId: workspaceID)
+                let parsed = Self.parse(json)
+                self.goals = parsed
+                let rendered = parsed.map { goal -> String in
+                    let status = (goal["status"] as? String) ?? "?"
+                    let title = (goal["title"] as? String) ?? "?"
+                    let version = ((goal["versions"] as? [[String: Any]])?.last?["version"] as? Int) ?? 1
+                    return "[\(status)] \(title)  (v\(version))"
+                }
+                await MainActor.run {
+                    self.text.string = rendered.isEmpty
+                        ? "(целей нет — создаются через POST /v1/goals)"
+                        : rendered.joined(separator: "\n")
+                    self.status.stringValue = "целей: \(parsed.count)"
+                }
+            } catch {
+                await MainActor.run { self.status.stringValue = "ошибка: \(error)" }
+            }
+        }
+    }
+
+    static func parse(_ json: String) -> [[String: Any]] {
+        guard
+            let data = json.data(using: .utf8),
+            let root = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+                as? [String: Any]
+        else { return [] }
+        return (root["goals"] as? [[String: Any]]) ?? []
+    }
+
+    func selectedGoal() -> [String: Any]? {
+        let range = text.selectedRange()
+        let lines = text.string.components(separatedBy: "\n")
+        let prefix = (text.string as NSString).substring(to: min(range.location, text.string.count))
+        let index = prefix.components(separatedBy: "\n").count - 1
+        guard index >= 0 && index < lines.count && index < goals.count else {
+            return goals.first
+        }
+        return goals[index]
+    }
+
+    private func act(_ title: String, _ body: @escaping (DshClient, String) async throws -> String) {
+        guard let goal = selectedGoal(), let id = goal["id"] as? String else {
+            status.stringValue = "выбери цель в списке"
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await body(client, id)
+                await MainActor.run { self.status.stringValue = "\(title): \(result.prefix(90))" }
+                self.reload()
+            } catch {
+                await MainActor.run { self.status.stringValue = "\(title) — ошибка: \(error)" }
+            }
+        }
+    }
+
+    @objc func approveGoal() {
+        guard let goal = selectedGoal() else { return }
+        let version = ((goal["versions"] as? [[String: Any]])?.last?["version"] as? Int) ?? 1
+        act("утверждена") { client, id in
+            try await client.approveGoal(goalId: id, version: UInt32(version))
+        }
+    }
+
+    @objc func startGoal() {
+        act("ПОЕХАЛИ") { client, id in
+            try await client.startGoal(goalId: id)
+        }
+    }
+
+    @objc func stopGoal() {
+        act("стоп-кран") { client, id in
+            try await client.stopGoal(goalId: id, reason: "стоп-кран из десктопа")
+        }
+    }
+}
+
 // MARK: - Запуск
 
 func argument(_ name: String) -> String? {
@@ -650,6 +851,56 @@ if CommandLine.arguments.contains("--chat-check") {
             print("вид чата после отправки:")
             print(text.split(separator: "\n").prefix(4).joined(separator: "\n"))
             exit(text.contains("проверка связи") ? 0 : 5)
+        } catch {
+            FileHandle.standardError.write(Data("ошибка: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+    RunLoop.main.run()
+    exit(0)
+}
+
+// Проверка целей без окна: список -> утверждение -> старт -> стоп-кран.
+if CommandLine.arguments.contains("--goals-check") {
+    Task {
+        do {
+            let client = try DshClient(baseUrl: base, token: token)
+            let workspaces = try await client.boards()
+            _ = workspaces
+            let overview = try await client.overview()
+            guard
+                let data = overview.data(using: .utf8),
+                let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                print("обзор недоступен")
+                exit(4)
+            }
+            // Цель может быть в любом воркспейсе: ищем первый, где она есть.
+            var found: [String: Any]?
+            var workspaceID = ""
+            for group in (root["workspaces"] as? [[String: Any]]) ?? [] {
+                guard let id = group["id"] as? String else { continue }
+                let listed = try await client.goals(workspaceId: id)
+                if let goal = GoalsWindow.parse(listed).first {
+                    found = goal
+                    workspaceID = id
+                    break
+                }
+            }
+            _ = workspaceID
+            guard let goal = found, let goalID = goal["id"] as? String else {
+                print("целей нет")
+                exit(4)
+            }
+            let version = ((goal["versions"] as? [[String: Any]])?.last?["version"] as? Int) ?? 1
+            print("цель: \(goal["title"] ?? "?") [\(goal["status"] ?? "?")]")
+            let approved = try await client.approveGoal(goalId: goalID, version: UInt32(version))
+            print("утверждение: \(approved.contains("approved") ? "ok" : approved.prefix(60))")
+            let started = try await client.startGoal(goalId: goalID)
+            print("старт: \(started.contains("started") ? "ok" : started.prefix(60))")
+            let stopped = try await client.stopGoal(goalId: goalID, reason: "проверка из клиента")
+            print("стоп-кран: \(stopped.contains("paused") ? "ok" : stopped.prefix(60))")
+            exit(0)
         } catch {
             FileHandle.standardError.write(Data("ошибка: \(error)\n".utf8))
             exit(1)

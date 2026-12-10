@@ -289,6 +289,11 @@ void uniffi_dsh_ffi_fn_free_dshclient(void*_Nonnull ptr, RustCallStatus *_Nonnul
 void*_Nonnull uniffi_dsh_ffi_fn_constructor_dshclient_new(RustBuffer base_url, RustBuffer token, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_APPROVE_GOAL
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_APPROVE_GOAL
+uint64_t uniffi_dsh_ffi_fn_method_dshclient_approve_goal(void*_Nonnull ptr, RustBuffer goal_id, uint32_t version
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_BOARD
 #define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_BOARD
 uint64_t uniffi_dsh_ffi_fn_method_dshclient_board(void*_Nonnull ptr, RustBuffer board_id
@@ -302,6 +307,11 @@ uint64_t uniffi_dsh_ffi_fn_method_dshclient_boards(void*_Nonnull ptr
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_CLAIM
 #define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_CLAIM
 uint64_t uniffi_dsh_ffi_fn_method_dshclient_claim(void*_Nonnull ptr, RustBuffer board_id, RustBuffer role, RustBuffer owner
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_GOALS
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_GOALS
+uint64_t uniffi_dsh_ffi_fn_method_dshclient_goals(void*_Nonnull ptr, RustBuffer workspace_id
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_HEALTH
@@ -337,6 +347,16 @@ uint64_t uniffi_dsh_ffi_fn_method_dshclient_send_to_session(void*_Nonnull ptr, R
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_SESSIONS
 #define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_SESSIONS
 uint64_t uniffi_dsh_ffi_fn_method_dshclient_sessions(void*_Nonnull ptr
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_START_GOAL
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_START_GOAL
+uint64_t uniffi_dsh_ffi_fn_method_dshclient_start_goal(void*_Nonnull ptr, RustBuffer goal_id
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_STOP_GOAL
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_STOP_GOAL
+uint64_t uniffi_dsh_ffi_fn_method_dshclient_stop_goal(void*_Nonnull ptr, RustBuffer goal_id, RustBuffer reason
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_FN_METHOD_DSHCLIENT_TEAM_STATUS
@@ -654,6 +674,12 @@ void ffi_dsh_ffi_rust_future_free_void(uint64_t handle
 void ffi_dsh_ffi_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_APPROVE_GOAL
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_APPROVE_GOAL
+uint16_t uniffi_dsh_ffi_checksum_method_dshclient_approve_goal(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_BOARD
 #define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_BOARD
 uint16_t uniffi_dsh_ffi_checksum_method_dshclient_board(void
@@ -669,6 +695,12 @@ uint16_t uniffi_dsh_ffi_checksum_method_dshclient_boards(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_CLAIM
 #define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_CLAIM
 uint16_t uniffi_dsh_ffi_checksum_method_dshclient_claim(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_GOALS
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_GOALS
+uint16_t uniffi_dsh_ffi_checksum_method_dshclient_goals(void
     
 );
 #endif
@@ -711,6 +743,18 @@ uint16_t uniffi_dsh_ffi_checksum_method_dshclient_send_to_session(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_SESSIONS
 #define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_SESSIONS
 uint16_t uniffi_dsh_ffi_checksum_method_dshclient_sessions(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_START_GOAL
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_START_GOAL
+uint16_t uniffi_dsh_ffi_checksum_method_dshclient_start_goal(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_STOP_GOAL
+#define UNIFFI_FFIDEF_UNIFFI_DSH_FFI_CHECKSUM_METHOD_DSHCLIENT_STOP_GOAL
+uint16_t uniffi_dsh_ffi_checksum_method_dshclient_stop_goal(void
     
 );
 #endif
