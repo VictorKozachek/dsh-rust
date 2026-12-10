@@ -25,3 +25,6 @@ clients/*/.build/
 # сборка iOS-клиента
 clients/ios-live/.build/
 clients/ios-live/FFI/
+
+# сборка Kotlin-клиента
+clients/kotlin-live/.build/
