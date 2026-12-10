@@ -63,6 +63,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(routes::list_messages).post(routes::post_message),
         )
         .route("/v1/sessions/{id}/cancel", post(routes::cancel_turn))
+        .route("/v1/sessions/stats", get(routes::session_stats))
         .route("/v1/sessions/{id}/events", get(routes::stream_events))
         .route(
             "/v1/workspaces",
