@@ -306,6 +306,32 @@ impl Autopilot {
     }
 }
 
+/// Ступень бюджета по ADR-0016 §3: пороги 70% и 90% — предупреждения, 100% — жёсткий стоп.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetLevel {
+    /// Ниже мягкого порога.
+    Ok,
+    /// Мягкий порог (70%): пора предупредить.
+    Soft,
+    /// Жёсткое предупреждение (90%): троттлинг фона.
+    Warn,
+    /// Лимит исчерпан: новые ходы не начинаются.
+    Hard,
+}
+
+impl BudgetLevel {
+    /// Имя для API.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Soft => "soft",
+            Self::Warn => "warn",
+            Self::Hard => "hard",
+        }
+    }
+}
+
 /// Бюджет токенов: сколько израсходовано и сколько разрешено.
 ///
 /// Считается по факту (`TurnFinished.usage`), а не по оценке модели. Лимит 0 — без ограничения.
@@ -360,6 +386,25 @@ impl Budget {
     pub fn exhausted(&self) -> bool {
         let limit = self.limit();
         limit > 0 && self.used() >= limit
+    }
+
+    /// Ступень бюджета по порогам ADR-0016 (70% / 90% / 100%).
+    #[must_use]
+    pub fn level(&self) -> BudgetLevel {
+        let limit = self.limit();
+        if limit <= 0 {
+            return BudgetLevel::Ok;
+        }
+        let used = self.used();
+        if used >= limit {
+            BudgetLevel::Hard
+        } else if used * 100 >= limit * 90 {
+            BudgetLevel::Warn
+        } else if used * 100 >= limit * 70 {
+            BudgetLevel::Soft
+        } else {
+            BudgetLevel::Ok
+        }
     }
 
     /// Обнулить счётчик при смене суток (UTC).

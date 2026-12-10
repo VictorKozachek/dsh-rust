@@ -1136,3 +1136,48 @@ async fn adr_0009_autopilot_issues_once() {
     let (_, status) = call(app, "GET", "/v1/autopilot", Some(TOKEN), None).await;
     assert_eq!(status["enabled"], false, "ADR-0009: стоп-кран");
 }
+
+/// ADR-0016 §8: здоровье — по компонентам, а не одним словом «ok».
+#[tokio::test]
+async fn adr_0016_health_has_components() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+
+    let (status, health) = call(app, "GET", "/v1/health", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let components = &health["components"];
+    for name in ["llm", "db", "disk", "budget", "notify"] {
+        assert!(
+            !components[name].is_null(),
+            "ADR-0016: компонент {name} в health: {health}"
+        );
+    }
+    assert!(components["disk"]["state"].is_string(), "{health}");
+    assert!(components["llm"]["state"].is_string(), "{health}");
+    assert_eq!(
+        health["status"], "ok",
+        "верхний уровень — живость сервиса: {health}"
+    );
+}
+
+/// ADR-0016 §3: пороги бюджета 70/90/100 — ступени, а не только «кончился».
+#[tokio::test]
+async fn adr_0016_budget_levels() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (state, app) = state_and_router(dir.path());
+    state.budget.set_limit(1_000);
+
+    let level = |used: i64| {
+        state.budget.add(used - state.budget.used());
+        state.budget.level().as_str().to_owned()
+    };
+    assert_eq!(level(100), "ok", "10% — норма");
+    assert_eq!(level(750), "soft", "75% — мягкое предупреждение");
+    assert_eq!(level(950), "warn", "95% — жёсткое предупреждение");
+    assert_eq!(level(1_000), "hard", "100% — стоп");
+
+    let (_, budget) = call(app, "GET", "/v1/budget", Some(TOKEN), None).await;
+    assert_eq!(budget["level"], "hard");
+    assert_eq!(budget["thresholds"]["soft"], 0.7);
+    assert_eq!(budget["thresholds"]["warn"], 0.9);
+}

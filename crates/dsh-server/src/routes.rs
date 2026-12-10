@@ -76,10 +76,53 @@ impl IntoResponse for ApiError {
 
 /// `GET /v1/health` — живость (без токена).
 pub async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // ADR-0016 §8: здоровье по компонентам, а не одним словом «ok».
+    // Каталог ещё не создан — это не поломка: сервис создаст его сам при первой записи.
+    let disk = match std::fs::metadata(state.sessions_dir()) {
+        Ok(_) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    // Память — SQLite-файл: наличие каталога и файла достаточно для «жива», без блокирующего запроса.
+    let memory = state.config.paths.memory_dir.join("memory.db").exists()
+        || state.config.paths.memory_dir.join("shared.db").exists();
+    let provider = state.config.model.name != "mock";
+    let budget = state.budget.level();
+    let mut components = serde_json::Map::new();
+    components.insert(
+        "disk".to_owned(),
+        json!({ "state": if disk { "ok" } else { "down" } }),
+    );
+    components.insert(
+        "db".to_owned(),
+        json!({ "state": if memory { "ok" } else { "down" } }),
+    );
+    components.insert(
+        "llm".to_owned(),
+        json!({
+            // `mock` — не поломка, а «провайдер не настроен»: сервис жив, работать не с кем.
+            "state": if provider { "ok" } else { "unconfigured" },
+            "model": state.config.model.name,
+        }),
+    );
+    components.insert(
+        "budget".to_owned(),
+        json!({ "state": budget.as_str(), "used_tokens": state.budget.used(), "limit_tokens": state.budget.limit() }),
+    );
+    components.insert("notify".to_owned(), json!({ "state": "off" }));
+    // Верхний уровень — про живость сервиса, а не про наличие модели: `mock` не делает его больным,
+    // иначе каждый скрипт, ждущий `ok`, ломался бы на тестовой конфигурации.
+    let status = if !disk || !memory {
+        "down"
+    } else if budget == crate::state::BudgetLevel::Hard {
+        "degraded"
+    } else {
+        "ok"
+    };
     Json(json!({
-        "status": "ok",
+        "status": status,
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": state.started_at.elapsed().as_secs(),
+        "components": components,
     }))
 }
 
@@ -2784,6 +2827,8 @@ pub async fn budget_status(State(state): State<Arc<AppState>>) -> Result<Json<Va
         "limit_tokens": state.budget.limit(),
         "used_tokens": state.budget.used(),
         "exhausted": state.budget.exhausted(),
+        "level": state.budget.level().as_str(),
+        "thresholds": { "soft": 0.7, "warn": 0.9, "hard": 1.0 },
     })))
 }
 
@@ -2804,6 +2849,7 @@ pub async fn set_budget(
         "limit_tokens": state.budget.limit(),
         "used_tokens": state.budget.used(),
         "exhausted": state.budget.exhausted(),
+        "level": state.budget.level().as_str(),
     })))
 }
 
