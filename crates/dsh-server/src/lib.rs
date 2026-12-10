@@ -86,6 +86,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/v1/presets/{id}/versions/{version}",
             get(routes::get_preset_version),
         )
+        .route("/v1/files", get(routes::list_files))
         .route("/v1/memory/search", post(routes::memory_search))
         .route("/v1/memory/entries", post(routes::memory_write))
         .route("/v1/memory/entries/{id}", get(routes::memory_get))
