@@ -604,6 +604,22 @@ pub async fn post_message(
         }
     }
 
+    // Бюджет исчерпан — новые ходы не начинаются: деньги кончились, а не «попробуем ещё».
+    if state.budget.exhausted() {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "budget_exhausted",
+            format!(
+                "суточный бюджет исчерпан: {} из {} токенов",
+                state.budget.used(),
+                state.budget.limit()
+            ),
+        )
+        .with(
+            json!({ "used_tokens": state.budget.used(), "limit_tokens": state.budget.limit() }),
+        ));
+    }
+
     // Занятая сессия отвечает `busy` до проверки слотов: клиенту нужно понимать,
     // что дело в самой сессии, а не в перегрузке сервера.
     if state

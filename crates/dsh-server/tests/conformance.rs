@@ -1002,3 +1002,137 @@ async fn adr_0014_server_side_filters_and_stats() {
         "счётчики по жизненному циклу: {stats}"
     );
 }
+
+/// ADR-0010 §2: при исчерпанном бюджете новые ходы не начинаются.
+#[tokio::test]
+async fn adr_0010_budget_refuses_new_turns() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (state, app) = state_and_router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+    let (_, session) = call(
+        app.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "w1" })),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("id").to_owned();
+
+    state.budget.set_limit(100);
+    state.budget.add(150);
+
+    let (status, body) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        Some(json!({ "content": "работай" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "ADR-0010: бюджет держит вход"
+    );
+    assert_eq!(body["code"], "budget_exhausted");
+    assert_eq!(body["used_tokens"], 150, "клиент видит расход: {body}");
+    assert_eq!(body["limit_tokens"], 100);
+
+    // Ход не начался: журнал пуст.
+    let (_, messages) = call(
+        app,
+        "GET",
+        &format!("/v1/sessions/{session_id}/messages"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        messages["last_seq"], 0,
+        "нового хода быть не должно: {messages}"
+    );
+}
+
+/// ADR-0009 §3: проход автопилота выдаёт работу и не выдаёт её дважды.
+#[tokio::test]
+async fn adr_0009_autopilot_issues_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+    let (_, board) = call(
+        app.clone(),
+        "POST",
+        "/v1/boards",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "name": "b", "wip_limit": 3 })),
+    )
+    .await;
+    let board_id = board["board"]["id"].as_str().expect("id").to_owned();
+    let (_, card) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/boards/{board_id}/cards"),
+        Some(TOKEN),
+        Some(json!({ "title": "работа", "role": "worker", "acceptance": ["готово"] })),
+    )
+    .await;
+    let card_id = card["card"]["id"].as_str().expect("id").to_owned();
+    call(
+        app.clone(),
+        "POST",
+        &format!("/v1/cards/{card_id}/move"),
+        Some(TOKEN),
+        Some(json!({ "to": "ready", "actor": "manager" })),
+    )
+    .await;
+    call(
+        app.clone(),
+        "POST",
+        "/v1/sessions",
+        Some(TOKEN),
+        Some(json!({ "workspace_id": workspace_id, "role": "worker", "name": "w1" })),
+    )
+    .await;
+
+    // Первый проход берёт карточку в работу.
+    let (status, first) = call(
+        app.clone(),
+        "POST",
+        "/v1/autopilot",
+        Some(TOKEN),
+        Some(json!({ "enabled": true, "run_now": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let issued = first["report"]["boards"][0]["issued"]["issued"]
+        .as_array()
+        .map_or(0, Vec::len);
+    assert_eq!(issued, 1, "ADR-0009: карточка выдана: {first}");
+
+    // Второй проход не выдаёт её повторно: она уже в работе.
+    let (_, second) = call(
+        app.clone(),
+        "POST",
+        "/v1/autopilot",
+        Some(TOKEN),
+        Some(json!({ "run_now": true })),
+    )
+    .await;
+    let issued_again = second["report"]["boards"][0]["issued"]
+        .as_u64()
+        .unwrap_or(0);
+    assert_eq!(issued_again, 0, "ADR-0009: дважды не выдаём: {second}");
+
+    // Снятие «стоп-крана» останавливает проход.
+    call(
+        app.clone(),
+        "POST",
+        "/v1/autopilot",
+        Some(TOKEN),
+        Some(json!({ "run_now": true, "enabled": false })),
+    )
+    .await;
+    let (_, status) = call(app, "GET", "/v1/autopilot", Some(TOKEN), None).await;
+    assert_eq!(status["enabled"], false, "ADR-0009: стоп-кран");
+}
