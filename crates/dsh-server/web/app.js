@@ -235,7 +235,10 @@ async function loadPanelBacklog() {
 }
 
 function renderPanel() {
-  const tabs = [["board", "Доска"], ["goals", "Цели"], ["sessions", "Сессии"], ["team", "Команда"], ["files", "Файлы"]];
+  const tabs = [
+    ["board", "Доска"], ["goals", "Цели"], ["sessions", "Сессии"],
+    ["team", "Команда"], ["files", "Файлы"], ["service", "Сервис"],
+  ];
   $("panel").innerHTML = `
     <div class="panelTabs">${tabs.map(([id, label]) =>
       `<button class="tab ${state.tab === id ? "active" : ""}" data-tab="${id}">${label}</button>`).join("")}</div>
@@ -247,6 +250,7 @@ function renderPanel() {
   if (state.tab === "team") loadPanelBacklog().then(renderPanelTeam).catch((error) => fail(error.message));
   if (state.tab === "files") renderPanelFiles("").catch((error) => fail(error.message));
   if (state.tab === "goals") renderPanelGoals().catch((error) => fail(error.message));
+  if (state.tab === "service") renderPanelService().catch((error) => fail(error.message));
 }
 
 async function renderPanelBoard() {
@@ -540,6 +544,88 @@ async function renderPanelGoals() {
     act(`/v1/goals/${button.dataset.stop}/stop`, { method: "POST", body: JSON.stringify({ reason: "стоп-кран из клиента" }) })));
 }
 
+/* ── правая панель: сервис (здоровье, инциденты, бюджет, доставки) ── */
+const COMPONENT_LABEL = {
+  llm: "модель", db: "память", disk: "диск", budget: "бюджет", notify: "уведомления",
+};
+const COMPONENT_STATE = {
+  ok: "в порядке", unconfigured: "не настроено", off: "выключено",
+  degraded: "деградация", down: "недоступно",
+  soft: "мягкий порог", warn: "высокий расход", hard: "лимит исчерпан",
+};
+const SEVERITY = { critical: "критично", warning: "внимание", info: "инфо" };
+
+async function renderPanelService() {
+  const body = $("panelBody");
+  const [health, budget, incidents, deliveries] = await Promise.all([
+    api("/v1/health"),
+    api("/v1/budget"),
+    api("/v1/incidents"),
+    api("/v1/notifications/deliveries?limit=10"),
+  ]);
+  const components = health.components || {};
+  const open = (incidents.incidents || []).filter((item) => item.status !== "resolved");
+  const sent = (deliveries.deliveries || []).length;
+
+  body.innerHTML = `
+    <section class="ws" style="margin-bottom:10px">
+      <div class="ws-head"><b>Сервис</b><span class="count">${esc(health.status || "?")}</span></div>
+      <div class="sessions" style="flex-wrap:wrap;gap:4px">
+        ${Object.entries(components).map(([key, value]) => {
+          const state = value.state || "?";
+          const good = state === "ok" || state === "off";
+          return `<span class="board-pill" style="color:${good ? "var(--muted)" : "#f59e0b"}">
+            ${esc(COMPONENT_LABEL[key] || key)}: ${esc(COMPONENT_STATE[state] || state)}</span>`;
+        }).join("")}
+      </div>
+    </section>
+
+    <section class="ws" style="margin-bottom:10px">
+      <div class="ws-head"><b>Бюджет токенов</b>
+        <span class="count">${esc(COMPONENT_STATE[budget.level] || budget.level || "?")}</span></div>
+      <div class="sessions" style="font-size:11.5px">
+        израсходовано ${budget.used_tokens || 0} из ${budget.limit_tokens || "∞"}
+        ${budget.limit_tokens ? "· пороги 70% / 90% / 100%" : "· без ограничения"}
+      </div>
+    </section>
+
+    <section class="ws" style="margin-bottom:10px">
+      <div class="ws-head"><b>Инциденты</b><span class="count">${open.length} открытых</span></div>
+      <div class="sessions" style="flex-direction:column;align-items:stretch;gap:6px">
+        ${open.map((item) => `<div class="card" style="border-left-color:${
+          item.severity === "critical" ? "#ef4444" : "#f59e0b"
+        }">
+          <div class="meta"><span class="pill line">${esc(SEVERITY[item.severity] || item.severity)}</span>
+            <span>повторов: ${item.occurrences || 1}</span></div>
+          <div class="title">${esc(item.title)}</div>
+          <div class="meta">${esc(String(item.detail || "").slice(0, 140))}</div>
+          <div class="actions">
+            <button class="small" data-ack="${esc(item.id)}">принял</button>
+            <button class="small" data-resolve="${esc(item.id)}">решён</button>
+          </div>
+        </div>`).join("") || '<span class="muted" style="font-size:11px">открытых инцидентов нет</span>'}
+      </div>
+    </section>
+
+    <section class="ws">
+      <div class="ws-head"><b>Доставки уведомлений</b><span class="count">${sent}</span></div>
+      <div class="sessions" style="flex-direction:column;align-items:stretch;gap:2px">
+        ${(deliveries.deliveries || []).map((item) => `<div class="sessRow" style="padding:3px 6px">
+          <span class="sessName">${esc(item.incident_id)}</span>
+          <span class="sessRole">${esc(item.status)}</span></div>`).join("")
+          || '<span class="muted" style="font-size:11px">доставок не было — добавьте канал через API</span>'}
+      </div>
+    </section>`;
+
+  const act = async (path) => {
+    try { await api(path, { method: "POST" }); route(); } catch (error) { fail(error.message); }
+  };
+  body.querySelectorAll("[data-ack]").forEach((button) =>
+    button.addEventListener("click", () => act(`/v1/incidents/${button.dataset.ack}/ack`)));
+  body.querySelectorAll("[data-resolve]").forEach((button) =>
+    button.addEventListener("click", () => act(`/v1/incidents/${button.dataset.resolve}/resolve`)));
+}
+
 /* ── правая панель: файлы проекта ──────────────────────────────── */
 async function renderPanelFiles(path) {
   const body = $("panelBody");
@@ -626,6 +712,7 @@ function route() {
   if (name === "team") state.tab = "team";
   if (name === "files") state.tab = "files";
   if (name === "goals") state.tab = "goals";
+  if (name === "service") state.tab = "service";
   fail("");
   renderSidebar();
   renderCenter().catch((error) => fail(error.message));
