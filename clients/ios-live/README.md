@@ -14,10 +14,28 @@ clients/ios-live/build.sh --run    # собрать, поставить и за�
 Адрес и токен вводятся в приложении (кнопка «Настройки») и сохраняются в `UserDefaults`.
 Для телефона на LAN: `bin/dsh-board.sh start` (демон на `0.0.0.0:7822`) и токен из `bin/dsh-board.sh token`.
 
-## Проверка
+## Проверка (сделана на реальном симуляторе)
 
-Собирается и запускается **в CI на macOS-раннере** (`.github/workflows/ios.yml`): локальная среда
-разработки не всегда имеет `rust-std` для iOS, CI имеет.
+```sh
+export PATH="/tmp/dsh-rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"   # toolchain с rust-std для iOS
+clients/ios-live/build.sh
+xcrun simctl boot "iPhone 18 Pro"
+xcrun simctl install booted clients/ios-live/.build/dsh-live.app
+SIMCTL_CHILD_DSH_TOKEN="$(cat .demo-data/server/token)" \
+SIMCTL_CHILD_DSH_ADDRESS="http://127.0.0.1:7900" \
+  xcrun simctl launch booted local.dsh.live
+xcrun simctl io booted screenshot /tmp/ios.png
+```
+
+Приложение в симуляторе подключилось к демо-стенду и показало картину:
+
+![Мобильный клиент в симуляторе](../docs/images/ios-client.png)
+
+Адрес и токен можно задать окружением (`DSH_ADDRESS`, `DSH_TOKEN` — через `SIMCTL_CHILD_*`) или
+ввести в приложении (кнопка «Настройки», сохраняется в `UserDefaults`).
+
+CI-джоб (`.github/workflows/ios.yml`) добавлен как страховка, но запускается только после появления
+файла в `main`: GitHub регистрирует новые workflow только из ветки по умолчанию.
 
 ## Ограничения
 

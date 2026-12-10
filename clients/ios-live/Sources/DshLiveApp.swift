@@ -24,13 +24,20 @@ final class LiveModel: ObservableObject {
     @Published var error: String?
     @Published var address: String
     @Published var token: String
+    @Published var showSettings = false
 
     private var client: DshClient?
     private var watch: OverviewWatch?
 
     init() {
-        address = UserDefaults.standard.string(forKey: "dsh.address") ?? "http://127.0.0.1:7900"
-        token = UserDefaults.standard.string(forKey: "dsh.token") ?? ""
+        // Окружение приоритетнее сохранённого: так клиент проверяется в симуляторе без ручного ввода.
+        let environment = ProcessInfo.processInfo.environment
+        address = environment["DSH_ADDRESS"]
+            ?? UserDefaults.standard.string(forKey: "dsh.address")
+            ?? "http://127.0.0.1:7900"
+        token = environment["DSH_TOKEN"]
+            ?? UserDefaults.standard.string(forKey: "dsh.token")
+            ?? ""
     }
 
     func connect() {
@@ -112,7 +119,6 @@ final class Listener: OverviewListener {
 
 struct ContentView: View {
     @StateObject private var model = LiveModel()
-    @State private var showSettings = false
 
     var body: some View {
         NavigationStack {
@@ -141,15 +147,15 @@ struct ContentView: View {
             .navigationTitle("DSH — кто работает")
             .toolbar {
                 Button("Обновить") { model.connect() }
-                Button("Настройки") { showSettings = true }
+                Button("Настройки") { model.showSettings = true }
             }
-            .sheet(isPresented: $showSettings) {
+            .sheet(isPresented: $model.showSettings) {
                 Form {
                     TextField("Адрес", text: $model.address)
                     TextField("Токен", text: $model.token)
                     Button("Подключиться") {
                         model.connect()
-                        showSettings = false
+                        model.showSettings = false
                     }
                 }
             }
