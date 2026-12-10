@@ -21,3 +21,7 @@ clients/*/.build/
 
 # демо-данные
 .demo-data/
+
+# сборка iOS-клиента
+clients/ios-live/.build/
+clients/ios-live/FFI/
