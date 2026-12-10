@@ -1158,6 +1158,10 @@ async fn adr_0016_health_has_components() {
         health["status"], "ok",
         "верхний уровень — живость сервиса: {health}"
     );
+    assert_eq!(
+        components["llm"]["state"], "unconfigured",
+        "без ключа llm не может быть ok: {health}"
+    );
 }
 
 /// ADR-0016 §3: пороги бюджета 70/90/100 — ступени, а не только «кончился».
