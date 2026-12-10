@@ -1,0 +1,4 @@
+module dsh_ffiFFI {
+    header "dsh_ffiFFI.h"
+    export *
+}

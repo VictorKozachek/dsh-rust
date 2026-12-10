@@ -30,6 +30,7 @@ start() {
       echo "демо поднято: http://127.0.0.1:$PORT/app"
       echo "проекты: $FIXTURES (backend, frontend)"
       echo "данные:  $DATA"
+      python3 "$ROOT/bin/demo-seed.py" "http://127.0.0.1:$PORT" "$(cat "$DATA/server/token")" >/dev/null 2>&1 || true
       return 0
     fi
     sleep 0.2
