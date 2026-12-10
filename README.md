@@ -54,6 +54,7 @@ bin/dsh-board.sh copy-token       # он же в буфер обмена
 | Нативные | `dsh-ffi` (uniffi): `DshClient` с методами и SSE-потоком; биндинги Kotlin/Swift |
 | Десктоп (macOS) | `clients/macos-desk` — окно «кто работает», доска с claim/move, чат; проверка `--self-check` / `--action-check` / `--chat-check` |
 | Мобильный (iOS) | `clients/ios-live` — экран «кто работает» в симуляторе, проверен на живом демоне |
+| Kotlin (JVM) | `clients/kotlin-live` — suspend-вызов и SSE через uniffi/JNA; биндинги проверены вживую |
 
 ## API
 
