@@ -308,7 +308,7 @@ pub async fn create_session(
     ))
 }
 
-/// Параметры списка сессий.
+/// Параметры списка сессий (ADR-0014 §5: фильтры считает сервер, не клиент).
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
     /// Фильтр по жизненному циклу.
@@ -317,6 +317,15 @@ pub struct ListQuery {
     /// Фильтр по активности.
     #[serde(default)]
     pub activity: Option<String>,
+    /// Фильтр по роли сессии.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Фильтр по воркспейсу.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Поиск по имени и заголовку (индекс, не тело журнала).
+    #[serde(default)]
+    pub q: Option<String>,
     /// Предел количества.
     #[serde(default)]
     pub limit: Option<usize>,
@@ -380,6 +389,28 @@ pub async fn list_sessions(
         {
             continue;
         }
+        if let Some(role) = &query.role
+            && meta.role.as_deref() != Some(role.as_str())
+        {
+            continue;
+        }
+        if let Some(workspace) = &query.workspace
+            && meta.workspace_id.as_deref() != Some(workspace.as_str())
+        {
+            continue;
+        }
+        if let Some(needle) = &query.q {
+            let needle = needle.to_lowercase();
+            let haystack = format!(
+                "{} {}",
+                meta.name.clone().unwrap_or_default(),
+                meta.title.clone().unwrap_or_default()
+            )
+            .to_lowercase();
+            if !haystack.contains(&needle) {
+                continue;
+            }
+        }
         sessions.push(serde_json::to_value(&summary).unwrap_or_default());
         if sessions.len() >= query.limit.unwrap_or(usize::MAX) {
             break;
@@ -388,6 +419,73 @@ pub async fn list_sessions(
 
     let count = sessions.len();
     Ok(Json(json!({ "sessions": sessions, "count": count })))
+}
+
+/// Параметры статистики сессий.
+#[derive(Debug, Deserialize)]
+pub struct StatsQuery {
+    /// Разрезы через запятую: `lifecycle`, `activity`, `role`.
+    #[serde(default)]
+    pub group_by: Option<String>,
+}
+
+/// `GET /v1/sessions/stats` — счётчики для дерева и дашборда (ADR-0014 §5).
+///
+/// Возвращает только числа: дереву нужны бейджи, а не строки списка.
+pub async fn session_stats(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<StatsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let groups: Vec<String> = query
+        .group_by
+        .unwrap_or_else(|| "lifecycle,activity".to_owned())
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    let mut counters: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>> =
+        std::collections::BTreeMap::new();
+    for group in &groups {
+        counters.insert(group.clone(), std::collections::BTreeMap::new());
+    }
+    let mut total = 0u64;
+
+    let mut entries = match tokio::fs::read_dir(state.sessions_dir()).await {
+        Ok(entries) => entries,
+        Err(_) => return Ok(Json(json!({ "total": 0, "counters": counters }))),
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let paths = SessionPaths::new(entry.path());
+        let Ok(meta) = paths.read_meta().await else {
+            continue;
+        };
+        if meta.archived_at_ms.is_some() {
+            continue;
+        }
+        total += 1;
+        let runtime = state
+            .runtime(&meta.id)
+            .await
+            .unwrap_or_else(state_snapshot_placeholder);
+        for group in &groups {
+            let key = match group.as_str() {
+                "lifecycle" => lifecycle_name(runtime.lifecycle).to_owned(),
+                "activity" => activity_name(runtime.effective_activity()).to_owned(),
+                "role" => meta.role.clone().unwrap_or_else(|| "без роли".to_owned()),
+                _ => continue,
+            };
+            if let Some(bucket) = counters.get_mut(group) {
+                *bucket.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+
+    Ok(Json(json!({ "total": total, "counters": counters })))
 }
 
 /// Заглушка рантайма для сессий, которых нет в памяти (после рестарта сервера).

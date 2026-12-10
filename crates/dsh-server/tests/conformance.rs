@@ -935,3 +935,70 @@ async fn adr_0007_repair_closes_interrupted_turn() {
     assert!(report.changed(), "ADR-0007: ремонт должен что-то починить");
     assert_eq!(report.closed_turns, 1, "незавершённый ход закрыт");
 }
+
+/// ADR-0014 §5: фильтры и статистика считаются на сервере, а не в клиенте.
+#[tokio::test]
+async fn adr_0014_server_side_filters_and_stats() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = router(dir.path());
+    let workspace_id = workspace(&app, dir.path()).await;
+
+    for (role, name) in [("worker", "worker-1"), ("reviewer", "review-1")] {
+        call(
+            app.clone(),
+            "POST",
+            "/v1/sessions",
+            Some(TOKEN),
+            Some(json!({ "workspace_id": workspace_id, "role": role, "name": name })),
+        )
+        .await;
+    }
+
+    // Фильтр по роли.
+    let (_, filtered) = call(
+        app.clone(),
+        "GET",
+        &format!("/v1/sessions?role=worker&workspace={workspace_id}"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(filtered["count"], 1, "ADR-0014: фильтр по роли на сервере");
+    assert!(
+        filtered["sessions"][0]["id"].is_string(),
+        "в ответе есть идентификатор: {filtered}"
+    );
+
+    // Поиск по имени.
+    let (_, found) = call(
+        app.clone(),
+        "GET",
+        "/v1/sessions?q=review",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(found["count"], 1, "ADR-0014: поиск по имени");
+    assert!(
+        found["sessions"][0]["id"].is_string(),
+        "в найденной сессии есть идентификатор: {found}"
+    );
+
+    // Статистика по разрезам: только числа, без строк списка.
+    let (status, stats) = call(
+        app.clone(),
+        "GET",
+        "/v1/sessions/stats?group_by=lifecycle,activity,role",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!(stats["total"], 2, "{stats}");
+    assert_eq!(stats["counters"]["role"]["worker"], 1, "{stats}");
+    assert_eq!(stats["counters"]["role"]["reviewer"], 1, "{stats}");
+    assert!(
+        stats["counters"]["lifecycle"].is_object(),
+        "счётчики по жизненному циклу: {stats}"
+    );
+}
