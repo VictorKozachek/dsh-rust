@@ -2824,6 +2824,84 @@ pub struct AutopilotRequest {
     pub role: Option<String>,
 }
 
+/// Запрос создания канала уведомлений.
+#[derive(Debug, Deserialize)]
+pub struct ChannelRequest {
+    /// `webhook` или `log`.
+    pub kind: String,
+    /// Адрес для webhook.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// `GET /v1/notifications/channels` — каналы уведомлений.
+pub async fn list_notify_channels(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, ApiError> {
+    let channels = state.notify.channels();
+    Ok(Json(
+        json!({ "count": channels.len(), "channels": channels }),
+    ))
+}
+
+/// `POST /v1/notifications/channels` — добавить канал.
+pub async fn create_notify_channel(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ChannelRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let kind = match request.kind.as_str() {
+        "webhook" => crate::notify::ChannelKind::Webhook,
+        "log" => crate::notify::ChannelKind::Log,
+        other => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_channel",
+                format!("неизвестный вид канала: {other}"),
+            ));
+        }
+    };
+    if kind == crate::notify::ChannelKind::Webhook
+        && request.url.as_deref().unwrap_or("").is_empty()
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_channel",
+            "webhook требует url",
+        ));
+    }
+    let channel = state.notify.add_channel(kind, request.url);
+    Ok((StatusCode::CREATED, Json(json!({ "channel": channel }))))
+}
+
+/// `POST /v1/notifications/channels/{id}/test` — реальная проверка канала.
+pub async fn test_notify_channel(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let channel = state
+        .notify
+        .channel(&id)
+        .ok_or_else(|| ApiError::not_found(format!("канал `{id}` не найден")))?;
+    let payload = json!({
+        "kind": "test",
+        "text": "проверка канала уведомлений DSH",
+    });
+    let delivery = state.notify.send(&channel, "test", &payload).await;
+    Ok(Json(json!({ "delivery": delivery })))
+}
+
+/// `GET /v1/notifications/deliveries` — журнал доставок.
+pub async fn list_notify_deliveries(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MessagesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let limit = query.limit.unwrap_or(50).min(200);
+    let deliveries = state.notify.deliveries(limit);
+    Ok(Json(
+        json!({ "count": deliveries.len(), "deliveries": deliveries }),
+    ))
+}
+
 /// `GET /v1/budget` — суточный бюджет токенов: лимит и расход.
 pub async fn budget_status(State(state): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({
