@@ -28,8 +28,8 @@
 |---|---|---|
 | CLI | `dsh run/sessions/resume/serve/config show` | готово |
 | Веб | `/app`: проекты · чат · панель (доска/сессии/команда); `/live` для телефона | готово (базовый набор экранов) |
-| Desktop | общего ядра достаточно (`dsh-ffi`), отдельного UI нет | **нет** |
-| Mobile (Swift/Kotlin UI через uniffi) | `dsh-ffi`: 14 методов + SSE-поток; биндинги Kotlin и Swift генерируются; Swift-клиент собран и проверен на живом демоне | **частично** (ядро и проверка есть, мобильного UI нет) |
+| Desktop | `clients/macos-desk`: окно, доска с claim/move, чат; проверки `--self-check/--action-check/--chat-check` | готово (macOS) |
+| Mobile (Swift/Kotlin UI через uniffi) | **iOS-клиент собран и проверен в симуляторе** на живом демоне (`docs/images/ios-client.png`); Android/Kotlin — биндинги есть, UI нет | готово по iOS, **нет по Android** |
 
 ## 4. Управление работой как менеджер
 
