@@ -5,6 +5,19 @@
 
 import SwiftUI
 
+/// Состояние активности по-русски: технические имена — не для глаз.
+func activityLabel(_ activity: String) -> String {
+    switch activity {
+    case "thinking": return "думает"
+    case "running": return "инструменты"
+    case "editing": return "правит"
+    case "asking": return "спрашивает"
+    case "done": return "готово"
+    case "waiting": return "ждёт"
+    default: return "простой"
+    }
+}
+
 // MARK: - Модель
 
 /// Строка списка: воркспейс или сессия.
@@ -136,7 +149,14 @@ struct ContentView: View {
                                 .frame(width: 8, height: 8)
                             Text(row.title)
                             Spacer()
-                            Text(row.detail).font(.caption).foregroundStyle(.secondary)
+                            VStack(alignment: .trailing, spacing: 2) {
+                                if !row.detail.isEmpty {
+                                    Text(row.detail).font(.caption2).foregroundStyle(.secondary)
+                                }
+                                Text(activityLabel(row.activity ?? "idle"))
+                                    .font(.caption)
+                                    .foregroundStyle(color(row.activity ?? "idle"))
+                            }
                         }
                     }
                 }
