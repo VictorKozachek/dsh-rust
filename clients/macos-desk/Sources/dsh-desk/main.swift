@@ -11,6 +11,7 @@ import Foundation
 /// Состояние окна: кадр обзора, разобранный в строки.
 final class DeskModel {
     struct Session {
+        let id: String
         let name: String
         let role: String
         let activity: String
@@ -48,6 +49,7 @@ final class DeskModel {
         for group in (root["workspaces"] as? [[String: Any]]) ?? [] {
             let sessions = ((group["sessions"] as? [[String: Any]]) ?? []).map { item in
                 Session(
+                    id: (item["id"] as? String) ?? "",
                     name: (item["name"] as? String) ?? (item["id"] as? String) ?? "?",
                     role: (item["role"] as? String) ?? "",
                     activity: (item["activity"] as? String) ?? "idle"
@@ -126,7 +128,8 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     private var client: DshClient?
     private var header: NSTextField!
     private var model = DeskModel()
-    private var rows: [(String, DeskModel.Session?)] = []
+    private var rows: [(String, DeskModel.Session?, String)] = []
+    private var chatWindows: [ChatWindow] = []
     private let baseURL: String
     private let token: String
 
@@ -200,6 +203,7 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         bar.spacing = 8
         bar.autoresizingMask = [.width, .maxYMargin]
         for (title, selector) in [
+            ("Чат", #selector(openChat)),
             ("Взять работу", #selector(claimWork)),
             ("Дальше", #selector(moveNext)),
             ("Влить", #selector(moveMerged)),
@@ -273,6 +277,23 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         }
     }
 
+    @objc private func openChat() {
+        guard let client else { return }
+        let row = table.selectedRow
+        guard row >= 0 && row < rows.count, let session = rows[row].1 else {
+            actionStatus.stringValue = "выбери сессию слева"
+            return
+        }
+        guard !session.id.isEmpty else {
+            actionStatus.stringValue = "выбери сессию слева"
+            return
+        }
+        let chat = ChatWindow(client: client, sessionID: session.id)
+        chat.show()
+        chatWindows.append(chat)
+        actionStatus.stringValue = "открыт чат \(session.name)"
+    }
+
     @objc private func claimWork() {
         guard let boardID = model.boardID else { return }
         perform("взял работу") { client in
@@ -307,11 +328,11 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     }
 
     private func refresh() {
-        var rows: [(String, DeskModel.Session?)] = []
+        var rows: [(String, DeskModel.Session?, String)] = []
         for workspace in model.workspaces {
-            rows.append((workspace.name, nil))
+            rows.append((workspace.name, nil, ""))
             for session in workspace.sessions {
-                rows.append(("   \(session.name)  ·  \(session.role)", session))
+                rows.append(("   \(session.name)  ·  \(session.role)", session, session.id))
             }
         }
         self.rows = rows
@@ -341,7 +362,7 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             label.textColor = card.column == "merged" ? .secondaryLabelColor : .labelColor
             return label
         }
-        let (text, session) = rows[row]
+        let (text, session, _) = rows[row]
         let label = NSTextField(labelWithString: text)
         label.font = session == nil
             ? NSFont.systemFont(ofSize: 12, weight: .semibold)
@@ -360,6 +381,140 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+}
+
+// MARK: - Окно чата сессии
+
+/// Чат с сессией: история сообщений и отправка. Правила (busy, лимиты) — на сервере.
+final class ChatWindow: NSObject, NSWindowDelegate {
+    private let window: NSWindow
+    private let transcript: NSTextView
+    private let input: NSTextField
+    private let status: NSTextField
+    private let client: DshClient
+    private let sessionID: String
+    private var timer: Timer?
+
+    init(client: DshClient, sessionID: String) {
+        self.client = client
+        self.sessionID = sessionID
+        let frame = NSRect(x: 0, y: 0, width: 620, height: 480)
+        window = NSWindow(
+            contentRect: frame,
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Чат · \(sessionID)"
+        window.center()
+
+        let content = NSView(frame: frame)
+        let scroll = NSScrollView(frame: NSRect(x: 10, y: 52, width: frame.width - 20, height: frame.height - 62))
+        scroll.autoresizingMask = [.width, .height]
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        transcript = NSTextView(frame: scroll.bounds)
+        transcript.isEditable = false
+        transcript.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        transcript.autoresizingMask = [.width]
+        scroll.documentView = transcript
+        content.addSubview(scroll)
+
+        input = NSTextField(frame: NSRect(x: 10, y: 26, width: frame.width - 120, height: 24))
+        input.autoresizingMask = [.width]
+        input.placeholderString = "сообщение сессии…"
+        input.target = nil
+        content.addSubview(input)
+
+        let send = NSButton(title: "Отправить", target: nil, action: nil)
+        send.bezelStyle = .rounded
+        send.frame = NSRect(x: frame.width - 104, y: 24, width: 94, height: 26)
+        send.autoresizingMask = [.minXMargin]
+        content.addSubview(send)
+
+        status = NSTextField(labelWithString: "")
+        status.font = NSFont.systemFont(ofSize: 10.5)
+        status.textColor = .secondaryLabelColor
+        status.frame = NSRect(x: 10, y: 6, width: frame.width - 20, height: 16)
+        status.autoresizingMask = [.width]
+        content.addSubview(status)
+
+        super.init()
+        send.target = self
+        send.action = #selector(sendMessage)
+        input.target = self
+        input.action = #selector(sendMessage)
+        window.contentView = content
+        window.delegate = self
+        reload()
+        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.reload()
+        }
+    }
+
+    func show() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func reload() {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let json = try await client.messages(sessionId: sessionID, afterSeq: 0)
+                let text = ChatWindow.render(json)
+                await MainActor.run {
+                    self.transcript.string = text
+                    let end = self.transcript.string.count
+                    self.transcript.scrollRangeToVisible(NSRange(location: end, length: 0))
+                    self.status.stringValue = "история загружена"
+                }
+            } catch {
+                await MainActor.run { self.status.stringValue = "ошибка истории: \(error)" }
+            }
+        }
+    }
+
+    @objc func sendMessage() {
+        let content = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return }
+        input.stringValue = ""
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let answer = try await client.sendToSession(sessionId: sessionID, content: content)
+                await MainActor.run { self.status.stringValue = "отправлено: \(answer.prefix(100))" }
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                self.reload()
+            } catch {
+                await MainActor.run { self.status.stringValue = "не отправлено: \(error)" }
+            }
+        }
+    }
+
+    /// Текст истории для экрана: роль и её реплики.
+    static func render(_ json: String) -> String {
+        guard
+            let data = json.data(using: .utf8),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let messages = root["messages"] as? [[String: Any]]
+        else { return "(история недоступна)" }
+        if messages.isEmpty { return "(сообщений нет)" }
+        return messages.map { message in
+            let role = (message["role"] as? String) ?? "?"
+            let parts = (message["content"] as? [[String: Any]]) ?? []
+            let texts = parts.compactMap { $0["text"] as? String }.filter { !$0.isEmpty }
+            let tools = parts.compactMap { $0["name"] as? String }
+            var line = "[\(role)] " + texts.joined(separator: " ")
+            if !tools.isEmpty { line += "  {инструменты: \(tools.joined(separator: ", "))}" }
+            return line
+        }.joined(separator: "\n\n")
     }
 }
 
@@ -458,6 +613,43 @@ if CommandLine.arguments.contains("--action-check") {
                 print("доска: " + summary.joined(separator: " | "))
             }
             exit(0)
+        } catch {
+            FileHandle.standardError.write(Data("ошибка: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+    RunLoop.main.run()
+    exit(0)
+}
+
+// Проверка чата без окна: история -> отправка -> история.
+if CommandLine.arguments.contains("--chat-check") {
+    Task {
+        do {
+            let client = try DshClient(baseUrl: base, token: token)
+            let sessions = try await client.sessions()
+            let options: JSONSerialization.ReadingOptions = [.fragmentsAllowed]
+            guard
+                let data = sessions.data(using: .utf8),
+                let root = try JSONSerialization.jsonObject(with: data, options: options)
+                    as? [String: Any],
+                let first = (root["sessions"] as? [[String: Any]])?.first,
+                let sessionID = first["id"] as? String
+            else {
+                print("сессий нет")
+                exit(4)
+            }
+            let before = try await client.messages(sessionId: sessionID, afterSeq: 0)
+            let beforeCount = ChatWindow.render(before) == "(сообщений нет)" ? 0 : 1
+            print("сессия \(sessionID): истории до — \(beforeCount)")
+            let sent = try await client.sendToSession(sessionId: sessionID, content: "проверка связи")
+            print("отправлено: \(sent.prefix(80))")
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+            let after = try await client.messages(sessionId: sessionID, afterSeq: 0)
+            let text = ChatWindow.render(after)
+            print("вид чата после отправки:")
+            print(text.split(separator: "\n").prefix(4).joined(separator: "\n"))
+            exit(text.contains("проверка связи") ? 0 : 5)
         } catch {
             FileHandle.standardError.write(Data("ошибка: \(error)\n".utf8))
             exit(1)
