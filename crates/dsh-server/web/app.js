@@ -235,7 +235,7 @@ async function loadPanelBacklog() {
 }
 
 function renderPanel() {
-  const tabs = [["board", "Доска"], ["sessions", "Сессии"], ["team", "Команда"], ["files", "Файлы"]];
+  const tabs = [["board", "Доска"], ["goals", "Цели"], ["sessions", "Сессии"], ["team", "Команда"], ["files", "Файлы"]];
   $("panel").innerHTML = `
     <div class="panelTabs">${tabs.map(([id, label]) =>
       `<button class="tab ${state.tab === id ? "active" : ""}" data-tab="${id}">${label}</button>`).join("")}</div>
@@ -246,6 +246,7 @@ function renderPanel() {
   if (state.tab === "sessions") renderPanelSessions();
   if (state.tab === "team") loadPanelBacklog().then(renderPanelTeam).catch((error) => fail(error.message));
   if (state.tab === "files") renderPanelFiles("").catch((error) => fail(error.message));
+  if (state.tab === "goals") renderPanelGoals().catch((error) => fail(error.message));
 }
 
 async function renderPanelBoard() {
@@ -255,7 +256,20 @@ async function renderPanelBoard() {
   const data = await api(`/v1/boards/${board.id}`);
   const cards = data.cards || [];
   const busy = cards.filter((c) => WIP.has(c.column)).length;
+  const blocked = cards.filter((card) => card.blocked_reason);
+  const blockedBlock = blocked.length ? `
+    <div class="ws" style="margin-bottom:8px">
+      <div class="ws-head"><b>Заблокировано</b><span class="count">${blocked.length}</span></div>
+      <div class="sessions" style="flex-direction:column;align-items:stretch;gap:4px">
+        ${blocked.map((card) => `<div class="card" style="border-left-color:#ef4444">
+          <div class="title">${esc(card.title)}</div>
+          <div class="meta">${esc(card.blocked_reason)}</div>
+          <div class="actions"><button class="small" data-release="${card.id}">снять блок</button></div>
+        </div>`).join("")}
+      </div>
+    </div>` : "";
   body.innerHTML = `
+    ${blockedBlock}
     <div class="row" style="margin-bottom:6px">
       <span class="muted" style="font-size:11px">WIP ${busy}/${board.wip_limit}</span>
       <span class="spacer"></span>
@@ -278,6 +292,10 @@ async function renderPanelBoard() {
   });
   body.querySelectorAll("[data-move]").forEach((b) => b.addEventListener("click", async () => {
     try { await api(`/v1/cards/${b.dataset.card}/move`, { method: "POST", body: JSON.stringify({ to: b.dataset.to, actor: "web" }) }); route(); }
+    catch (error) { fail(error.message); }
+  }));
+  body.querySelectorAll("[data-release]").forEach((b) => b.addEventListener("click", async () => {
+    try { await api(`/v1/cards/${b.dataset.release}/release`, { method: "POST", body: JSON.stringify({ actor: "web" }) }); route(); }
     catch (error) { fail(error.message); }
   }));
   body.querySelectorAll("[data-nack]").forEach((b) => b.addEventListener("click", async () => {
@@ -468,6 +486,60 @@ async function renderPanelTeam() {
   }));
 }
 
+/* ── правая панель: цели проекта ───────────────────────────────── */
+const GOAL_STATE = {
+  draft: "черновик", approved: "утверждена", started: "в работе",
+  paused: "пауза", stopped: "остановлена", completed: "завершена",
+};
+
+async function renderPanelGoals() {
+  const body = $("panelBody");
+  const project = projectOf(state.projectId);
+  if (!project) { body.innerHTML = '<div class="empty">Выбери проект</div>'; return; }
+  const data = await api(`/v1/goals?workspace_id=${encodeURIComponent(project.id)}`);
+  const goals = data.goals || [];
+  body.innerHTML = `
+    <div class="sessions" style="flex-direction:column;align-items:stretch;gap:8px">
+      <div class="muted" style="font-size:11px">Цель — это «чего хотим». Работа начинается только после
+        утверждения версии и команды «ПОЕХАЛИ»; остановить можно в любой момент стоп-краном.</div>
+      ${goals.map((goal) => {
+        const version = goal.versions && goal.versions.length ? goal.versions[goal.versions.length - 1].version : 1;
+        const plan = (goal.plan || []).length;
+        const status = GOAL_STATE[goal.status] || goal.status;
+        const actions = [];
+        if (goal.status === "draft") actions.push(`<button class="small primary" data-approve="${goal.id}" data-version="${version}">утвердить v${version}</button>`);
+        if (goal.status === "approved") actions.push(`<button class="small primary" data-start="${goal.id}">ПОЕХАЛИ</button>`);
+        if (goal.status === "started") {
+          actions.push(`<button class="small" data-pause="${goal.id}">пауза</button>`);
+          actions.push(`<button class="small" data-stop="${goal.id}">стоп-кран</button>`);
+        }
+        if (goal.status === "paused") {
+          actions.push(`<button class="small" data-start="${goal.id}">продолжить</button>`);
+          actions.push(`<button class="small" data-stop="${goal.id}">стоп-кран</button>`);
+        }
+        return `<div class="card">
+          <div class="meta"><span class="pill line">${esc(status)}</span>
+            <span>v${version}</span>${plan ? `<span>план: ${plan}</span>` : ""}</div>
+          <div class="title">${esc(goal.title)}</div>
+          <div class="actions">${actions.join("")}</div>
+        </div>`;
+      }).join("") || '<span class="muted" style="font-size:11px">целей нет</span>'}
+      ${goals.length ? "" : `<div class="muted" style="font-size:11px">Создать цель: POST /v1/goals {workspace_id, title, objective}</div>`}
+    </div>`;
+
+  const act = async (path, options) => {
+    try { await api(path, options); route(); } catch (error) { fail(error.message); }
+  };
+  body.querySelectorAll("[data-approve]").forEach((button) => button.addEventListener("click", () =>
+    act(`/v1/goals/${button.dataset.approve}/approve`, { method: "POST", body: JSON.stringify({ version: Number(button.dataset.version) }) })));
+  body.querySelectorAll("[data-start]").forEach((button) => button.addEventListener("click", () =>
+    act(`/v1/goals/${button.dataset.start}/start`, { method: "POST" })));
+  body.querySelectorAll("[data-pause]").forEach((button) => button.addEventListener("click", () =>
+    act(`/v1/goals/${button.dataset.pause}/pause`, { method: "POST" })));
+  body.querySelectorAll("[data-stop]").forEach((button) => button.addEventListener("click", () =>
+    act(`/v1/goals/${button.dataset.stop}/stop`, { method: "POST", body: JSON.stringify({ reason: "стоп-кран из клиента" }) })));
+}
+
 /* ── правая панель: файлы проекта ──────────────────────────────── */
 async function renderPanelFiles(path) {
   const body = $("panelBody");
@@ -553,6 +625,7 @@ function route() {
   if (name === "sessions") state.tab = "sessions";
   if (name === "team") state.tab = "team";
   if (name === "files") state.tab = "files";
+  if (name === "goals") state.tab = "goals";
   fail("");
   renderSidebar();
   renderCenter().catch((error) => fail(error.message));
