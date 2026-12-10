@@ -24,6 +24,16 @@ final class DeskModel {
     private(set) var counters: [String: Int] = [:]
     private(set) var total = 0
     private(set) var workspaces: [Workspace] = []
+    struct Card {
+        let id: String
+        let title: String
+        let column: String
+        let role: String
+    }
+
+    private(set) var cards: [Card] = []
+    private(set) var boardID: String?
+    private(set) var boardName = ""
     private(set) var status = "подключение…"
     var onChange: (() -> Void)?
 
@@ -50,6 +60,35 @@ final class DeskModel {
         workspaces = parsed.sorted { $0.name < $1.name }
         status = "поток обновлений"
         DispatchQueue.main.async { [weak self] in self?.onChange?() }
+    }
+
+    /// Разобрать ответ `/v1/boards/{id}`: карточки и лимит.
+    func applyBoard(_ json: String) {
+        guard
+            let data = json.data(using: .utf8),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return }
+        boardName = (root["board"] as? [String: Any])?["name"] as? String ?? ""
+        let list = (root["cards"] as? [[String: Any]]) ?? []
+        cards = list.map { item in
+            Card(
+                id: (item["id"] as? String) ?? "",
+                title: (item["title"] as? String) ?? "?",
+                column: (item["column"] as? String) ?? "backlog",
+                role: (item["role"] as? String) ?? ""
+            )
+        }
+        DispatchQueue.main.async { [weak self] in self?.onChange?() }
+    }
+
+    func applyBoards(_ json: String) {
+        guard
+            let data = json.data(using: .utf8),
+            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let boards = root["boards"] as? [[String: Any]],
+            let first = boards.first
+        else { return }
+        boardID = first["id"] as? String
     }
 
     func fail(_ text: String) {
@@ -80,6 +119,11 @@ final class DeskListener: OverviewListener {
 final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private var window: NSWindow!
     private var table: NSTableView!
+    private var cardsTable: NSTableView!
+    private var boardTitle: NSTextField!
+    private var actionStatus: NSTextField!
+    private var cardRows: [DeskModel.Card] = []
+    private var client: DshClient?
     private var header: NSTextField!
     private var model = DeskModel()
     private var rows: [(String, DeskModel.Session?)] = []
@@ -104,6 +148,7 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
 
         let content = NSView(frame: frame)
         content.autoresizingMask = [.width, .height]
+        content.autoresizingMask = [.width, .height]
 
         header = NSTextField(labelWithString: "подключение…")
         header.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
@@ -111,7 +156,8 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         header.autoresizingMask = [.width, .minYMargin]
         content.addSubview(header)
 
-        let scroll = NSScrollView(frame: NSRect(x: 12, y: 12, width: frame.width - 24, height: frame.height - 60))
+        let leftWidth = (frame.width - 36) * 0.45
+        let scroll = NSScrollView(frame: NSRect(x: 12, y: 52, width: leftWidth, height: frame.height - 100))
         scroll.autoresizingMask = [.width, .height]
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
@@ -126,6 +172,50 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         scroll.documentView = table
         content.addSubview(scroll)
 
+        // Правая колонка: доска выбранного проекта.
+        boardTitle = NSTextField(labelWithString: "доска")
+        boardTitle.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        boardTitle.frame = NSRect(x: leftWidth + 22, y: frame.height - 40, width: frame.width - leftWidth - 34, height: 18)
+        boardTitle.autoresizingMask = [.width, .minYMargin]
+        content.addSubview(boardTitle)
+
+        let cardsScroll = NSScrollView(
+            frame: NSRect(x: leftWidth + 20, y: 52, width: frame.width - leftWidth - 32, height: frame.height - 100)
+        )
+        cardsScroll.autoresizingMask = [.width, .height]
+        cardsScroll.hasVerticalScroller = true
+        cardsScroll.borderType = .bezelBorder
+        cardsTable = NSTableView(frame: cardsScroll.bounds)
+        cardsTable.headerView = nil
+        cardsTable.rowHeight = 30
+        cardsTable.dataSource = self
+        cardsTable.delegate = self
+        cardsTable.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("cards")))
+        cardsScroll.documentView = cardsTable
+        content.addSubview(cardsScroll)
+
+        // Нижняя панель действий: они работают через то же ядро dsh-ffi.
+        let bar = NSStackView(frame: NSRect(x: 12, y: 12, width: frame.width - 24, height: 28))
+        bar.orientation = .horizontal
+        bar.spacing = 8
+        bar.autoresizingMask = [.width, .maxYMargin]
+        for (title, selector) in [
+            ("Взять работу", #selector(claimWork)),
+            ("Дальше", #selector(moveNext)),
+            ("Влить", #selector(moveMerged)),
+            ("Назад", #selector(moveBack)),
+        ] {
+            let button = NSButton(title: title, target: self, action: selector)
+            button.bezelStyle = .rounded
+            button.font = NSFont.systemFont(ofSize: 11)
+            bar.addArrangedSubview(button)
+        }
+        actionStatus = NSTextField(labelWithString: "")
+        actionStatus.font = NSFont.systemFont(ofSize: 10.5)
+        actionStatus.textColor = .secondaryLabelColor
+        bar.addArrangedSubview(actionStatus)
+        content.addSubview(bar)
+
         window.contentView = content
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -137,10 +227,82 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
     private func connect() {
         do {
             let client = try DshClient(baseUrl: baseURL, token: token)
+            self.client = client
             _ = client.watchOverview(listener: DeskListener(model: model))
             model.fail("подключено к \(baseURL)")
+            loadBoard()
         } catch {
             model.fail("ошибка клиента: \(error)")
+        }
+    }
+
+    /// Доска и карточки: нужны для действий, не только для наблюдения.
+    private func loadBoard() {
+        guard let client else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let boards = try await client.boards()
+                self.model.applyBoards(boards)
+                if let boardID = self.model.boardID {
+                    let board = try await client.board(boardId: boardID)
+                    self.model.applyBoard(board)
+                }
+            } catch {
+                self.model.fail("доска недоступна: \(error)")
+            }
+        }
+    }
+
+    private func selectedCard() -> DeskModel.Card? {
+        let row = cardsTable.selectedRow
+        return row >= 0 && row < cardRows.count ? cardRows[row] : nil
+    }
+
+    private func perform(_ title: String, _ body: @escaping (DshClient) async throws -> String) {
+        guard let client else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await body(client)
+                self.actionStatus.stringValue = "\(title): \(result.prefix(120))"
+                self.loadBoard()
+            } catch {
+                self.actionStatus.stringValue = "\(title) — ошибка: \(error)"
+            }
+        }
+    }
+
+    @objc private func claimWork() {
+        guard let boardID = model.boardID else { return }
+        perform("взял работу") { client in
+            try await client.claim(boardId: boardID, role: "worker", owner: "desk")
+        }
+    }
+
+    @objc private func moveNext() {
+        let next = ["backlog": "ready", "ready": "in-progress", "in-progress": "in-review",
+                    "in-review": "testing", "testing": "ready-to-merge"]
+        guard let card = selectedCard(), let to = next[card.column] else {
+            actionStatus.stringValue = "выбери карточку в колонке, откуда есть ход дальше"
+            return
+        }
+        perform("переместил в \(to)") { client in
+            try await client.moveCard(cardId: card.id, to: to, actor: "desk")
+        }
+    }
+
+    @objc private func moveMerged() {
+        guard let card = selectedCard() else { return }
+        perform("влил") { client in
+            try await client.moveCard(cardId: card.id, to: "merged", actor: "desk")
+        }
+    }
+
+    @objc private func moveBack() {
+        guard let card = selectedCard() else { return }
+        perform("вернул в очередь") { client in
+            try await client.moveCard(cardId: card.id, to: "ready", actor: "desk")
         }
     }
 
@@ -158,13 +320,27 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
             .joined(separator: " · ")
         header.stringValue = "сессий \(model.total) · \(counts)   —   \(model.status)"
         table.reloadData()
+
+        cardRows = model.cards
+        boardTitle.stringValue = model.boardName.isEmpty ? "доска" : "доска: \(model.boardName)"
+        cardsTable.reloadData()
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        rows.count
+        tableView === cardsTable ? cardRows.count : rows.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        if tableView === cardsTable {
+            let card = cardRows[row]
+            let columnLabels = ["backlog": "бэклог", "ready": "очередь", "in-progress": "в работе",
+                                "in-review": "ревью", "testing": "тесты",
+                                "ready-to-merge": "к слиянию", "merged": "влито", "blocked": "блок"]
+            let label = NSTextField(labelWithString: "[\(columnLabels[card.column] ?? card.column)] \(card.title)")
+            label.font = NSFont.systemFont(ofSize: 11.5)
+            label.textColor = card.column == "merged" ? .secondaryLabelColor : .labelColor
+            return label
+        }
         let (text, session) = rows[row]
         let label = NSTextField(labelWithString: text)
         label.font = session == nil
@@ -231,6 +407,61 @@ if CommandLine.arguments.contains("--self-check") {
     DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
         FileHandle.standardError.write(Data("кадр не пришёл за 10 с\n".utf8))
         exit(3)
+    }
+    RunLoop.main.run()
+    exit(0)
+}
+
+// Проверка действий без окна: взять работу и переместить карточку через то же ядро.
+if CommandLine.arguments.contains("--action-check") {
+    Task {
+        do {
+            let client = try DshClient(baseUrl: base, token: token)
+            let boards = try await client.boards()
+            guard
+                let data = boards.data(using: .utf8),
+                let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let first = (root["boards"] as? [[String: Any]])?.first,
+                let boardID = first["id"] as? String
+            else {
+                print("досок нет")
+                exit(4)
+            }
+            let taken = try await client.claim(boardId: boardID, role: "worker", owner: "desk-check")
+            let options: JSONSerialization.ReadingOptions = [.fragmentsAllowed]
+            guard
+                let takenData = taken.data(using: .utf8),
+                let root = try JSONSerialization.jsonObject(with: takenData, options: options)
+                    as? [String: Any],
+                let card = root["card"] as? [String: Any],
+                let cardID = card["id"] as? String
+            else {
+                print("свободной работы нет: \(taken.prefix(80))")
+                exit(4)
+            }
+            print("взял карточку: \(card["title"] ?? "?") [\(card["column"] ?? "?")]")
+            let moved = try await client.moveCard(cardId: cardID, to: "in-review", actor: "desk-check")
+            guard
+                let movedData = moved.data(using: .utf8),
+                let movedRoot = try JSONSerialization.jsonObject(with: movedData) as? [String: Any]
+            else {
+                print("ответ перемещения не разобран")
+                exit(5)
+            }
+            let updated = (movedRoot["card"] as? [String: Any]) ?? movedRoot
+            print("переместил: колонка теперь \(updated["column"] ?? "?")")
+            let board = try await client.board(boardId: boardID)
+            if let boardData = board.data(using: .utf8),
+               let listing = try JSONSerialization.jsonObject(with: boardData) as? [String: Any],
+               let cards = listing["cards"] as? [[String: Any]] {
+                let summary = cards.map { "\($0["column"] ?? "?"):\($0["title"] ?? "?")" }
+                print("доска: " + summary.joined(separator: " | "))
+            }
+            exit(0)
+        } catch {
+            FileHandle.standardError.write(Data("ошибка: \(error)\n".utf8))
+            exit(1)
+        }
     }
     RunLoop.main.run()
     exit(0)
