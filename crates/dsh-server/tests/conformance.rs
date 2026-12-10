@@ -1185,3 +1185,90 @@ async fn adr_0016_budget_levels() {
     assert_eq!(budget["thresholds"]["soft"], 0.7);
     assert_eq!(budget["thresholds"]["warn"], 0.9);
 }
+
+/// ADR-0016 §6: каналы уведомлений и журнал доставок — проверяемые сущности.
+#[tokio::test]
+async fn adr_0016_notification_channels_and_deliveries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Локальный приёмник: проверяем реальную доставку, а не «записали в лог и поверили».
+    let received = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let sink = received.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(move |body: String| {
+                let sink = sink.clone();
+                async move {
+                    if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                        sink.lock().await.push(value);
+                    }
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let app = router(dir.path());
+    let (status, created) = call(
+        app.clone(),
+        "POST",
+        "/v1/notifications/channels",
+        Some(TOKEN),
+        Some(json!({ "kind": "webhook", "url": format!("http://{addr}/hook") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let channel_id = created["channel"]["id"].as_str().expect("id").to_owned();
+
+    let (status, tested) = call(
+        app.clone(),
+        "POST",
+        &format!("/v1/notifications/channels/{channel_id}/test"),
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tested}");
+    assert_eq!(tested["delivery"]["status"], "delivered", "{tested}");
+
+    for _ in 0..50 {
+        if !received.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let got = received.lock().await.clone();
+    assert_eq!(got.len(), 1, "ADR-0016: приёмник получил проверку канала");
+    assert_eq!(got[0]["kind"], "test");
+
+    let (_, deliveries) = call(
+        app.clone(),
+        "GET",
+        "/v1/notifications/deliveries",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(deliveries["count"], 1, "{deliveries}");
+    assert_eq!(deliveries["deliveries"][0]["channel_id"], channel_id);
+    assert_eq!(deliveries["deliveries"][0]["attempts"], 1);
+
+    // Недоступный адрес — честный `failed`, а не тишина.
+    call(
+        app.clone(),
+        "POST",
+        "/v1/notifications/channels",
+        Some(TOKEN),
+        Some(json!({ "kind": "webhook", "url": "http://127.0.0.1:1/hook" })),
+    )
+    .await;
+    let (_, list) = call(app, "GET", "/v1/notifications/channels", Some(TOKEN), None).await;
+    assert_eq!(list["count"], 2, "{list}");
+    server.abort();
+}

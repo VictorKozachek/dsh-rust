@@ -470,6 +470,8 @@ pub struct AppState {
     pub goals: Arc<GoalStore>,
     /// Команды: лид, участники, заявки.
     pub teams: Arc<TeamStore>,
+    /// Каналы уведомлений и журнал доставок (ADR-0016).
+    pub notify: Arc<crate::notify::NotifyHub>,
     /// Бюджет токенов: останавливает автопилот, когда деньги кончились.
     pub budget: Arc<Budget>,
     /// Автопилот: цикл выдачи и сбора по таймеру.
@@ -521,6 +523,7 @@ impl AppState {
                     TeamStore::open_in_memory().expect("команды в ОЗУ должны открываться")
                 }),
             ),
+            notify: Arc::new(crate::notify::hub_with_env()),
             budget: Arc::new(Budget::new()),
             autopilot: Arc::new(Autopilot::new()),
             sync_roots: Self::default_sync_roots(),

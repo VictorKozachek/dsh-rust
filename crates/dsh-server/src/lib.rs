@@ -28,6 +28,7 @@ pub mod auth;
 pub mod board_ui;
 pub mod kanban_sync;
 pub mod live_ui;
+pub mod notify;
 pub mod overview;
 pub mod pipeline;
 pub mod routes;
@@ -114,6 +115,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/boards/{id}/import", post(routes::import_cards))
         .route("/v1/boards/{id}/advance", post(routes::advance_board))
         .route("/v1/boards/{id}/collect", post(routes::collect_board))
+        .route(
+            "/v1/notifications/channels",
+            get(routes::list_notify_channels).post(routes::create_notify_channel),
+        )
+        .route(
+            "/v1/notifications/channels/{id}/test",
+            post(routes::test_notify_channel),
+        )
+        .route(
+            "/v1/notifications/deliveries",
+            get(routes::list_notify_deliveries),
+        )
         .route(
             "/v1/budget",
             get(routes::budget_status).post(routes::set_budget),
@@ -258,29 +271,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Лимит тела запроса: защита от случайных мегабайт в контексте (ADR-0002 §2).
         .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
         .with_state(state)
-}
-
-/// Отправить инцидент во внешний webhook (если настроен `DSH_SRE_WEBHOOK`).
-async fn notify_webhook(incident: &dsh_sre::Incident) {
-    let Ok(url) = std::env::var("DSH_SRE_WEBHOOK") else {
-        return;
-    };
-    if url.trim().is_empty() {
-        return;
-    }
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build()
-    {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("dsh-server: не удалось собрать webhook-клиент: {error}");
-            return;
-        }
-    };
-    if let Err(error) = client.post(&url).json(incident).send().await {
-        eprintln!("dsh-server: webhook инцидента не доставлен: {error}");
-    }
 }
 
 /// Собрать реестр инструментов: файлы воркспейса + память, плюс выданные capability-корни.
@@ -451,7 +441,8 @@ pub async fn serve_with(config: Config, token: String, addr: SocketAddr) -> anyh
                         "dsh-server: инцидент {} [{:?}] {}",
                         incident.rule, incident.severity, incident.detail
                     );
-                    notify_webhook(&incident).await;
+                    let payload = serde_json::to_value(&incident).unwrap_or_default();
+                    sre_state.notify.dispatch(&incident.id, &payload).await;
                 }
             }
         });
