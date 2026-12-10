@@ -365,12 +365,28 @@ final class DeskWindow: NSObject, NSApplicationDelegate, NSTableViewDataSource, 
         }
     }
 
+    /// Состояние активности по-русски: технические имена — не для глаз.
+    static func activityLabel(_ activity: String) -> String {
+        switch activity {
+        case "thinking": return "думает"
+        case "running": return "инструменты"
+        case "editing": return "правит"
+        case "asking": return "спрашивает"
+        case "done": return "готово"
+        case "waiting": return "ждёт"
+        default: return "простой"
+        }
+    }
+
     private func refresh() {
         var rows: [(String, DeskModel.Session?, String)] = []
         for workspace in model.workspaces {
             rows.append((workspace.name, nil, ""))
             for session in workspace.sessions {
-                rows.append(("   \(session.name)  ·  \(session.role)", session, session.id))
+                let role = session.role.isEmpty ? "" : " · \(session.role)"
+                rows.append(
+                    ("   \(session.name)\(role)  ·  \(DeskWindow.activityLabel(session.activity))", session, session.id)
+                )
             }
         }
         self.rows = rows
@@ -745,7 +761,9 @@ if CommandLine.arguments.contains("--self-check") {
     model.onChange = {
         var lines = ["кадр обзора: сессий \(model.total)"]
         for workspace in model.workspaces where !workspace.sessions.isEmpty {
-            let chips = workspace.sessions.map { "\($0.name)[\($0.activity)]" }
+            let chips = workspace.sessions.map {
+                "\($0.name)[\(DeskWindow.activityLabel($0.activity))]"
+            }
             lines.append("  \(workspace.name): " + chips.joined(separator: " "))
         }
         print(lines.joined(separator: "\n"))
