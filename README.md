@@ -72,7 +72,7 @@ bin/dsh-board.sh copy-token       # он же в буфер обмена
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace          # 364 теста, включая конформанс против ADR
+cargo test --workspace          # 372 теста, включая конформанс против ADR
 ```
 
 Конформанс-сюита (`crates/dsh-server/tests/conformance.rs`) проверяет **утверждения контрактов** из ADR,
@@ -80,7 +80,9 @@ cargo test --workspace          # 364 теста, включая конформ�
 
 ## Документы
 
+- [**Концепция**](docs/concept.md) — что это, все сущности и фичи, процесс работы, клиенты, планы
 - [Архитектура](docs/architecture.md) · [Дорожная карта](docs/roadmap.md) · [Состояние](docs/state.md)
+- [Идеи на будущее](docs/new-features.md) — заметки владельца (разобраны в концепции, §12)
 - ADR-0001…0019 в [docs/adr/](docs/adr/) — от контракта ядра до команд, целей и встреч
 - [AGENTS.md](AGENTS.md) — протокол работы агентов, роли, definition of done
 - [Клиенты на uniffi](docs/clients-uniffi.md)
@@ -88,6 +90,5 @@ cargo test --workspace          # 364 теста, включая конформ�
 ## Чего пока нет
 
 - Встречи с голосом и экраном (LiveKit) — не начаты.
-- Мобильное приложение на **Kotlin/Android** — есть биндинги, нет UI (iOS-клиент есть).
-- Файлы сессии в веб-клиенте.
+- Мобильное приложение на **Kotlin/Android** — есть биндинги и JVM-клиент, нет Android-приложения (iOS-клиент есть).
 - Проверка на живой модели: всё протестировано на mock-провайдере; нужен `base_url` + ключ.
