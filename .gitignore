@@ -28,3 +28,6 @@ clients/ios-live/FFI/
 
 # сборка Kotlin-клиента
 clients/kotlin-live/.build/
+
+# настройки редактора
+.vscode/
