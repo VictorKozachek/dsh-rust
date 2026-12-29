@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import './new-studio.css'
 import { RichChat } from './RichChat'
 import { TestTreeView, countTestResults } from './TestTreeView'
@@ -339,6 +339,21 @@ const GIT_DATA = GIT_STATUS as unknown as { branch: string; ahead: number; behin
 const ISSUES_DATA = TRACKER_ISSUES as unknown as { key: string; title: string; status: string; assignee: string; priority: string }[]
 const DB_DATA = DB_CONNECTIONS as unknown as { name: string; access: string; status: string }[]
 const PLUGIN_DATA = PLUGINS as unknown as { name: string; status: string }[]
+const EMPTY_KANBAN: KanbanColumn[] = COLUMNS_DATA.map((column) => ({ ...column, cards: [] }))
+
+function workspaceSetter<T>(
+  setMap: Dispatch<SetStateAction<Record<string, T[]>>>,
+  workspace: string,
+): Dispatch<SetStateAction<T[]>> {
+  return (value) => {
+    setMap((previous) => {
+      const current = previous[workspace] ?? []
+      const next = typeof value === 'function' ? (value as (previous: T[]) => T[])(current) : value
+      return { ...previous, [workspace]: next }
+    })
+  }
+}
+
 const TEST_DATA = TEST_TREE as unknown as TestNode[]
 
 const CHECKLIST = [
@@ -526,11 +541,21 @@ export default function NewStudioPage() {
     { id: `file:${initialFile}`, kind: 'editor', title: 'handler.go', file: initialFile },
   ])
   const [activeTabId, setActiveTabId] = useState(`file:${initialFile}`)
-  const [goals, setGoals] = useState<Goal[]>(() => [...GOALS_DATA])
-  const [rules, setRules] = useState<KnowledgeItem[]>(() => knowledgeFromPaths(RULE_PATHS))
-  const [skills, setSkills] = useState<KnowledgeItem[]>(() => knowledgeFromPaths(SKILL_PATHS))
-  const [kanban, setKanban] = useState<KanbanColumn[]>(() => COLUMNS_DATA.map((column) => ({ ...column, cards: [...column.cards] })))
-  const [services, setServices] = useState<Service[]>(() => SERVICES_DATA.map((service) => ({ ...service })))
+  const [goalsByWorkspace, setGoalsByWorkspace] = useState<Record<string, Goal[]>>(() => ({
+    'Backend / Service1': GOALS_DATA.map((goal) => ({ ...goal })),
+  }))
+  const [rulesByWorkspace, setRulesByWorkspace] = useState<Record<string, KnowledgeItem[]>>(() => ({
+    'Backend / Service1': knowledgeFromPaths(RULE_PATHS),
+  }))
+  const [skillsByWorkspace, setSkillsByWorkspace] = useState<Record<string, KnowledgeItem[]>>(() => ({
+    'Backend / Service1': knowledgeFromPaths(SKILL_PATHS),
+  }))
+  const [kanbanByWorkspace, setKanbanByWorkspace] = useState<Record<string, KanbanColumn[]>>(() => ({
+    'Backend / Service1': COLUMNS_DATA.map((column) => ({ ...column, cards: [...column.cards] })),
+  }))
+  const [servicesByWorkspace, setServicesByWorkspace] = useState<Record<string, Service[]>>(() => ({
+    'Backend / Service1': SERVICES_DATA.map((service) => ({ ...service })),
+  }))
   const [modal, setModal] = useState<ModalKind | null>(null)
   const [form, setForm] = useState({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель' })
   const [knowledgeTab, setKnowledgeTab] = useState<'rules' | 'skills'>('rules')
@@ -541,6 +566,19 @@ export default function NewStudioPage() {
   const projectOptions = projects.map((item) => item.name)
   const workspaceOptions = projects.find((item) => item.name === project)?.workspaces ?? []
   const teamMembers = teamsByWorkspace[workspace] ?? []
+  const focusSessionId = teamMembers.find((member) => member.session === 'executor')?.session ?? teamMembers[0]?.session ?? ''
+  const goals = goalsByWorkspace[workspace] ?? []
+  const rules = rulesByWorkspace[workspace] ?? []
+  const skills = skillsByWorkspace[workspace] ?? []
+  const kanban = kanbanByWorkspace[workspace] ?? EMPTY_KANBAN
+  const services = servicesByWorkspace[workspace] ?? []
+  const primaryGoal = goals.find((goal) => goal.status === 'active') ?? goals[0]
+  const hasFocusTask = workspace === 'Backend / Service1'
+  const setGoals = workspaceSetter(setGoalsByWorkspace, workspace)
+  const setRules = workspaceSetter(setRulesByWorkspace, workspace)
+  const setSkills = workspaceSetter(setSkillsByWorkspace, workspace)
+  const setKanban = workspaceSetter(setKanbanByWorkspace, workspace)
+  const setServices = workspaceSetter(setServicesByWorkspace, workspace)
   const projectTree = buildProjectTree(project, workspaceOptions)
   const activeWorkspaceId = WORKSPACE_NODE_IDS[workspace] ?? `ws-${workspaceOptions.indexOf(workspace)}-${slug(workspace)}`
   const messages = messagesBySession[activeSessionId] ?? []
@@ -594,7 +632,7 @@ export default function NewStudioPage() {
       openFile(selectedFile)
       return
     }
-    if (kind === 'focus') setActiveSessionId('executor')
+    if (kind === 'focus') setActiveSessionId(focusSessionId)
     openTab({
       id: kind === 'focus' ? 'focus' : `screen:${kind}`,
       kind,
@@ -608,7 +646,7 @@ export default function NewStudioPage() {
     setActiveTabId(tabId)
     if (tab?.file) setSelectedFile(tab.file)
     if (tab?.sessionId) setActiveSessionId(tab.sessionId)
-    if (tab?.kind === 'focus') setActiveSessionId('executor')
+    if (tab?.kind === 'focus') setActiveSessionId(focusSessionId)
     if (tab?.kind === 'editor') setActiveNav('editor')
     else if (tab && tab.kind !== 'chat') setActiveNav(tab.kind)
   }
@@ -647,10 +685,35 @@ export default function NewStudioPage() {
 
   const createTeam = () => {
     if (teamMembers.length > 0) return
+    const sessionId = workspace === 'Backend / Service1' ? 'orchestrator' : `orchestrator-${slug(workspace)}`
     setTeamsByWorkspace((previous) => ({
       ...previous,
-      [workspace]: [{ role: 'Оркестратор', session: 'orchestrator', status: 'idle' }],
+      [workspace]: [{ role: 'Оркестратор', session: sessionId, status: 'idle' }],
     }))
+    if (workspace !== 'Backend / Service1') {
+      setExtraSessions((previous) => ({ ...previous, [sessionId]: { name: 'Оркестратор', role: 'orchestrator', status: 'idle' } }))
+      setThreads((previous) => ({ ...previous, [sessionId]: [] }))
+    }
+    setActiveSessionId(sessionId)
+  }
+
+  const switchWorkspace = (next: string) => {
+    const nextTeam = teamsByWorkspace[next] ?? []
+    const nextTabs = tabs.filter((tab) => tab.kind !== 'editor' && tab.kind !== 'chat')
+    const fallbackTabs = nextTabs.length > 0 ? nextTabs : [{ id: 'focus', kind: 'focus' as const, title: 'Фокус' }]
+    setWorkspace(next)
+    setSelectedFile('')
+    setRightTab('team')
+    setTabs(fallbackTabs)
+    if (!nextTeam.some((member) => member.session === activeSessionId)) {
+      setActiveSessionId(nextTeam.find((member) => member.session === 'executor')?.session ?? nextTeam[0]?.session ?? '')
+    }
+    if (!fallbackTabs.some((tab) => tab.id === activeTabId)) {
+      const fallback = fallbackTabs.find((tab) => tab.kind === 'focus') ?? fallbackTabs[fallbackTabs.length - 1]
+      setActiveTabId(fallback.id)
+      if (fallback.kind === 'focus') setActiveSessionId(nextTeam[0]?.session ?? '')
+      else if (fallback.sessionId) setActiveSessionId(fallback.sessionId)
+    }
   }
 
   const runTerminalCommand = () => {
@@ -681,13 +744,12 @@ export default function NewStudioPage() {
       const next: ProjectEntry = { name: title, workspaces: workspaces.length > 0 ? workspaces : ['Main'] }
       setProjects((previous) => [...previous, next])
       setProject(next.name)
-      setWorkspace(next.workspaces[0])
-      setRightTab('team')
+      switchWorkspace(next.workspaces[0])
       closeModal()
     } else if (modal === 'workspace' && title) {
       const name = title.split('/').map((part) => part.trim()).filter(Boolean).join(' / ') || title
       setProjects((previous) => previous.map((item) => item.name === project && !item.workspaces.includes(name) ? { ...item, workspaces: [...item.workspaces, name] } : item))
-      setWorkspace(name)
+      switchWorkspace(name)
       closeModal()
     } else if (modal === 'bot' && title) {
       const role = form.role || 'Исполнитель'
@@ -995,7 +1057,7 @@ export default function NewStudioPage() {
         <div>
           <div className="v3-kicker">Команда</div>
           <h1 className="v3-title">Задачи</h1>
-          <div className="v3-subtitle">{kanban.reduce((sum, column) => sum + column.cards.length, 0)} карточек на доске</div>
+          <div className="v3-subtitle">{kanban.reduce((sum, column) => sum + column.cards.length, 0)} карточек на доске · {workspace}</div>
         </div>
         <div className="v3-head-meta">
           <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('task')}>＋ Новая задача</button>
@@ -1027,7 +1089,7 @@ export default function NewStudioPage() {
         <div>
           <div className="v3-kicker">Команда</div>
           <h1 className="v3-title">Команда и цели</h1>
-          <div className="v3-subtitle">Цели, роли и загрузка агентов</div>
+          <div className="v3-subtitle">Цели, роли и загрузка агентов · {workspace}</div>
         </div>
         <div className="v3-head-meta">
           <button type="button" className="v3-btn" onClick={() => openCreate('goal')}>＋ Новая цель</button>
@@ -1040,6 +1102,12 @@ export default function NewStudioPage() {
         <section className="v3-card v3-list-card">
           <div className="v3-card-head"><span>Цели</span><span className="v3-card-meta">{goals.length}</span></div>
           <div className="v3-list-body">
+            {goals.length === 0 && (
+              <div className="v3-team-empty">
+                <div>В этом воркспейсе целей пока нет.</div>
+                <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('goal')}>＋ Новая цель</button>
+              </div>
+            )}
             {goals.map((goal) => (
               <div className="v3-goal-row" key={goal.id}>
                 <div className="v3-goal-row-head"><span>{goal.name}</span><span>{goal.progress}%</span></div>
@@ -1082,7 +1150,7 @@ export default function NewStudioPage() {
           <div>
             <div className="v3-kicker">Знания команды</div>
             <h1 className="v3-title">Правила и скиллы</h1>
-            <div className="v3-subtitle">Файлы-источники: правила и навыки, которые используют агенты</div>
+            <div className="v3-subtitle">Файлы-источники: правила и навыки, которые используют агенты · {workspace}</div>
           </div>
           <div className="v3-head-meta">
             <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate(knowledgeTab === 'rules' ? 'rule' : 'skill')}>
@@ -1326,8 +1394,7 @@ export default function NewStudioPage() {
               onChange={(event) => {
                 const nextProject = event.target.value
                 setProject(nextProject)
-                setWorkspace(projects.find((item) => item.name === nextProject)?.workspaces[0] ?? '')
-                setRightTab('team')
+                switchWorkspace(projects.find((item) => item.name === nextProject)?.workspaces[0] ?? '')
               }}
             >
               {projectOptions.map((option) => <option key={option}>{option}</option>)}
@@ -1337,10 +1404,11 @@ export default function NewStudioPage() {
               className="v3-select v3-select-workspace"
               aria-label="Воркспейс"
               value={workspace}
-              onChange={(event) => setWorkspace(event.target.value)}
+              onChange={(event) => switchWorkspace(event.target.value)}
             >
               {workspaceOptions.map((option) => <option key={option}>{option}</option>)}
             </select>
+            <button type="button" className="v3-workspace-add" title="Добавить воркспейс" aria-label="Добавить воркспейс" onClick={() => openCreate('workspace')}>＋</button>
           </div>
           <label className="v3-search">
             <Icon name="search" size={16} />
@@ -1355,7 +1423,7 @@ export default function NewStudioPage() {
           <div className="v3-top-right">
             <div className="v3-top-goal">
               <span>Цель</span>
-              <strong>60%</strong>
+              <strong>{primaryGoal ? `${primaryGoal.progress}%` : '—'}</strong>
             </div>
             <button type="button" className="v3-top-action" onClick={() => openCreate('task')}>＋ Задача</button>
             <div className="v3-avatar v3-avatar-user">В</div>
@@ -1380,7 +1448,7 @@ export default function NewStudioPage() {
 
           <aside className="v3-projects">
             <div className="v3-kicker">Проект</div>
-            <div className="v3-project-title">ОЗОН</div>
+            <div className="v3-project-title">{project}</div>
             <div className="v3-panel-sub">Рабочее пространство</div>
             <div className="v3-project-actions">
               <button type="button" onClick={() => openCreate('workspace')}>＋ Воркспейс</button>
@@ -1416,28 +1484,41 @@ export default function NewStudioPage() {
             <div className="v3-main-head">
               <div>
                 <div className="v3-kicker">Фокус задачи</div>
-                <h1 className="v3-title">ORD-123 · Реализовать endpoint POST /orders</h1>
+                <h1 className="v3-title">{hasFocusTask ? 'ORD-123 · Реализовать endpoint POST /orders' : 'Нет активной задачи'}</h1>
                 <div className="v3-subtitle">
-                  Одна задача, один агент, одно решение. Критерии: {done} из {CHECKLIST.length}.
+                  {hasFocusTask
+                    ? `Одна задача, один агент, одно решение. Критерии: ${done} из ${CHECKLIST.length}.`
+                    : `Воркспейс ${workspace} · задач в работе нет`}
                 </div>
               </div>
-              <div className="v3-head-meta">
-                <span className="v3-pill v3-pill-active">В работе</span>
-                <span className="v3-pill">task/ORD-123</span>
-              </div>
+              {hasFocusTask && (
+                <div className="v3-head-meta">
+                  <span className="v3-pill v3-pill-active">В работе</span>
+                  <span className="v3-pill">task/ORD-123</span>
+                </div>
+              )}
             </div>
 
-            <RichChat
-              sessionName={activeSession?.name ?? 'Агент'}
-              sessionRole={activeSession?.role ?? 'agent'}
-              messages={threads[activeSessionId] ?? []}
-              busy={Boolean(busySessions[activeSessionId])}
-              compact
-              onSend={(value, attachments) => sendRich(activeSessionId, value, attachments)}
-              onStop={() => stopRich(activeSessionId)}
-            />
+            {activeSession ? (
+              <RichChat
+                sessionName={activeSession.name}
+                sessionRole={activeSession.role}
+                messages={threads[activeSessionId] ?? []}
+                busy={Boolean(busySessions[activeSessionId])}
+                compact
+                onSend={(value, attachments) => sendRich(activeSessionId, value, attachments)}
+                onStop={() => stopRich(activeSessionId)}
+              />
+            ) : (
+              <section className="v3-card">
+                <div className="v3-team-empty">
+                  <div>В этом воркспейсе пока нет активной сессии.</div>
+                  <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>Создать команду</button>
+                </div>
+              </section>
+            )}
 
-            <section className="v3-card v3-diff-card">
+            {hasFocusTask && <section className="v3-card v3-diff-card">
               <div className="v3-card-head">
                 <span>Изменения в коде</span>
                 <span className="v3-card-meta">handler.go</span>
@@ -1450,16 +1531,16 @@ export default function NewStudioPage() {
                   </div>
                 ))}
               </div>
-            </section>
+            </section>}
 
-            <div className="v3-checks">
+            {hasFocusTask && <div className="v3-checks">
               {CHECKLIST.map((item) => (
                 <div key={item.text} className={`v3-check ${item.done ? 'done' : ''}`}>
                   <span>{item.done ? '✓' : '○'}</span>
                   {item.text}
                 </div>
               ))}
-            </div>
+            </div>}
               </>
             ) : activeKind === 'editor' ? renderEditor() : activeKind === 'chat' ? renderChat() : activeKind === 'kanban' ? renderKanban() : activeKind === 'team' ? renderTeam() : activeKind === 'rules' ? renderKnowledge() : activeKind === 'design' ? renderDesign() : activeKind === 'tools' ? renderTools() : activeKind === 'tests' ? renderTests() : activeKind === 'activity' ? renderActivity() : renderSettings()}
           </main>
@@ -1489,11 +1570,11 @@ export default function NewStudioPage() {
             {rightTab === 'team' && (
               <>
                 <div className="v3-goal-card">
-                  <GoalRing value={60} />
+                  <GoalRing value={primaryGoal?.progress ?? 0} />
                   <div>
-                    <div className="v3-kicker">Цель</div>
-                    <div className="v3-goal-name">Order API</div>
-                    <div className="v3-panel-sub">60% · 3 активных задачи</div>
+                    <div className="v3-kicker">{primaryGoal ? 'Цель' : 'Цель не задана'}</div>
+                    <div className="v3-goal-name">{primaryGoal?.name ?? 'Нет активной цели'}</div>
+                    <div className="v3-panel-sub">{primaryGoal ? `${primaryGoal.progress}% · ${teamMembers.length} агентов` : 'Создайте цель в «Команде»'}</div>
                   </div>
                 </div>
 
@@ -1527,6 +1608,7 @@ export default function NewStudioPage() {
                   </div>
                 )}
 
+                {workspace === 'Backend / Service1' ? (
                 <div className="v3-approval-card">
                   <div className="v3-approval-eyebrow">
                     <span className="v3-approval-bullet" />
@@ -1552,6 +1634,9 @@ export default function NewStudioPage() {
                   )}
                   <div className="v3-approval-hint">Прототип: действие не отправляется на сервер.</div>
                 </div>
+                ) : (
+                  <div className="v3-side-empty">Для этого воркспейса нет ожидающих решений.</div>
+                )}
               </>
             )}
 

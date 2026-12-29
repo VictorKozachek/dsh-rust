@@ -553,9 +553,11 @@
 .v3-test-row.running .v3-test-status { animation: v3-pulse 1s infinite; }
 
 /* project/team actions and right tabs */
-.v3-project-actions { display: flex; gap: 6px; margin-top: 18px; }
-.v3-project-actions button { flex: 1; border: 1px solid var(--v3-line); background: rgba(255, 255, 255, 0.045); color: var(--v3-dim); border-radius: 8px; padding: 6px 7px; font: inherit; font-size: 10px; font-weight: 650; cursor: pointer; }
-.v3-project-actions button:hover { color: var(--v3-text); background: rgba(255, 255, 255, 0.09); }
+.v3-project-actions { display: flex; gap: 6px; margin-top: 12px; }
+.v3-project-actions button { flex: 1; border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(255, 255, 255, 0.08); color: var(--v3-text); border-radius: 8px; padding: 7px 6px; font: inherit; font-size: 10px; font-weight: 700; cursor: pointer; }
+.v3-project-actions button:hover { background: rgba(255, 255, 255, 0.14); }
+.v3-project-actions button:first-child { background: var(--v3-blue); border-color: var(--v3-blue); color: #fff; }
+.v3-project-actions button:first-child:hover { background: #6389fa; }
 .v3-right-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1px solid var(--v3-line); }
 .v3-right-tab { border: 1px solid transparent; background: transparent; color: var(--v3-dim); border-radius: 7px; padding: 5px 8px; font: inherit; font-size: 10px; font-weight: 650; cursor: pointer; }
 .v3-right-tab:hover { color: var(--v3-text); background: rgba(255, 255, 255, 0.05); }
@@ -601,3 +603,6 @@ button.v3-side-row { cursor: pointer; }
 .v3-problem-sev { font-size: 9px; font-weight: 700; text-transform: uppercase; }
 .v3-problem-sev.error { color: var(--v3-red); }
 .v3-problem-sev.warn { color: var(--v3-amber); }
+
+.v3-workspace-add { width: 24px; height: 24px; flex-shrink: 0; display: grid; place-items: center; border-radius: 7px; border: 1px solid rgba(255,255,255,.3); background: rgba(255,255,255,.14); color: var(--v3-text); font: inherit; font-size: 14px; line-height: 1; cursor: pointer; }
+.v3-workspace-add:hover { background: rgba(255,255,255,.24); }
