@@ -2185,7 +2185,7 @@ export default function NewStudioPage() {
                     activeWorkspaceId={activeWorkspaceId}
                     onToggle={toggleNode}
                     onSelectSession={openChat}
-                    onOpenFile={openFile}
+                    onOpenFile={(path) => { setActiveNav('tree'); openFile(path) }}
                     onOpenScreen={openScreen}
                     onAction={handleTreeAction}
                     activeWorkspace={workspace}
