@@ -31,3 +31,6 @@ clients/kotlin-live/.build/
 
 # настройки редактора
 .vscode/
+
+# pnpm store (локальный кэш зависимостей)
+.pnpm-store/
