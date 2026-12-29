@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type Dispatch, type MouseEvent, type SetStateAction } from 'react'
+import { useEffect, useMemo, useRef, useState, type Dispatch, type MouseEvent, type SetStateAction } from 'react'
 import './new-studio.css'
 import { RichChat } from './RichChat'
 import { CodeEditor } from './CodeEditor'
+import { loadStore, saveStore, type StorageBackend } from './storage'
 import { TestTreeView, countTestResults } from './TestTreeView'
 import type { TestNode } from './components/TestTree'
 import { INITIAL_THREADS, type ChatAttachment, type ChatBlock, type RichMessage } from './chat-data'
@@ -44,6 +45,40 @@ type ModalKind = 'rule' | 'skill' | 'goal' | 'task' | 'palette' | 'project' | 'w
 type ProjectEntry = { name: string; workspaces: string[]; description?: string; idea?: string; directory?: string }
 type WorkspaceProposal = { id: string; name: string; folder: string; description: string; team: string[] }
 type ProjectAnalysis = { project: string; idea: string; proposals: WorkspaceProposal[] }
+type StoredState = {
+  version?: number
+  projects?: ProjectEntry[]
+  project?: string
+  workspace?: string
+  workspaceFolders?: Record<string, string>
+  teamsByWorkspace?: Record<string, TeamMember[]>
+  extraSessions?: Record<string, { name: string; role: string; status: string }>
+  goalsByWorkspace?: Record<string, Goal[]>
+  rulesByWorkspace?: Record<string, KnowledgeItem[]>
+  skillsByWorkspace?: Record<string, KnowledgeItem[]>
+  kanbanByWorkspace?: Record<string, KanbanColumn[]>
+  servicesByWorkspace?: Record<string, Service[]>
+  mcpByWorkspace?: Record<string, McpServer[]>
+  threads?: Record<string, RichMessage[]>
+  fileContents?: Record<string, string>
+  dirtyFiles?: Record<string, boolean>
+  approval?: Approval
+  theme?: 'dark' | 'light'
+  language?: 'ru' | 'en'
+  treeOpen?: boolean
+  selectedFile?: string
+  openNodes?: string[]
+  tabs?: AppTab[]
+  activeTabId?: string
+  activeNav?: ScreenKind
+  activeSessionId?: string
+  rightTab?: RightRailTab
+  bottomOpen?: boolean
+  terminalTab?: TerminalTab
+  terminalLines?: string[]
+  knowledgeTab?: 'rules' | 'skills'
+  toolTab?: 'git' | 'tracker' | 'db' | 'plugins' | 'services' | 'tests'
+}
 type RightRailTab = 'team' | 'git' | 'tracker' | 'db' | 'plugins'
 type TerminalTab = 'terminal' | 'problems' | 'output'
 type KnowledgeItem = { id: string; name: string; description: string; content: string; path?: string }
@@ -277,6 +312,7 @@ const EN: Record<string, string> = {
   'Каталог на диске': 'Catalog on disk', 'Папка на диске': 'Folder on disk', 'Транспорт': 'Transport',
   'Команда или URL': 'Command or URL',
   'В воркспейс': 'Into workspace', 'В проект': 'Into project',
+  'Хранилище': 'Storage', 'Недоступно': 'Unavailable',
 }
 
 const PROJECT_TREE: TreeNode = {
@@ -682,6 +718,8 @@ export default function NewStudioPage() {
   })
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const [addMenuPos, setAddMenuPos] = useState<{ top: number; left: number } | null>(null)
+  const [hydrated, setHydrated] = useState(false)
+  const [storageBackend, setStorageBackend] = useState<StorageBackend | 'loading'>('loading')
   const [workspaceFolders, setWorkspaceFolders] = useState<Record<string, string>>(() => ({ ...WORKSPACE_FOLDERS }))
   const [projectAnalysis, setProjectAnalysis] = useState<ProjectAnalysis | null>(null)
   const [selectedProposals, setSelectedProposals] = useState<string[]>([])
@@ -782,6 +820,49 @@ export default function NewStudioPage() {
     const element = messagesRef.current
     if (element) element.scrollTop = element.scrollHeight
   }, [activeSessionId, messages.length, activeTabId])
+
+  useEffect(() => {
+    let cancelled = false
+    void loadStore<StoredState>().then(({ data, backend }) => {
+      if (cancelled) return
+      setStorageBackend(backend)
+      if (data) {
+        if (data.projects?.length) setProjects(data.projects)
+        if (data.project) setProject(data.project)
+        if (data.workspace) setWorkspace(data.workspace)
+        if (data.workspaceFolders) setWorkspaceFolders(data.workspaceFolders)
+        if (data.teamsByWorkspace) setTeamsByWorkspace(data.teamsByWorkspace)
+        if (data.extraSessions) setExtraSessions(data.extraSessions)
+        if (data.goalsByWorkspace) setGoalsByWorkspace(data.goalsByWorkspace)
+        if (data.rulesByWorkspace) setRulesByWorkspace(data.rulesByWorkspace)
+        if (data.skillsByWorkspace) setSkillsByWorkspace(data.skillsByWorkspace)
+        if (data.kanbanByWorkspace) setKanbanByWorkspace(data.kanbanByWorkspace)
+        if (data.servicesByWorkspace) setServicesByWorkspace(data.servicesByWorkspace)
+        if (data.mcpByWorkspace) setMcpByWorkspace(data.mcpByWorkspace)
+        if (data.threads) setThreads(data.threads)
+        if (data.fileContents) setFileContents(data.fileContents)
+        if (data.dirtyFiles) setDirtyFiles(data.dirtyFiles)
+        if (data.approval) setApproval(data.approval)
+        if (data.theme) setTheme(data.theme)
+        if (data.language) setLanguage(data.language)
+        if (typeof data.treeOpen === 'boolean') setTreeOpen(data.treeOpen)
+        if (data.selectedFile !== undefined) setSelectedFile(data.selectedFile)
+        if (data.openNodes) setOpenNodes(new Set(data.openNodes))
+        if (data.tabs) setTabs(data.tabs)
+        if (data.activeTabId) setActiveTabId(data.activeTabId)
+        if (data.activeNav) setActiveNav(data.activeNav)
+        if (data.activeSessionId !== undefined) setActiveSessionId(data.activeSessionId)
+        if (data.rightTab) setRightTab(data.rightTab)
+        if (typeof data.bottomOpen === 'boolean') setBottomOpen(data.bottomOpen)
+        if (data.terminalTab) setTerminalTab(data.terminalTab)
+        if (data.terminalLines) setTerminalLines(data.terminalLines)
+        if (data.knowledgeTab) setKnowledgeTab(data.knowledgeTab)
+        if (data.toolTab) setToolTab(data.toolTab)
+      }
+      setHydrated(true)
+    })
+    return () => { cancelled = true }
+  }, [])
 
   useEffect(() => {
     try { localStorage.setItem('ds-theme', theme) } catch { /* prototype */ }
@@ -1749,6 +1830,7 @@ export default function NewStudioPage() {
               <option value="light">{tr('Светлая')}</option>
             </select>
           </label>
+          <div className="v3-setting-toggle"><span>{tr('Хранилище')}</span><span className="v3-storage-value">{storageBackend === 'file' ? 'JSON file (Tauri)' : storageBackend === 'browser' ? 'localStorage (JSON)' : storageBackend === 'loading' ? '…' : tr('Недоступно')}</span></div>
           <label>{tr('Модель по умолчанию')}<input defaultValue="local/ollama · qwen2.5-coder" /></label>
           <label>{tr('Лимит WIP')}<input defaultValue="3" /></label>
           <label>{tr('Бюджет, токенов в сутки')}<input defaultValue="100000" /></label>
@@ -1759,6 +1841,31 @@ export default function NewStudioPage() {
       </section>
     </>
   )
+
+  const snapshot = useMemo<StoredState>(() => ({
+    version: 1,
+    projects, project, workspace, workspaceFolders, teamsByWorkspace, extraSessions,
+    goalsByWorkspace, rulesByWorkspace, skillsByWorkspace, kanbanByWorkspace, servicesByWorkspace, mcpByWorkspace,
+    threads, fileContents, dirtyFiles, approval, theme, language, treeOpen, selectedFile,
+    openNodes: Array.from(openNodes), tabs, activeTabId, activeNav, activeSessionId, rightTab,
+    bottomOpen, terminalTab, terminalLines, knowledgeTab, toolTab,
+  }), [
+    projects, project, workspace, workspaceFolders, teamsByWorkspace, extraSessions,
+    goalsByWorkspace, rulesByWorkspace, skillsByWorkspace, kanbanByWorkspace, servicesByWorkspace, mcpByWorkspace,
+    threads, fileContents, dirtyFiles, approval, theme, language, treeOpen, selectedFile,
+    openNodes, tabs, activeTabId, activeNav, activeSessionId, rightTab,
+    bottomOpen, terminalTab, terminalLines, knowledgeTab, toolTab,
+  ])
+
+  useEffect(() => {
+    if (!hydrated) return
+    const timer = window.setTimeout(() => {
+      void saveStore(snapshot).then((backend) => {
+        setStorageBackend((previous) => previous === backend ? previous : backend)
+      })
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [hydrated, snapshot])
 
   return (
     <div className="v3-page" data-theme={theme}>
