@@ -1,0 +1,1381 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>IDE Prototype — с правой панелью</title>
+<style>
+  :root {
+    --bg: #1e1e2e; --bg-panel: #252536; --bg-elevated: #2d2d44;
+    --bg-activity: #1a1a28; --bg-line-hl: #2a2a3e; --border: #3a3a52;
+    --text: #cdd6f4; --text-dim: #7f849c; --accent: #89b4fa;
+    --green: #a6e3a1; --yellow: #f9e2af; --red: #f38ba8;
+    --purple: #cba6f7; --orange: #fab387;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 13px; background: var(--bg); color: var(--text);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+
+  .topbar {
+    height: 44px; background: var(--bg-panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 12px; padding: 0 12px; flex-shrink: 0;
+  }
+  .selector {
+    background: var(--bg-elevated); border: 1px solid var(--border);
+    border-radius: 4px; padding: 4px 10px; color: var(--text);
+    cursor: pointer; display: flex; align-items: center; gap: 6px; font-size: 12px;
+  }
+  .selector:hover { border-color: var(--accent); }
+  .spacer { flex: 1; }
+  .goal-progress { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+  .progress-bar { width: 100px; height: 6px; background: var(--bg-elevated); border-radius: 3px; overflow: hidden; }
+  .progress-bar .fill { width: 60%; height: 100%; background: var(--green); }
+  .status-badge {
+    display: flex; align-items: center; gap: 6px;
+    padding: 4px 10px; background: var(--bg-elevated); border-radius: 4px; font-size: 12px;
+  }
+  .status-badge .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+
+  .app-body { flex: 1; display: flex; overflow: hidden; min-height: 0; }
+
+  .activity-bar {
+    width: 44px; background: var(--bg-activity); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; align-items: center;
+    padding: 8px 0; gap: 4px; flex-shrink: 0;
+  }
+  .activity-icon {
+    width: 36px; height: 36px; display: flex; align-items: center; justify-content: center;
+    font-size: 18px; cursor: pointer; border-radius: 6px;
+    color: var(--text-dim); position: relative;
+  }
+  .activity-icon:hover { background: var(--bg-elevated); color: var(--text); }
+  .activity-icon.active { color: var(--accent); background: var(--bg-elevated); }
+  .activity-icon.active::before {
+    content: ""; position: absolute; left: -8px; top: 8px; bottom: 8px;
+    width: 2px; background: var(--accent); border-radius: 1px;
+  }
+  .activity-icon .badge-count {
+    position: absolute; top: 4px; right: 4px; font-size: 9px;
+    background: var(--red); color: white; border-radius: 8px;
+    padding: 0 4px; min-width: 14px; text-align: center;
+  }
+
+  .sidebar {
+    width: 300px; background: var(--bg-panel); border-right: 1px solid var(--border);
+    overflow-y: auto; display: flex; flex-direction: column; flex-shrink: 0;
+  }
+  .sidebar.collapsed { width: 0; overflow: hidden; border-right: none; }
+  .sidebar-header {
+    padding: 8px 12px; font-size: 11px; text-transform: uppercase;
+    color: var(--text-dim); letter-spacing: 0.5px; font-weight: 600;
+    border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center; flex-shrink: 0;
+  }
+  .sidebar-content { padding: 4px 0; overflow-y: auto; flex: 1; }
+
+  .tree-node {
+    display: flex; align-items: center; gap: 4px;
+    padding: 3px 8px; cursor: pointer; font-size: 12.5px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    border-left: 2px solid transparent;
+  }
+  .tree-node:hover { background: var(--bg-elevated); }
+  .tree-node.active { background: var(--bg-elevated); border-left-color: var(--accent); }
+  .tree-node .caret { color: var(--text-dim); width: 10px; font-size: 10px; }
+  .tree-node .icon { width: 16px; text-align: center; font-size: 12px; }
+  .tree-node .name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .tree-node .status-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+  .dot-running { background: var(--green); }
+  .dot-active { background: var(--yellow); }
+  .dot-idle { background: var(--text-dim); }
+  .dot-dead { background: var(--red); }
+  .dot-passed { background: var(--green); }
+  .dot-failed { background: var(--red); }
+  .tree-node.session .icon { color: var(--purple); }
+  .tree-node.rule .icon { color: var(--orange); }
+  .tree-node.skill .icon { color: var(--accent); }
+  .tree-node.folder .icon { color: var(--yellow); }
+  .tree-node.file .icon { color: var(--text-dim); }
+  .tree-node.file.active .icon { color: var(--accent); }
+  .tree-node.file.active { color: var(--text); }
+  .tree-node.goal .icon { color: var(--green); }
+  .tree-node.goal-done .icon { color: var(--green); }
+  .tree-node.goal-active .icon { color: var(--yellow); }
+  .tree-node.goal-blocked .icon { color: var(--red); }
+  .tree-node.kanban .icon { color: var(--accent); }
+  .tree-node.kanban .badge {
+    font-size: 9px; padding: 1px 4px; border-radius: 3px;
+    background: var(--bg-elevated); color: var(--text-dim);
+  }
+
+  .test-node {
+    display: flex; align-items: center; gap: 4px;
+    padding: 3px 8px; font-size: 12px; cursor: pointer;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .test-node:hover { background: var(--bg-elevated); }
+  .test-node .caret { color: var(--text-dim); width: 10px; font-size: 10px; }
+  .test-node .icon { width: 16px; text-align: center; font-size: 12px; }
+  .test-node .name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .test-node .duration { color: var(--text-dim); font-size: 10px; }
+  .test-node.passed .icon { color: var(--green); }
+  .test-node.failed .icon { color: var(--red); }
+  .test-node.running .icon { color: var(--yellow); }
+  .test-node.skipped .icon { color: var(--text-dim); }
+  .test-node.failed .name { color: var(--red); }
+  .test-node .fail-reason {
+    padding: 2px 8px 4px 40px; font-size: 11px; color: var(--red);
+    white-space: normal; line-height: 1.3;
+  }
+
+  .service-item, .session-item, .team-item {
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 12px; font-size: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .service-item:hover, .session-item:hover, .team-item:hover { background: var(--bg-elevated); }
+  .service-item .name, .session-item .name, .team-item .name {
+    flex: 1; overflow: hidden; text-overflow: ellipsis;
+  }
+  .service-item .status, .session-item .status, .team-item .status {
+    font-size: 10px; color: var(--text-dim);
+  }
+  .service-item button {
+    background: var(--bg-elevated); border: 1px solid var(--border);
+    color: var(--text); border-radius: 3px; padding: 2px 8px;
+    font-size: 11px; cursor: pointer;
+  }
+  .service-item button:hover { border-color: var(--accent); }
+
+  .section-title {
+    padding: 8px 12px 4px; font-size: 10px; text-transform: uppercase;
+    color: var(--text-dim); letter-spacing: 0.5px; font-weight: 600;
+    border-top: 1px solid var(--border);
+  }
+  .section-title:first-child { border-top: none; }
+
+  .goal-item { padding: 6px 12px; border-bottom: 1px solid var(--border); cursor: pointer; }
+  .goal-item:hover { background: var(--bg-elevated); }
+  .goal-item .goal-row { display: flex; align-items: center; gap: 6px; }
+  .goal-item .goal-id { color: var(--accent); font-size: 10px; font-weight: 600; }
+  .goal-item .goal-name { flex: 1; font-size: 12px; }
+  .goal-item .goal-status {
+    font-size: 10px; padding: 1px 5px; border-radius: 3px;
+    background: var(--bg-elevated); color: var(--text-dim);
+  }
+  .goal-item .goal-status.done { color: var(--green); }
+  .goal-item .goal-status.active { color: var(--yellow); }
+  .goal-item .goal-status.blocked { color: var(--red); }
+  .goal-item .goal-progress {
+    margin-top: 4px; height: 4px; background: var(--bg-elevated);
+    border-radius: 2px; overflow: hidden;
+  }
+  .goal-item .goal-progress .fill { height: 100%; background: var(--green); }
+  .goal-item .goal-progress .fill.active { background: var(--yellow); }
+  .goal-item .goal-progress .fill.blocked { background: var(--red); }
+
+  .center-area { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); min-width: 0; }
+  .tab-bar {
+    display: flex; background: var(--bg-panel);
+    border-bottom: 1px solid var(--border); flex-shrink: 0; overflow-x: auto;
+  }
+  .tab {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 14px; border-right: 1px solid var(--border);
+    cursor: pointer; font-size: 13px; white-space: nowrap; color: var(--text-dim);
+    position: relative; border-bottom: 2px solid transparent;
+  }
+  .tab:hover { background: var(--bg-elevated); }
+  .tab.active { background: var(--bg); color: var(--text); border-bottom-color: var(--accent); }
+  .tab .tab-icon { font-size: 12px; }
+  .tab .close { color: var(--text-dim); font-size: 14px; }
+  .tab .close:hover { color: var(--red); }
+  .tab .modified-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--yellow); margin-left: 4px; }
+  .tab-add { padding: 8px 14px; cursor: pointer; color: var(--text-dim); }
+  .tab-add:hover { color: var(--text); }
+
+  .tab-content { flex: 1; overflow: hidden; display: flex; flex-direction: column; min-height: 0; }
+
+  .editor-container { flex: 1; display: flex; flex-direction: column; background: var(--bg); overflow: hidden; }
+  .editor-breadcrumb {
+    padding: 6px 16px; background: var(--bg-panel);
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px;
+    font-size: 12px; color: var(--text-dim); flex-shrink: 0; flex-wrap: wrap;
+  }
+  .editor-breadcrumb .path { color: var(--text); }
+  .editor-breadcrumb .git-badge {
+    padding: 1px 6px; border-radius: 3px; background: var(--bg-elevated); font-size: 11px;
+  }
+  .editor-breadcrumb .git-badge.modified { color: var(--yellow); }
+  .editor-breadcrumb .git-badge.added { color: var(--green); }
+
+  .editor-body {
+    flex: 1; display: flex; overflow: auto;
+    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-size: 13px; line-height: 1.65; background: var(--bg);
+  }
+  .line-numbers-col {
+    width: 48px; text-align: right; padding: 8px 10px 8px 0;
+    color: var(--text-dim); user-select: none; flex-shrink: 0;
+    font-size: 13px; line-height: 1.65; background: var(--bg);
+    position: sticky; left: 0; z-index: 1; border-right: 1px solid var(--border);
+  }
+  .line-numbers-col .ln { display: block; height: 21.45px; }
+  .line-numbers-col .ln.current { color: var(--accent); }
+  .code-col {
+    flex: 1; padding: 8px 16px; font-size: 13px; line-height: 1.65;
+    white-space: pre; min-width: 0;
+  }
+  .code-line { display: flex; min-height: 21.45px; white-space: pre; }
+  .code-line:hover { background: var(--bg-line-hl); }
+  .code-line.highlight { background: var(--bg-line-hl); }
+  .code-line .line-content { flex: 1; padding: 0 4px; }
+  .kw { color: var(--purple); }
+  .fn { color: var(--accent); }
+  .str { color: var(--green); }
+  .cm { color: var(--text-dim); font-style: italic; }
+  .type { color: var(--yellow); }
+  .num { color: var(--orange); }
+  .cursor {
+    display: inline-block; width: 2px; height: 18px;
+    background: var(--accent); vertical-align: middle;
+    animation: blink 1s step-end infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  .editor-status {
+    height: 24px; background: var(--bg-panel); border-top: 1px solid var(--border);
+    display: flex; align-items: center; gap: 16px;
+    padding: 0 12px; font-size: 11px; color: var(--text-dim); flex-shrink: 0;
+  }
+  .editor-status .item { display: flex; align-items: center; gap: 4px; }
+  .editor-status .item.ok { color: var(--green); }
+  .editor-status .item.warn { color: var(--yellow); }
+
+  .chat-container { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+  .chat-header {
+    padding: 8px 16px; background: var(--bg-panel);
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px;
+    font-size: 12px; color: var(--text-dim); flex-shrink: 0;
+  }
+  .chat-header .session-name { color: var(--purple); font-weight: 600; }
+  .chat-messages {
+    flex: 1; overflow-y: auto; padding: 16px;
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .chat-msg { padding: 10px 14px; border-radius: 8px; max-width: 85%; font-size: 13px; line-height: 1.5; }
+  .chat-msg.user { background: var(--bg-elevated); align-self: flex-end; border: 1px solid var(--border); }
+  .chat-msg.agent { background: var(--bg-panel); align-self: flex-start; border: 1px solid var(--border); }
+  .chat-msg .author { font-size: 11px; color: var(--accent); margin-bottom: 4px; font-weight: 600; }
+  .chat-msg.agent .author { color: var(--purple); }
+  .chat-msg .time { font-size: 10px; color: var(--text-dim); margin-left: 8px; }
+  .chat-input-bar {
+    padding: 8px 12px; border-top: 1px solid var(--border);
+    display: flex; gap: 8px; background: var(--bg-panel); flex-shrink: 0;
+  }
+  .chat-input-bar input {
+    flex: 1; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 4px; padding: 6px 10px; color: var(--text); font-size: 13px;
+  }
+  .chat-input-bar input:focus { outline: none; border-color: var(--accent); }
+  .chat-input-bar button {
+    background: var(--accent); color: var(--bg); border: none;
+    border-radius: 4px; padding: 6px 14px; font-size: 13px; cursor: pointer; font-weight: 600;
+  }
+  .chat-input-bar button:hover { opacity: 0.9; }
+
+  /* KANBAN */
+  .kanban-container { flex: 1; display: flex; overflow: auto; padding: 12px; gap: 10px; background: #15151f; }
+  .kanban-column {
+    min-width: 220px; max-width: 240px; background: #1c1c28;
+    border: 1px solid #2e2e44; border-radius: 6px;
+    display: flex; flex-direction: column; flex-shrink: 0;
+  }
+  .kanban-column-header {
+    padding: 8px 10px; font-size: 11px; font-weight: 700;
+    color: var(--text-dim); border-bottom: 1px solid #2e2e44;
+    display: flex; justify-content: space-between; align-items: center;
+    letter-spacing: 0.4px;
+  }
+  .kanban-column-header .count {
+    background: #252536; padding: 1px 6px; border-radius: 8px;
+    font-size: 10px; color: var(--text-dim); font-weight: 600;
+  }
+  .kanban-column-header .col-dot {
+    width: 8px; height: 8px; border-radius: 50%; margin-right: 6px;
+    display: inline-block; vertical-align: middle;
+  }
+  .kanban-cards { padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .kanban-card {
+    background: #222232; border: 1px solid #2e2e44;
+    border-radius: 5px; padding: 8px 10px; cursor: pointer;
+    font-size: 11.5px; line-height: 1.4;
+    border-left: 3px solid #3a3a52;
+  }
+  .kanban-card:hover { border-color: var(--accent); }
+  .kanban-card.in-progress { border-left-color: var(--accent); }
+  .kanban-card.review { border-left-color: var(--purple); }
+  .kanban-card.done { border-left-color: var(--green); }
+  .kanban-card.backlog { border-left-color: #4a4a66; }
+  .kanban-card .card-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+  .kanban-card .card-id { color: var(--accent); font-size: 10px; font-weight: 600; }
+  .kanban-card .lead {
+    font-size: 9px; padding: 1px 5px; border-radius: 3px;
+    background: #2d2d44; color: var(--text-dim);
+  }
+  .kanban-card .card-title { color: var(--text); font-size: 11.5px; }
+  .kanban-card .card-action {
+    margin-top: 6px; font-size: 10px; color: var(--text-dim);
+    display: flex; align-items: center; gap: 4px;
+  }
+  .kanban-card .card-action:hover { color: var(--accent); }
+
+  /* BOTTOM PANEL */
+  .bottom-panel {
+    height: 180px; background: var(--bg-panel);
+    border-top: 1px solid var(--border);
+    display: flex; flex-direction: column; flex-shrink: 0;
+    transition: height 0.15s ease;
+  }
+  .bottom-panel.collapsed { height: 28px; }
+  .bottom-tabs {
+    display: flex; align-items: center; gap: 2px;
+    padding: 0 8px; height: 28px; flex-shrink: 0;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-panel);
+  }
+  .bottom-tab {
+    padding: 0 10px; height: 28px;
+    display: flex; align-items: center; gap: 6px;
+    font-size: 11px; cursor: pointer; color: var(--text-dim);
+    border-bottom: 2px solid transparent;
+    text-transform: uppercase; letter-spacing: 0.4px;
+    white-space: nowrap;
+  }
+  .bottom-tab:hover { color: var(--text); }
+  .bottom-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .bottom-tab .badge {
+    font-size: 9px; padding: 0 4px; border-radius: 6px;
+    background: var(--bg-elevated); color: var(--text-dim);
+  }
+  .bottom-tab .badge.err { background: rgba(243,139,168,0.2); color: var(--red); }
+  .bottom-tabs .spacer { flex: 1; }
+  .bottom-tabs .collapse-btn {
+    cursor: pointer; color: var(--text-dim); font-size: 14px;
+    padding: 0 6px;
+  }
+  .bottom-tabs .collapse-btn:hover { color: var(--text); }
+  .bottom-content {
+    flex: 1; overflow: auto; padding: 8px 12px;
+    font-family: "JetBrains Mono", monospace; font-size: 12px;
+    line-height: 1.5;
+  }
+  .terminal-line { color: var(--text-dim); }
+  .terminal-line .prompt { color: var(--green); }
+  .terminal-line .cmd { color: var(--text); }
+  .terminal-line .err { color: var(--red); }
+  .terminal-line .warn { color: var(--yellow); }
+  .terminal-line .ok { color: var(--green); }
+  .problem-line { display: flex; gap: 8px; padding: 2px 0; }
+  .problem-line .sev { width: 60px; font-size: 10px; }
+  .problem-line .sev.err { color: var(--red); }
+  .problem-line .sev.warn { color: var(--yellow); }
+  .problem-line .loc { color: var(--accent); }
+  .problem-line .msg { color: var(--text); }
+
+  /* ПРАВАЯ ПАНЕЛЬ */
+  .right-panel {
+    width: 260px; background: var(--bg-panel);
+    border-left: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    flex-shrink: 0;
+    transition: width 0.15s ease;
+  }
+  .right-panel.collapsed { width: 0; overflow: hidden; border-left: none; }
+  .right-tabs {
+    display: flex; align-items: center;
+    height: 28px; flex-shrink: 0;
+    border-bottom: 1px solid var(--border);
+    padding: 0 4px; gap: 2px;
+  }
+  .right-tab {
+    padding: 0 8px; height: 28px;
+    display: flex; align-items: center; gap: 4px;
+    font-size: 11px; cursor: pointer; color: var(--text-dim);
+    border-bottom: 2px solid transparent;
+    white-space: nowrap;
+  }
+  .right-tab:hover { color: var(--text); }
+  .right-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .right-content { flex: 1; overflow-y: auto; padding: 4px 0; }
+
+  .git-branch {
+    padding: 6px 12px; font-size: 12px;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 6px;
+  }
+  .git-branch .branch-name { color: var(--accent); font-weight: 600; }
+  .git-branch .ahead { color: var(--green); font-size: 11px; }
+  .git-branch .behind { color: var(--red); font-size: 11px; }
+  .git-file {
+    display: flex; align-items: center; gap: 6px;
+    padding: 4px 12px; font-size: 12px; cursor: pointer;
+  }
+  .git-file:hover { background: var(--bg-elevated); }
+  .git-file .status-m { color: var(--yellow); font-weight: 600; width: 12px; }
+  .git-file .status-a { color: var(--green); font-weight: 600; width: 12px; }
+  .git-file .status-d { color: var(--red); font-weight: 600; width: 12px; }
+  .git-file .path { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+
+  .tracker-issue {
+    padding: 6px 12px; border-bottom: 1px solid var(--border);
+    cursor: pointer; font-size: 12px;
+  }
+  .tracker-issue:hover { background: var(--bg-elevated); }
+  .tracker-issue .issue-key { color: var(--accent); font-size: 11px; font-weight: 600; }
+  .tracker-issue .issue-title { color: var(--text); margin-top: 2px; }
+  .tracker-issue .issue-meta { color: var(--text-dim); font-size: 10px; margin-top: 4px; }
+
+  .db-conn {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 12px; font-size: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .db-conn .db-name { flex: 1; }
+  .db-conn .db-access { color: var(--text-dim); font-size: 10px; }
+  .db-conn .status-dot { width: 6px; height: 6px; border-radius: 50%; }
+
+  .plugin-item {
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 12px; font-size: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .plugin-item .plugin-name { flex: 1; }
+  .plugin-item .plugin-status { font-size: 10px; color: var(--green); }
+
+  .status-bar {
+    height: 24px; background: var(--bg-panel); border-top: 1px solid var(--border);
+    display: flex; align-items: center; gap: 16px;
+    padding: 0 12px; font-size: 11px; color: var(--text-dim); flex-shrink: 0;
+  }
+  .status-item.ok { color: var(--green); }
+  .status-item.warn { color: var(--yellow); }
+  .status-item.err { color: var(--red); }
+
+  /* Адаптация */
+  @media (max-width: 1100px) {
+    .right-panel { width: 220px; }
+    .sidebar { width: 240px; }
+  }
+  @media (max-width: 900px) {
+    .right-panel { display: none; }
+    .sidebar { width: 220px; }
+  }
+  @media (max-width: 600px) {
+    .sidebar { width: 180px; }
+    .editor-breadcrumb { font-size: 11px; }
+    .tab { padding: 8px 10px; font-size: 12px; }
+    .bottom-panel { height: 120px; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="selector">Проект: ОЗОН ▾</div>
+  <div class="selector">Воркспейс: backend/service1 ▾</div>
+  <div class="spacer"></div>
+  <div class="goal-progress">
+    <span>Цель: 60%</span>
+    <div class="progress-bar"><div class="fill"></div></div>
+  </div>
+  <div class="status-badge"><span class="dot"></span> running</div>
+  <div class="selector">⚙</div>
+</header>
+
+<div class="app-body">
+
+  <nav class="activity-bar" id="activity-bar">
+    <div class="activity-icon active" data-activity="tree" title="Дерево проекта">🗂</div>
+    <div class="activity-icon" data-activity="services" title="Сервисы">🌳</div>
+    <div class="activity-icon" data-activity="tests" title="Тесты">🧪</div>
+    <div class="activity-icon" data-activity="sessions" title="Сессии">🧠<span class="badge-count">6</span></div>
+    <div class="activity-icon" data-activity="team" title="Команда и цели">👥</div>
+  </nav>
+
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-header" id="sidebar-header">Дерево проекта</div>
+    <div class="sidebar-content" id="sidebar-content"></div>
+  </aside>
+
+  <main class="center-area">
+    <div class="tab-bar" id="tab-bar"></div>
+    <div class="tab-content" id="tab-content"></div>
+    <div class="bottom-panel" id="bottom-panel">
+      <div class="bottom-tabs" id="bottom-tabs">
+        <div class="bottom-tab active" data-bottom="terminal">Терминал</div>
+        <div class="bottom-tab" data-bottom="problems">Проблемы <span class="badge err">2</span></div>
+        <div class="bottom-tab" data-bottom="debug">Отладка</div>
+        <div class="bottom-tab" data-bottom="output">Вывод</div>
+        <div class="bottom-tab" data-bottom="tests">Тесты</div>
+        <div class="spacer"></div>
+        <div class="collapse-btn" id="collapse-bottom" title="Свернуть">▾</div>
+      </div>
+      <div class="bottom-content" id="bottom-content"></div>
+    </div>
+  </main>
+
+  <aside class="right-panel" id="right-panel">
+    <div class="right-tabs" id="right-tabs">
+      <div class="right-tab active" data-right="git">Git</div>
+      <div class="right-tab" data-right="tracker">Трекер</div>
+      <div class="right-tab" data-right="db">БД</div>
+      <div class="right-tab" data-right="plugins">Плагины</div>
+    </div>
+    <div class="right-content" id="right-content"></div>
+  </aside>
+
+</div>
+
+<footer class="status-bar">
+  <span class="status-item ok">LSP: gopls ✓</span>
+  <span class="status-item">LLM: local/ollama</span>
+  <span class="status-item warn">Бюджет: 70%</span>
+  <span class="status-item ok">SSE: connected</span>
+  <span style="margin-left:auto" id="status-position">Ln 19, Col 5 · Go · UTF-8</span>
+</footer>
+
+<script>
+const FILES = {
+  'backend/service1/src/main.go': {
+    name: 'main.go', language: 'Go', git: 'clean', lines: 15,
+    content: `package main
+
+import (
+    "fmt"
+    "net/http"
+)
+
+func main() {
+    handler := &OrderHandler{}
+    http.HandleFunc("/orders", handler.CreateOrder)
+    fmt.Println("Starting server on :8080")
+    http.ListenAndServe(":8080", nil)
+}`
+  },
+  'backend/service1/src/handler.go': {
+    name: 'handler.go', language: 'Go', git: 'modified', lines: 21,
+    content: `package main
+
+import (
+    "encoding/json"
+    "net/http"
+)
+
+type OrderHandler struct {
+    service OrderService
+}
+
+func (h *OrderHandler) CreateOrder(w http.ResponseWriter, r *http.Request) {
+    var req CreateOrderRequest
+    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+        http.Error(w, err.Error(), http.StatusBadRequest)
+        return
+    }
+    order, err := h.service.Create(r.Context(), req)
+    // TODO: добавить валидацию
+    json.NewEncoder(w).Encode(order)
+}`
+  },
+  'backend/service1/src/model.go': {
+    name: 'model.go', language: 'Go', git: 'added', lines: 12,
+    content: `package main
+
+type CreateOrderRequest struct {
+    UserID string
+    Items  []OrderItem
+}
+
+type OrderItem struct {
+    SKU      string
+    Quantity int
+}`
+  },
+  'backend/service1/go.mod': {
+    name: 'go.mod', language: 'Go Module', git: 'clean', lines: 5,
+    content: `module github.com/ozon/service1
+
+go 1.21
+
+require github.com/lib/pq v1.10.9`
+  },
+  'backend/service1/team/rules/code-style.md': {
+    name: 'code-style.md', language: 'Markdown', git: 'clean', lines: 8,
+    content: `# Code Style
+
+- Используйте gofmt для форматирования
+- Именование: camelCase для приватных, PascalCase для публичных
+- Все ошибки обрабатываются явно
+- Комментарии к экспортируемым функциям обязательны`
+  },
+  'backend/service1/team/rules/review-checklist.md': {
+    name: 'review-checklist.md', language: 'Markdown', git: 'clean', lines: 6,
+    content: `# Review Checklist
+
+- [ ] Тесты покрывают новый код
+- [ ] Нет антипаттернов
+- [ ] Обработка ошибок корректна
+- [ ] Документация обновлена`
+  },
+  'backend/service1/team/skills/test-generation.md': {
+    name: 'test-generation.md', language: 'Markdown', git: 'clean', lines: 5,
+    content: `# Test Generation Skill
+
+Генерирует табличные тесты для Go-функций.
+Использует testify/assert.
+Покрывает happy path и error cases.`
+  },
+  'backend/service1/team/skills/endpoint-scaffold.md': {
+    name: 'endpoint-scaffold.md', language: 'Markdown', git: 'clean', lines: 5,
+    content: `# Endpoint Scaffold Skill
+
+Создаёт handler + валидацию + тест для нового endpoint.
+Следует структуре проекта.`
+  }
+};
+
+const SESSIONS = {
+  'analyst': { name: 'Аналитик', role: 'analyst', status: 'active', messages: [
+    { author: 'Вы', text: 'Проанализируй требования к endpoint создания заказа', time: '10:00', type: 'user' },
+    { author: 'Аналитик', text: 'Изучил требования. Нужен endpoint POST /orders с валидацией полей UserID и Items.', time: '10:01', type: 'agent' },
+    { author: 'Вы', text: 'Согласен. Подготовь задачи для команды', time: '10:02', type: 'user' },
+    { author: 'Аналитик', text: 'Создал 3 задачи: ORD-123 (endpoint), ORD-124 (валидация), ORD-125 (тесты).', time: '10:03', type: 'agent' }
+  ]},
+  'manager': { name: 'Менеджер', role: 'manager', status: 'idle', messages: [
+    { author: 'Вы', text: 'Какой статус по цели "Order API"?', time: '09:30', type: 'user' },
+    { author: 'Менеджер', text: 'Цель выполнена на 60%. ORD-123 в работе, ORD-124 в review, ORD-125 в бэклоге.', time: '09:31', type: 'agent' }
+  ]},
+  'orchestrator': { name: 'Оркестратор', role: 'orchestrator', status: 'idle', messages: [
+    { author: 'Оркестратор', text: 'Получил задачи от аналитика. Назначаю ORD-123 на исполнителя.', time: '10:05', type: 'agent' },
+    { author: 'Оркестратор', text: 'ORD-124 передана ревьюверу. ORD-125 ждёт свободного исполнителя.', time: '10:15', type: 'agent' }
+  ]},
+  'executor': { name: 'Исполнитель', role: 'executor', status: 'running', messages: [
+    { author: 'Оркестратор', text: 'ORD-123: реализовать endpoint POST /orders', time: '10:05', type: 'agent' },
+    { author: 'Исполнитель', text: 'Начал работу. Создаю handler.go и model.go.', time: '10:06', type: 'agent' },
+    { author: 'Исполнитель', text: 'Handler готов. Добавляю валидацию запроса.', time: '10:20', type: 'agent' },
+    { author: 'Вы', text: 'Добавь проверку на пустой UserID', time: '10:22', type: 'user' },
+    { author: 'Исполнитель', text: 'Добавил проверку. Готово к ревью.', time: '10:23', type: 'agent' }
+  ]},
+  'reviewer': { name: 'Ревьювер', role: 'reviewer', status: 'active', messages: [
+    { author: 'Оркестратор', text: 'ORD-124: проверить валидацию запроса', time: '10:15', type: 'agent' },
+    { author: 'Ревьювер', text: 'Смотрю код. Нужно добавить тест на пустой UserID.', time: '10:18', type: 'agent' }
+  ]},
+  'tester': { name: 'Тестировщик', role: 'tester', status: 'idle', messages: [
+    { author: 'Оркестратор', text: 'ORD-125: протестировать endpoint', time: '10:25', type: 'agent' },
+    { author: 'Тестировщик', text: 'Жду готовности endpoint. Начну с функциональных тестов.', time: '10:26', type: 'agent' }
+  ]}
+};
+
+const KANBAN_COLUMNS = [
+  { key: 'backlog', name: 'БЭКЛОГ', count: 17, dot: '#7f849c', cards: [
+    { id: '#K-024', title: 'Автопилот проекта: концепт → команда → карточки → работа', lead: null, action: '→ В работу' },
+    { id: '#K-025', title: 'Реестр сессий: роль в воркспейсе, переиспользование, TTL, статусы', lead: null, action: '→ В работу' },
+    { id: '#K-026', title: 'Лёгкий summary сессий, busy-семантика и correlation_id', lead: null, action: '→ В работу' },
+    { id: '#K-027', title: 'Ресурсные классы, admission control и изоляция сборок', lead: null, action: '→ В работу' },
+    { id: '#K-029', title: 'Единый реестр метрик и атрибуция стоимости', lead: null, action: '→ В работу' },
+    { id: '#K-030', title: 'Гейты с владельцем и SLA, шаблоны карточек, claim по роли и NACK', lead: null, action: '→ В работу' }
+  ]},
+  { key: 'todo', name: 'НУЖНО СДЕЛАТЬ', count: 0, dot: '#cba6f7', cards: [] },
+  { key: 'in-progress', name: 'В РАБОТЕ', count: 4, dot: '#89b4fa', cards: [
+    { id: '#K-003', title: 'LLM-провайдер OpenAI-совместимый (SSE) + MockProvider', lead: 'worker-lim', action: null },
+    { id: '#K-028', title: 'Политики вместо approval-промптов и дежурный агент', lead: 'lead (solo)', action: null },
+    { id: '#K-038', title: 'Межворкспейсный доступ: AccessRequest по вертикали, capability с TTL, анти-спам', lead: 'lead (solo)', action: null },
+    { id: '#K-039', title: 'SRE-сессия хоста: детерминированные проверки и ограниченная remediation', lead: 'lead (solo)', action: null }
+  ]},
+  { key: 'review', name: 'НА РЕВЬЮ', count: 1, dot: '#cba6f7', cards: [
+    { id: '#K-001', title: 'Каркас workspace: крейты, доменные типы, CI', lead: 'worker-scaff...', action: null }
+  ]},
+  { key: 'testing', name: 'ТЕСТИРОВАНИЕ', count: 0, dot: '#f9e2af', cards: [] },
+  { key: 'ready-merge', name: 'ГОТОВО К СЛИЯНИЮ', count: 0, dot: '#a6e3a1', cards: [] },
+  { key: 'merged', name: 'ВЛИТО', count: 16, dot: '#a6e3a1', cards: [
+    { id: '#K-002', title: 'Конфиг: TOML + env + пути, dsh config show', lead: 'lead (solo)', action: null },
+    { id: '#K-004', title: 'Инструменты: read_file / write_file / list_dir + path-policy', lead: 'lead (solo)', action: null },
+    { id: '#K-005', title: 'Агентский цикл: tool-calling + команда dsh run', lead: 'lead (solo)', action: null },
+    { id: '#K-006', title: 'Журнал сессии: сегменты, потоковое чтение, чекпоинты, бюджеты памяти', lead: 'lead (solo)', action: null },
+    { id: '#K-007', title: 'dsh sessions и dsh resume, журналирование хода в CLI', lead: 'lead (solo)', action: null },
+    { id: '#K-010', title: 'Демон dsh serve: протокол v1, асинхронные сессии, планировщик', lead: 'lead (solo)', action: null },
+    { id: '#K-011', title: 'dsh-client (Rust) и работа CLI через демон (--remote)', lead: 'lead (solo)', action: null },
+    { id: '#K-014', title: 'Пресеты сессий: версии, применение, создание сессии из пресета', lead: 'lead (solo)', action: null }
+  ]},
+  { key: 'blocked', name: 'ЗАБЛОКИРОВАНО', count: 0, dot: '#f38ba8', cards: [] }
+];
+
+const SERVICES = [
+  { name: 'Service1', port: 8080, status: 'running' },
+  { name: 'Service2', port: 8081, status: 'stopped' },
+  { name: 'Postgres', port: 5432, status: 'running' },
+  { name: 'Redis', port: 6379, status: 'running' }
+];
+
+const TEST_TREE = [
+  { name: 'github.com/ozon/service1/src', type: 'package', status: 'failed', duration: '2.14s', children: [
+    { name: 'TestMain', type: 'test', status: 'passed', duration: '0.00s' },
+    { name: 'TestOrderHandler_CreateOrder', type: 'test', status: 'failed', duration: '1.82s',
+      reason: 'handler_test.go:42: ожидался статус 201, получен 400 (пустой UserID не отклонён)' },
+    { name: 'TestOrderHandler_CreateOrder_InvalidBody', type: 'test', status: 'passed', duration: '0.12s' },
+    { name: 'TestOrderHandler_CreateOrder_Valid', type: 'test', status: 'passed', duration: '0.20s' }
+  ]},
+  { name: 'github.com/ozon/service1/src/model', type: 'package', status: 'passed', duration: '0.45s', children: [
+    { name: 'TestCreateOrderRequest_Validate', type: 'test', status: 'passed', duration: '0.22s' },
+    { name: 'TestOrderItem_Quantity', type: 'test', status: 'passed', duration: '0.23s' }
+  ]},
+  { name: 'github.com/ozon/service1/tests/integration', type: 'package', status: 'running', duration: '—', children: [
+    { name: 'TestOrderFlow', type: 'test', status: 'running', duration: '—' },
+    { name: 'TestOrderFlow_DB', type: 'test', status: 'skipped', duration: '—' }
+  ]}
+];
+
+const TEAM = [
+  { role: 'Оркестратор', session: 'orchestrator', status: 'idle' },
+  { role: 'Исполнитель', session: 'executor', status: 'running' },
+  { role: 'Ревьювер', session: 'reviewer', status: 'active' },
+  { role: 'Тестировщик', session: 'tester', status: 'idle' }
+];
+
+const GOALS = [
+  { id: 'G-001', name: 'MVP Order API', progress: 100, status: 'done', meta: 'Версия 0.1 · завершена' },
+  { id: 'G-002', name: 'Валидация заказов', progress: 75, status: 'active', meta: 'ORD-124 в review' },
+  { id: 'G-003', name: 'Покрытие тестами ≥ 80%', progress: 45, status: 'active', meta: '42 unit, 12 integration' },
+  { id: 'G-004', name: 'Интеграция с 1С', progress: 20, status: 'blocked', meta: 'ждёт доступа к 1С' },
+  { id: 'G-005', name: 'Нагрузочное тестирование', progress: 0, status: 'blocked', meta: 'заблокировано G-004' }
+];
+
+// Git-статус
+const GIT_STATUS = {
+  branch: 'feat/order-endpoint',
+  ahead: 2,
+  behind: 0,
+  dirty: true,
+  files: [
+    { status: 'M', path: 'backend/service1/src/handler.go' },
+    { status: 'A', path: 'backend/service1/src/model.go' },
+    { status: 'M', path: 'backend/service1/go.mod' },
+    { status: 'D', path: 'backend/service1/legacy/old_handler.go' }
+  ]
+};
+
+// Внешний трекер
+const TRACKER_ISSUES = [
+  { key: 'ORD-123', title: 'Endpoint для создания заказа', status: 'In Progress', assignee: '@exec', priority: 'High' },
+  { key: 'ORD-124', title: 'Валидация запроса', status: 'In Review', assignee: '@review', priority: 'High' },
+  { key: 'ORD-125', title: 'Тесты для endpoint', status: 'Backlog', assignee: '—', priority: 'Medium' },
+  { key: 'ORD-126', title: 'Документация API', status: 'Backlog', assignee: '—', priority: 'Low' }
+];
+
+// БД
+const DB_CONNECTIONS = [
+  { name: 'prod', access: 'read', status: 'running' },
+  { name: 'staging', access: 'read/write', status: 'running' },
+  { name: 'local', access: 'read/write', status: 'idle' }
+];
+
+// Плагины
+const PLUGINS = [
+  { name: 'dsh-kanban', status: 'active' },
+  { name: 'dsh-memory', status: 'active' },
+  { name: 'git-integration', status: 'active' },
+  { name: 'tracker-sync', status: 'active' },
+  { name: 'db-explorer', status: 'active' }
+];
+
+let state = {
+  activeActivity: 'tree',
+  activeTab: null,
+  tabs: [],
+  activeFile: 'backend/service1/src/handler.go',
+  activeBottom: 'terminal',
+  bottomCollapsed: false,
+  activeRight: 'git',
+  rightCollapsed: false
+};
+
+function escapeHtml(text) {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function renderActivityBar() {
+  document.querySelectorAll('.activity-icon').forEach(el => {
+    el.classList.toggle('active', el.dataset.activity === state.activeActivity);
+    el.onclick = () => {
+      state.activeActivity = el.dataset.activity;
+      renderSidebar();
+      renderActivityBar();
+    };
+  });
+}
+
+function renderSidebar() {
+  const header = document.getElementById('sidebar-header');
+  const content = document.getElementById('sidebar-content');
+
+  if (state.activeActivity === 'tree') {
+    header.textContent = 'Дерево проекта';
+    content.innerHTML = `
+      <div class="tree-node" style="padding-left:8px"><span class="caret">▾</span><span class="icon">📦</span><span class="name">ОЗОН</span></div>
+      <div class="tree-node session" data-session="analyst" style="padding-left:24px"><span class="icon">🧠</span><span class="name">Аналитик</span><span class="status-dot dot-active"></span></div>
+      <div class="tree-node session" data-session="manager" style="padding-left:24px"><span class="icon">🧠</span><span class="name">Менеджер</span><span class="status-dot dot-idle"></span></div>
+      <div class="tree-node" style="padding-left:24px"><span class="caret">▾</span><span class="icon">📁</span><span class="name">Backend</span></div>
+      <div class="tree-node" style="padding-left:40px"><span class="caret">▾</span><span class="icon">📁</span><span class="name">Service1</span></div>
+      <div class="tree-node kanban" data-kanban="service1" style="padding-left:56px"><span class="icon">📋</span><span class="name">Kanban</span><span class="badge">4</span></div>
+      <div class="tree-node folder" style="padding-left:56px"><span class="caret">▾</span><span class="icon">📁</span><span class="name">src</span></div>
+      <div class="tree-node file" data-file="backend/service1/src/main.go" style="padding-left:72px"><span class="icon">📄</span><span class="name">main.go</span></div>
+      <div class="tree-node file active" data-file="backend/service1/src/handler.go" style="padding-left:72px"><span class="icon">📄</span><span class="name">handler.go</span></div>
+      <div class="tree-node file" data-file="backend/service1/src/model.go" style="padding-left:72px"><span class="icon">📄</span><span class="name">model.go</span></div>
+      <div class="tree-node file" data-file="backend/service1/go.mod" style="padding-left:56px"><span class="icon">📄</span><span class="name">go.mod</span></div>
+      <div class="tree-node" style="padding-left:56px"><span class="caret">▾</span><span class="icon">👥</span><span class="name">Команда</span></div>
+      <div class="tree-node" style="padding-left:72px"><span class="caret">▾</span><span class="icon">🎯</span><span class="name">Цели</span></div>
+      ${GOALS.map(g => `
+        <div class="tree-node goal ${g.status === 'done' ? 'goal-done' : g.status === 'active' ? 'goal-active' : 'goal-blocked'}" style="padding-left:88px">
+          <span class="icon">${g.status === 'done' ? '✅' : g.status === 'active' ? '🎯' : '⛔'}</span>
+          <span class="name">${escapeHtml(g.name)}</span>
+          <span class="status-dot dot-${g.status === 'done' ? 'passed' : g.status === 'active' ? 'active' : 'failed'}"></span>
+        </div>
+      `).join('')}
+      <div class="tree-node" style="padding-left:72px"><span class="caret">▾</span><span class="icon">📜</span><span class="name">Правила</span></div>
+      <div class="tree-node rule" data-file="backend/service1/team/rules/code-style.md" style="padding-left:88px"><span class="icon">📄</span><span class="name">code-style.md</span></div>
+      <div class="tree-node rule" data-file="backend/service1/team/rules/review-checklist.md" style="padding-left:88px"><span class="icon">📄</span><span class="name">review-checklist.md</span></div>
+      <div class="tree-node" style="padding-left:72px"><span class="caret">▾</span><span class="icon">🧩</span><span class="name">Скилы</span></div>
+      <div class="tree-node skill" data-file="backend/service1/team/skills/test-generation.md" style="padding-left:88px"><span class="icon">📄</span><span class="name">test-generation.md</span></div>
+      <div class="tree-node skill" data-file="backend/service1/team/skills/endpoint-scaffold.md" style="padding-left:88px"><span class="icon">📄</span><span class="name">endpoint-scaffold.md</span></div>
+      <div class="tree-node session" data-session="orchestrator" style="padding-left:72px"><span class="icon">🧠</span><span class="name">Оркестратор</span><span class="status-dot dot-idle"></span></div>
+      <div class="tree-node session" data-session="executor" style="padding-left:72px"><span class="icon">🧠</span><span class="name">Исполнитель</span><span class="status-dot dot-running"></span></div>
+      <div class="tree-node session" data-session="reviewer" style="padding-left:72px"><span class="icon">🧠</span><span class="name">Ревьювер</span><span class="status-dot dot-active"></span></div>
+      <div class="tree-node session" data-session="tester" style="padding-left:72px"><span class="icon">🧠</span><span class="name">Тестировщик</span><span class="status-dot dot-idle"></span></div>
+      <div class="tree-node" style="padding-left:40px"><span class="caret">▸</span><span class="icon">📁</span><span class="name">Service2</span></div>
+      <div class="tree-node" style="padding-left:24px"><span class="caret">▸</span><span class="icon">📁</span><span class="name">Frontend</span></div>
+      <div class="tree-node" style="padding-left:24px"><span class="caret">▾</span><span class="icon">📁</span><span class="name">Devops</span></div>
+      <div class="tree-node" style="padding-left:40px"><span class="caret">▸</span><span class="icon">📁</span><span class="name">Deploy</span></div>
+    `;
+    content.querySelectorAll('[data-file]').forEach(el => el.onclick = () => openFile(el.dataset.file));
+    content.querySelectorAll('[data-session]').forEach(el => el.onclick = () => openChat(el.dataset.session));
+    content.querySelectorAll('[data-kanban]').forEach(el => el.onclick = () => openKanban());
+  }
+
+  if (state.activeActivity === 'services') {
+    header.textContent = 'Сервисы';
+    content.innerHTML = SERVICES.map(s => `
+      <div class="service-item">
+        <span class="status-dot dot-${s.status === 'running' ? 'running' : 'idle'}"></span>
+        <span class="name">${escapeHtml(s.name)} :${s.port}</span>
+        <span class="status">${s.status}</span>
+        <button>${s.status === 'running' ? 'Стоп' : 'Старт'}</button>
+      </div>
+    `).join('');
+  }
+
+  if (state.activeActivity === 'tests') {
+    header.textContent = 'Тесты';
+    content.innerHTML = renderTestTree(TEST_TREE);
+  }
+
+  if (state.activeActivity === 'sessions') {
+    header.textContent = 'Сессии';
+    content.innerHTML = Object.entries(SESSIONS).map(([id, s]) => `
+      <div class="session-item" data-session="${id}">
+        <span class="status-dot dot-${s.status}"></span>
+        <span class="name">@${escapeHtml(s.name)}</span>
+        <span class="status">${escapeHtml(s.role)}</span>
+      </div>
+    `).join('');
+    content.querySelectorAll('[data-session]').forEach(el => el.onclick = () => openChat(el.dataset.session));
+  }
+
+  if (state.activeActivity === 'team') {
+    header.textContent = 'Команда и цели';
+    content.innerHTML = `
+      <div class="section-title">Цели команды</div>
+      ${GOALS.map(g => `
+        <div class="goal-item">
+          <div class="goal-row">
+            <span class="goal-id">${escapeHtml(g.id)}</span>
+            <span class="goal-name">${escapeHtml(g.name)}</span>
+            <span class="goal-status ${g.status}">${g.status}</span>
+          </div>
+          <div class="goal-progress"><div class="fill ${g.status}" style="width:${g.progress}%"></div></div>
+          <div style="font-size:10px; color:var(--text-dim); margin-top:2px;">${escapeHtml(g.meta)} · ${g.progress}%</div>
+        </div>
+      `).join('')}
+      <div class="section-title">Роли команды</div>
+      ${TEAM.map(t => `
+        <div class="team-item" data-session="${t.session}">
+          <span class="status-dot dot-${t.status}"></span>
+          <span class="name">${escapeHtml(t.role)}</span>
+          <span class="status">@${escapeHtml(SESSIONS[t.session].name)}</span>
+        </div>
+      `).join('')}
+    `;
+    content.querySelectorAll('[data-session]').forEach(el => el.onclick = () => openChat(el.dataset.session));
+  }
+}
+
+function renderTestTree(nodes, depth = 0) {
+  let html = '';
+  nodes.forEach(node => {
+    const icon = node.status === 'passed' ? '✅' : node.status === 'failed' ? '❌' : node.status === 'running' ? '⏳' : '⏭';
+    const caret = node.children && node.children.length ? '▾' : '';
+    html += `
+      <div class="test-node ${node.status}" style="padding-left:${8 + depth * 16}px">
+        <span class="caret">${caret}</span>
+        <span class="icon">${icon}</span>
+        <span class="name">${escapeHtml(node.name)}</span>
+        <span class="duration">${escapeHtml(node.duration || '')}</span>
+      </div>
+    `;
+    if (node.reason) {
+      html += `<div class="fail-reason">${escapeHtml(node.reason)}</div>`;
+    }
+    if (node.children && node.children.length) {
+      html += renderTestTree(node.children, depth + 1);
+    }
+  });
+  return html;
+}
+
+function openFile(path) {
+  const file = FILES[path];
+  if (!file) return;
+  const tabId = 'editor:' + path;
+  if (!state.tabs.find(t => t.id === tabId)) {
+    state.tabs.push({ id: tabId, type: 'editor', title: file.name, file: path, icon: '📄', modified: file.git === 'modified' });
+  }
+  state.activeTab = tabId;
+  state.activeFile = path;
+  renderAll();
+}
+
+function openChat(sessionId) {
+  const session = SESSIONS[sessionId];
+  if (!session) return;
+  const tabId = 'chat:' + sessionId;
+  if (!state.tabs.find(t => t.id === tabId)) {
+    state.tabs.push({ id: tabId, type: 'chat', title: 'Чат @' + session.name, session: sessionId, icon: '💬' });
+  }
+  state.activeTab = tabId;
+  renderAll();
+}
+
+function openKanban() {
+  const tabId = 'kanban:main';
+  if (!state.tabs.find(t => t.id === tabId)) {
+    state.tabs.push({ id: tabId, type: 'kanban', title: 'Kanban', icon: '📋' });
+  }
+  state.activeTab = tabId;
+  renderAll();
+}
+
+function closeTab(tabId) {
+  state.tabs = state.tabs.filter(t => t.id !== tabId);
+  if (state.activeTab === tabId) {
+    state.activeTab = state.tabs.length > 0 ? state.tabs[state.tabs.length - 1].id : null;
+  }
+  renderAll();
+}
+
+function renderTabs() {
+  const bar = document.getElementById('tab-bar');
+  let html = '';
+  state.tabs.forEach(tab => {
+    const active = tab.id === state.activeTab ? ' active' : '';
+    const modified = tab.modified ? '<span class="modified-dot"></span>' : '';
+    html += `
+      <div class="tab${active}" data-tab="${tab.id}">
+        <span class="tab-icon">${tab.icon}</span>
+        ${escapeHtml(tab.title)}
+        ${modified}
+        <span class="close" data-close="${tab.id}">×</span>
+      </div>
+    `;
+  });
+  html += `<div class="tab-add" id="tab-add">+</div>`;
+  bar.innerHTML = html;
+
+  bar.querySelectorAll('[data-tab]').forEach(el => {
+    el.onclick = (e) => {
+      if (e.target.dataset.close) return;
+      state.activeTab = el.dataset.tab;
+      renderAll();
+    };
+  });
+  bar.querySelectorAll('[data-close]').forEach(el => {
+    el.onclick = (e) => { e.stopPropagation(); closeTab(el.dataset.close); };
+  });
+  document.getElementById('tab-add').onclick = () => openKanban();
+}
+
+function renderCenter() {
+  const content = document.getElementById('tab-content');
+  const activeTab = state.tabs.find(t => t.id === state.activeTab);
+
+  if (!activeTab) {
+    content.innerHTML = `<div style="flex:1; display:flex; align-items:center; justify-content:center; color:var(--text-dim); font-size:14px;">Выберите файл, чат или канбан</div>`;
+    return;
+  }
+
+  if (activeTab.type === 'editor') content.innerHTML = renderEditor(activeTab.file);
+  else if (activeTab.type === 'chat') {
+    content.innerHTML = renderChat(activeTab.session);
+    attachChatHandlers(activeTab.session);
+  } else if (activeTab.type === 'kanban') content.innerHTML = renderKanban();
+}
+
+function highlightCode(code, language) {
+  const escaped = escapeHtml(code);
+  if (language === 'Markdown') {
+    return escaped
+      .replace(/^(#+ .*)$/gm, '<span class="kw">$1</span>')
+      .replace(/^(- .*)$/gm, '<span class="str">$1</span>')
+      .replace(/(\[.\] )/g, '<span class="fn">$1</span>');
+  }
+  return escaped
+    .replace(/\b(package|import|func|type|struct|var|if|return|for|range|go|defer|nil)\b/g, '<span class="kw">$1</span>')
+    .replace(/\b(http|json|fmt|context|error)\b/g, '<span class="type">$1</span>')
+    .replace(/(&quot;[^&]*&quot;)/g, '<span class="str">$1</span>')
+    .replace(/\/\/.*$/gm, '<span class="cm">$&</span>')
+    .replace(/\b(\d+)\b/g, '<span class="num">$1</span>');
+}
+
+function renderEditor(path) {
+  const file = FILES[path];
+  if (!file) return '<div>Файл не найден</div>';
+
+  const lines = file.content.split('\n');
+  const highlighted = highlightCode(file.content, file.language);
+  const hlLines = highlighted.split('\n');
+
+  let lineNumbersHtml = '';
+  lines.forEach((_, i) => {
+    const current = i === Math.min(18, lines.length - 1) ? ' current' : '';
+    lineNumbersHtml += `<span class="ln${current}">${i + 1}</span>`;
+  });
+
+  let codeHtml = '';
+  hlLines.forEach((line, i) => {
+    const isHighlight = i === Math.min(18, lines.length - 1);
+    const cursor = isHighlight ? '<span class="cursor"></span>' : '';
+    codeHtml += `<div class="code-line${isHighlight ? ' highlight' : ''}"><span class="line-content">${line}${cursor}</span></div>`;
+  });
+
+  const gitBadge = file.git === 'modified' ? '<span class="git-badge modified">M</span>'
+    : file.git === 'added' ? '<span class="git-badge added">A</span>' : '';
+
+  return `
+    <div class="editor-container">
+      <div class="editor-breadcrumb">
+        <span class="path">${escapeHtml(path)}</span>
+        ${gitBadge}
+        <span class="git-badge">${escapeHtml(file.language)}</span>
+        <span class="git-badge">LSP: gopls ✓</span>
+      </div>
+      <div class="editor-body">
+        <div class="line-numbers-col">${lineNumbersHtml}</div>
+        <div class="code-col">${codeHtml}</div>
+      </div>
+      <div class="editor-status">
+        <span class="item ok">LSP: gopls ✓</span>
+        <span class="item">Ln 19, Col 5</span>
+        <span class="item">${escapeHtml(file.language)}</span>
+        <span class="item">UTF-8</span>
+        <span class="item">LF</span>
+        <span class="item" style="margin-left:auto">${escapeHtml(file.name)}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderChat(sessionId) {
+  const session = SESSIONS[sessionId];
+  if (!session) return '<div>Сессия не найдена</div>';
+
+  let messagesHtml = '';
+  session.messages.forEach(msg => {
+    messagesHtml += `
+      <div class="chat-msg ${msg.type}">
+        <div class="author">${escapeHtml(msg.author)}<span class="time">${escapeHtml(msg.time)}</span></div>
+        <div>${escapeHtml(msg.text)}</div>
+      </div>
+    `;
+  });
+
+  return `
+    <div class="chat-container">
+      <div class="chat-header">
+        <span class="session-name">@${escapeHtml(session.name)}</span>
+        <span class="status-dot dot-${session.status}"></span>
+        <span>${escapeHtml(session.role)}</span>
+      </div>
+      <div class="chat-messages" id="chat-messages">${messagesHtml}</div>
+      <div class="chat-input-bar">
+        <input type="text" id="chat-input" placeholder="Написать сообщение...">
+        <button id="chat-send">Отправить</button>
+      </div>
+    </div>
+  `;
+}
+
+function attachChatHandlers(sessionId) {
+  const input = document.getElementById('chat-input');
+  const send = document.getElementById('chat-send');
+  const messages = document.getElementById('chat-messages');
+  if (!input || !send || !messages) return;
+
+  function sendMessage() {
+    const text = input.value.trim();
+    if (!text) return;
+    const now = new Date();
+    const time = now.getHours().toString().padStart(2, '0') + ':' + now.getMinutes().toString().padStart(2, '0');
+
+    SESSIONS[sessionId].messages.push({ author: 'Вы', text, time, type: 'user' });
+    const msgEl = document.createElement('div');
+    msgEl.className = 'chat-msg user';
+    msgEl.innerHTML = `<div class="author">Вы<span class="time">${time}</span></div><div>${escapeHtml(text)}</div>`;
+    messages.appendChild(msgEl);
+    messages.scrollTop = messages.scrollHeight;
+    input.value = '';
+
+    setTimeout(() => {
+      const reply = `Принял: "${text}". Работаю над этим.`;
+      SESSIONS[sessionId].messages.push({ author: SESSIONS[sessionId].name, text: reply, time, type: 'agent' });
+      const replyEl = document.createElement('div');
+      replyEl.className = 'chat-msg agent';
+      replyEl.innerHTML = `<div class="author">${escapeHtml(SESSIONS[sessionId].name)}<span class="time">${time}</span></div><div>${escapeHtml(reply)}</div>`;
+      messages.appendChild(replyEl);
+      messages.scrollTop = messages.scrollHeight;
+    }, 800);
+  }
+
+  send.onclick = sendMessage;
+  input.onkeydown = (e) => { if (e.key === 'Enter') sendMessage(); };
+  messages.scrollTop = messages.scrollHeight;
+}
+
+function renderKanban() {
+  let columnsHtml = '';
+  KANBAN_COLUMNS.forEach(col => {
+    let cardsHtml = '';
+    col.cards.forEach(card => {
+      const cardClass = col.key === 'in-progress' ? 'in-progress'
+        : col.key === 'review' ? 'review'
+        : col.key === 'merged' ? 'done'
+        : col.key === 'backlog' ? 'backlog' : '';
+      const leadHtml = card.lead ? `<span class="lead">${escapeHtml(card.lead)}</span>` : '';
+      const actionHtml = card.action ? `<div class="card-action">${escapeHtml(card.action)}</div>` : '';
+      cardsHtml += `
+        <div class="kanban-card ${cardClass}">
+          <div class="card-header">
+            <span class="card-id">${escapeHtml(card.id)}</span>
+            ${leadHtml}
+          </div>
+          <div class="card-title">${escapeHtml(card.title)}</div>
+          ${actionHtml}
+        </div>
+      `;
+    });
+    columnsHtml += `
+      <div class="kanban-column">
+        <div class="kanban-column-header">
+          <span><span class="col-dot" style="background:${col.dot}"></span>${escapeHtml(col.name)}</span>
+          <span class="count">${col.count}</span>
+        </div>
+        <div class="kanban-cards">${cardsHtml || '<div style="color:var(--text-dim); font-size:11px; padding:8px;">Пусто</div>'}</div>
+      </div>
+    `;
+  });
+  return `<div class="kanban-container">${columnsHtml}</div>`;
+}
+
+// ============ BOTTOM PANEL ============
+
+function renderBottomTabs() {
+  document.querySelectorAll('.bottom-tab').forEach(el => {
+    el.classList.toggle('active', el.dataset.bottom === state.activeBottom);
+    el.onclick = () => {
+      state.activeBottom = el.dataset.bottom;
+      renderBottomTabs();
+      renderBottomContent();
+    };
+  });
+}
+
+function renderBottomContent() {
+  const content = document.getElementById('bottom-content');
+  if (state.bottomCollapsed) return;
+
+  if (state.activeBottom === 'terminal') {
+    content.innerHTML = `
+      <div class="terminal-line"><span class="prompt">➜</span> <span class="cmd">go test ./...</span></div>
+      <div class="terminal-line"><span class="ok">ok  </span> github.com/ozon/service1/src         2.14s</div>
+      <div class="terminal-line"><span class="err">FAIL</span> github.com/ozon/service1/src [build failed]</div>
+      <div class="terminal-line"><span class="prompt">➜</span> <span class="cmd">go build ./...</span></div>
+      <div class="terminal-line"><span class="ok">✓ build succeeded</span></div>
+      <div class="terminal-line"><span class="prompt">➜</span> <span class="cmd">go run main.go</span></div>
+      <div class="terminal-line"><span class="warn">Starting server on :8080...</span></div>
+    `;
+  } else if (state.activeBottom === 'problems') {
+    content.innerHTML = `
+      <div class="problem-line"><span class="sev err">error</span><span class="loc">handler.go:19</span><span class="msg">необработанная ошибка err (go vet: unhandled error)</span></div>
+      <div class="problem-line"><span class="sev warn">warning</span><span class="loc">handler.go:20</span><span class="msg">TODO: добавить валидацию</span></div>
+    `;
+  } else if (state.activeBottom === 'debug') {
+    content.innerHTML = `
+      <div class="terminal-line">Нет активной сессии отладки.</div>
+      <div class="terminal-line">Нажмите <span class="cmd">F5</span>, чтобы начать отладку.</div>
+    `;
+  } else if (state.activeBottom === 'output') {
+    content.innerHTML = `
+      <div class="terminal-line"><span class="dim">[LSP] gopls: connected, 2 projects</span></div>
+      <div class="terminal-line"><span class="dim">[LLM] local/ollama: qwen2.5-coder:14b loaded</span></div>
+      <div class="terminal-line"><span class="dim">[SSE] connected to dsh-server:7822</span></div>
+      <div class="terminal-line"><span class="dim">[Memory] 1247 записей, 38 shared, 12 normative</span></div>
+    `;
+  } else if (state.activeBottom === 'tests') {
+    content.innerHTML = renderTestTree(TEST_TREE);
+  }
+}
+
+// ============ ПРАВАЯ ПАНЕЛЬ ============
+
+function renderRightTabs() {
+  document.querySelectorAll('.right-tab').forEach(el => {
+    el.classList.toggle('active', el.dataset.right === state.activeRight);
+    el.onclick = () => {
+      state.activeRight = el.dataset.right;
+      renderRightTabs();
+      renderRightContent();
+    };
+  });
+}
+
+function renderRightContent() {
+  const content = document.getElementById('right-content');
+
+  if (state.activeRight === 'git') {
+    let filesHtml = '';
+    GIT_STATUS.files.forEach(f => {
+      const statusClass = f.status === 'M' ? 'status-m' : f.status === 'A' ? 'status-a' : 'status-d';
+      filesHtml += `
+        <div class="git-file" data-git-file="${f.path}">
+          <span class="${statusClass}">${f.status}</span>
+          <span class="path">${escapeHtml(f.path)}</span>
+        </div>
+      `;
+    });
+    content.innerHTML = `
+      <div class="git-branch">
+        <span>🌿</span>
+        <span class="branch-name">${escapeHtml(GIT_STATUS.branch)}</span>
+        <span class="ahead">↑${GIT_STATUS.ahead}</span>
+        <span class="behind">↓${GIT_STATUS.behind}</span>
+      </div>
+      <div class="section-title">Изменённые файлы (${GIT_STATUS.files.length})</div>
+      ${filesHtml}
+      <div class="section-title">Действия</div>
+      <div class="git-file"><span style="color:var(--green)">✓</span><span>Commit staged</span></div>
+      <div class="git-file"><span style="color:var(--accent)">↑</span><span>Push</span></div>
+      <div class="git-file"><span style="color:var(--text-dim)">↻</span><span>Fetch</span></div>
+    `;
+    content.querySelectorAll('[data-git-file]').forEach(el => {
+      el.onclick = () => openFile(el.dataset.gitFile);
+    });
+  }
+
+  if (state.activeRight === 'tracker') {
+    let issuesHtml = '';
+    TRACKER_ISSUES.forEach(issue => {
+      issuesHtml += `
+        <div class="tracker-issue">
+          <div class="issue-key">${escapeHtml(issue.key)} <span style="color:var(--text-dim); font-weight:normal;">${escapeHtml(issue.status)}</span></div>
+          <div class="issue-title">${escapeHtml(issue.title)}</div>
+          <div class="issue-meta">${escapeHtml(issue.assignee)} · ${escapeHtml(issue.priority)}</div>
+        </div>
+      `;
+    });
+    content.innerHTML = `
+      <div class="section-title">Внешний трекер (Jira/YouTrack)</div>
+      <div class="git-branch"><span>🔗</span><span class="branch-name">ozon.atlassian.net</span><span class="ahead">✓</span></div>
+      ${issuesHtml}
+      <div class="section-title">Синхронизация</div>
+      <div class="git-file"><span style="color:var(--green)">✓</span><span>Последняя синхронизация: 2 мин назад</span></div>
+      <div class="git-file"><span style="color:var(--accent)">↻</span><span>Синхронизировать сейчас</span></div>
+    `;
+  }
+
+  if (state.activeRight === 'db') {
+    let connsHtml = '';
+    DB_CONNECTIONS.forEach(c => {
+      connsHtml += `
+        <div class="db-conn">
+          <span class="status-dot dot-${c.status === 'running' ? 'running' : 'idle'}"></span>
+          <span class="db-name">${escapeHtml(c.name)}</span>
+          <span class="db-access">${escapeHtml(c.access)}</span>
+        </div>
+      `;
+    });
+    content.innerHTML = `
+      <div class="section-title">Коннекшены к БД</div>
+      ${connsHtml}
+      <div class="section-title">Запросы</div>
+      <div class="git-file"><span style="color:var(--accent)">▶</span><span>Новый запрос</span></div>
+      <div class="git-file"><span style="color:var(--text-dim)">📋</span><span>История запросов</span></div>
+    `;
+  }
+
+  if (state.activeRight === 'plugins') {
+    let pluginsHtml = '';
+    PLUGINS.forEach(p => {
+      pluginsHtml += `
+        <div class="plugin-item">
+          <span class="plugin-name">${escapeHtml(p.name)}</span>
+          <span class="plugin-status">${escapeHtml(p.status)}</span>
+        </div>
+      `;
+    });
+    content.innerHTML = `
+      <div class="section-title">Плагины</div>
+      ${pluginsHtml}
+      <div class="section-title">Управление</div>
+      <div class="git-file"><span style="color:var(--accent)">+</span><span>Установить плагин</span></div>
+      <div class="git-file"><span style="color:var(--text-dim)">⚙</span><span>Настройки плагинов</span></div>
+    `;
+  }
+}
+
+function renderAll() {
+  renderActivityBar();
+  renderSidebar();
+  renderTabs();
+  renderCenter();
+  renderBottomTabs();
+  renderBottomContent();
+  renderRightTabs();
+  renderRightContent();
+}
+
+document.getElementById('collapse-bottom').onclick = () => {
+  state.bottomCollapsed = !state.bottomCollapsed;
+  document.getElementById('bottom-panel').classList.toggle('collapsed', state.bottomCollapsed);
+  document.getElementById('collapse-bottom').textContent = state.bottomCollapsed ? '▸' : '▾';
+  renderBottomContent();
+};
+
+renderAll();
+openFile('backend/service1/src/handler.go');
+</script>
+</body>
+</html>
