@@ -1,0 +1,32 @@
+[
+  {
+    "provider": "local",
+    "path": "/Users/victor/projects/dsh-rust/studio/design/flux-v3/v3-01-focus-dark.png",
+    "model": "flux2-klein-4b",
+    "quantize": "4",
+    "steps": 4,
+    "width": 1440,
+    "height": 896,
+    "seed": 1454017792,
+    "bytes": 606717,
+    "seconds": 88.4,
+    "prompt": "Desktop application UI design concept for a premium AI-native workbench, main focus workspace. Layout: slim left vertical icon rail, compact project sidebar, central workspace with one large task card, an agent conversation thread made of rounded chat bubbles, and a code diff panel, a right rail with four agent cards with round avatars, a goal progress ring, and a human approval card with one prominent button, top bar with an empty omni search pill. Generous whitespace, large rounded corners, soft shadows, subtle glass, calm premium modern product design, clear hierarchy, icon-only navigation. All labels and captions are blank rounded horizontal bars; no letters, no words, no numbers, no pseudo-text, no logos, no watermark, no browser chrome, no device mockup, no photo of a screen, 16:10. Midnight indigo dark canvas with a warm cream right rail, soft sapphire blue accent, tiny mint and amber highlights, gentle inner glow on the active agent.",
+    "name": "v3-01-focus-dark",
+    "ok": true
+  },
+  {
+    "provider": "local",
+    "path": "/Users/victor/projects/dsh-rust/studio/design/flux-v3/v3-02-focus-light.png",
+    "model": "flux2-klein-4b",
+    "quantize": "4",
+    "steps": 4,
+    "width": 1440,
+    "height": 896,
+    "seed": 1348981366,
+    "bytes": 607714,
+    "seconds": 86.1,
+    "prompt": "Desktop application UI design concept for a premium AI-native workbench, main focus workspace. Layout: slim left vertical icon rail, compact project sidebar, central workspace with one large task card, an agent conversation thread made of rounded chat bubbles, and a code diff panel, a right rail with four agent cards with round avatars, a goal progress ring, and a human approval card with one prominent button, top bar with an empty omni search pill. Generous whitespace, large rounded corners, soft shadows, subtle glass, calm premium modern product design, clear hierarchy, icon-only navigation. All labels and captions are blank rounded horizontal bars; no letters, no words, no numbers, no pseudo-text, no logos, no watermark, no browser chrome, no device mockup, no photo of a screen, 16:10. Warm cream and paper-white canvas with deep ink blue left rail and dark typography blocks, cobalt blue accent, amber highlights, soft daylight studio feel, refined editorial calm.",
+    "name": "v3-02-focus-light",
+    "ok": true
+  }
+]
