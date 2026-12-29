@@ -525,3 +525,29 @@
   .v3-two-col, .v3-knowledge-grid, .v3-design-grid { grid-template-columns: 1fr; }
   .v3-editor { height: 55vh; }
 }
+
+/* test tree */
+
+.v3-test-summary { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.v3-test-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid var(--v3-line); border-radius: 999px; background: rgba(255, 255, 255, 0.035); font-size: 10px; color: var(--v3-dim); }
+.v3-test-pill strong { color: var(--v3-text); font-size: 11px; }
+.v3-test-pill.failed strong { color: var(--v3-red); }
+.v3-test-pill.passed strong { color: var(--v3-mint); }
+.v3-test-pill.running strong { color: var(--v3-amber); }
+.v3-test-card { overflow: hidden; }
+.v3-test-tree { padding: 6px 0; }
+.v3-test-row { width: 100%; display: flex; align-items: center; gap: 7px; min-height: 30px; border: none; background: transparent; color: var(--v3-dim); font: inherit; font-size: 11px; text-align: left; cursor: default; }
+.v3-test-row[aria-expanded] { cursor: pointer; }
+.v3-test-row:hover { background: rgba(255, 255, 255, 0.04); }
+.v3-test-row.package { color: var(--v3-text); font-weight: 650; }
+.v3-test-caret { width: 11px; flex-shrink: 0; color: rgba(255, 255, 255, 0.35); font-size: 10px; }
+.v3-test-status { width: 18px; height: 18px; flex-shrink: 0; display: grid; place-items: center; border-radius: 5px; font-size: 10px; font-weight: 800; }
+.v3-test-status.passed { color: var(--v3-mint); background: rgba(157, 226, 194, 0.1); }
+.v3-test-status.failed { color: var(--v3-red); background: rgba(240, 143, 159, 0.12); }
+.v3-test-status.running { color: var(--v3-amber); background: rgba(240, 194, 122, 0.1); }
+.v3-test-status.skipped { color: var(--v3-dim); background: rgba(255, 255, 255, 0.06); }
+.v3-test-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v3-test-type { flex-shrink: 0; padding: 1px 5px; border: 1px solid var(--v3-line); border-radius: 4px; color: var(--v3-dim); font-size: 8px; text-transform: uppercase; letter-spacing: 0.06em; }
+.v3-test-duration { margin-left: auto; flex-shrink: 0; color: rgba(255, 255, 255, 0.35); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; }
+.v3-test-reason { padding: 2px 12px 8px 34px; color: var(--v3-red); font-size: 10px; line-height: 1.45; }
+.v3-test-row.running .v3-test-status { animation: v3-pulse 1s infinite; }
