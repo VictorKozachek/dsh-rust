@@ -1,9 +1,20 @@
 import { useEffect, useRef, useState } from 'react'
 import './new-studio.css'
-import { SESSIONS, TEAM } from './data/mock'
-import type { ChatMessage, SessionsMap } from './types'
+import { FILES, SESSIONS, TEAM } from './data/mock'
+import type { ChatMessage, FileInfo, SessionsMap } from './types'
 
-type IconName = 'project' | 'tasks' | 'team' | 'design' | 'activity' | 'settings' | 'search'
+type IconName =
+  | 'project'
+  | 'tasks'
+  | 'team'
+  | 'design'
+  | 'activity'
+  | 'settings'
+  | 'search'
+  | 'folder'
+  | 'file'
+  | 'kanban'
+  | 'session'
 type Approval = 'pending' | 'approved' | 'rejected'
 
 const ICONS: Record<IconName, React.ReactNode> = {
@@ -52,6 +63,21 @@ const ICONS: Record<IconName, React.ReactNode> = {
       <path d="m16 16 4 4" />
     </>
   ),
+  folder: <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />,
+  file: (
+    <>
+      <path d="M6 3h8l4 4v14H6z" />
+      <path d="M14 3v4h4" />
+    </>
+  ),
+  kanban: (
+    <>
+      <rect x="3" y="4" width="5" height="16" rx="1" />
+      <rect x="10" y="4" width="5" height="10" rx="1" />
+      <rect x="17" y="4" width="4" height="13" rx="1" />
+    </>
+  ),
+  session: <circle cx="12" cy="12" r="6" />,
 }
 
 function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
@@ -81,14 +107,94 @@ const NAV: { id: string; label: string; icon: IconName }[] = [
   { id: 'settings', label: 'Настройки', icon: 'settings' },
 ]
 
-const WORKSPACES = [
-  { name: 'Backend / Service1', active: true },
-  { name: 'Backend / Service2', active: false },
-  { name: 'Frontend', active: false },
-  { name: 'Devops', active: false },
-]
+const PROJECT_OPTIONS = ['ОЗОН']
+const WORKSPACE_OPTIONS = ['Backend / Service1', 'Backend / Service2', 'Frontend', 'Devops']
+const WORKSPACE_NODE_IDS: Record<string, string> = {
+  'Backend / Service1': 'service1',
+  'Backend / Service2': 'service2',
+  Frontend: 'frontend',
+  Devops: 'devops',
+}
 
-const SESSION_ORDER = ['analyst', 'orchestrator', 'executor', 'reviewer', 'tester']
+type TreeKind = 'project' | 'folder' | 'file' | 'session' | 'kanban'
+
+interface TreeNode {
+  id: string
+  label: string
+  kind: TreeKind
+  path?: string
+  sessionId?: string
+  badge?: string
+  active?: boolean
+  children?: TreeNode[]
+}
+
+const projectFile = (id: string, label: string, path: string, active = false): TreeNode => ({
+  id,
+  label,
+  kind: 'file',
+  path,
+  active,
+})
+
+const projectSession = (id: string, sessionId: string): TreeNode => ({
+  id,
+  label: '',
+  kind: 'session',
+  sessionId,
+})
+
+const PROJECT_TREE: TreeNode = {
+  id: 'project',
+  label: 'ОЗОН',
+  kind: 'project',
+  children: [
+    projectSession('session-analyst', 'analyst'),
+    projectSession('session-manager', 'manager'),
+    {
+      id: 'backend',
+      label: 'Backend',
+      kind: 'folder',
+      children: [
+        {
+          id: 'service1',
+          label: 'Service1',
+          kind: 'folder',
+          children: [
+            { id: 'kanban', label: 'Kanban', kind: 'kanban', badge: '4' },
+            {
+              id: 'src',
+              label: 'src',
+              kind: 'folder',
+              children: [
+                projectFile('file-main', 'main.go', 'backend/service1/src/main.go'),
+                projectFile('file-handler', 'handler.go', 'backend/service1/src/handler.go', true),
+                projectFile('file-model', 'model.go', 'backend/service1/src/model.go'),
+              ],
+            },
+            projectFile('file-gomod', 'go.mod', 'backend/service1/go.mod'),
+            {
+              id: 'team',
+              label: 'Команда',
+              kind: 'folder',
+              children: [
+                projectSession('team-orchestrator', 'orchestrator'),
+                projectSession('team-executor', 'executor'),
+                projectSession('team-reviewer', 'reviewer'),
+                projectSession('team-tester', 'tester'),
+              ],
+            },
+          ],
+        },
+        { id: 'service2', label: 'Service2', kind: 'folder' },
+      ],
+    },
+    { id: 'frontend', label: 'Frontend', kind: 'folder' },
+    { id: 'devops', label: 'Devops', kind: 'folder', children: [{ id: 'deploy', label: 'Deploy', kind: 'folder' }] },
+  ],
+}
+
+const FILES_DATA = FILES as unknown as Record<string, FileInfo>
 const STATUS_LABEL: Record<string, string> = {
   running: 'работает',
   active: 'в работе',
@@ -142,33 +248,159 @@ function GoalRing({ value }: { value: number }) {
   )
 }
 
+
+function TreeRow({
+  node,
+  depth,
+  openNodes,
+  activeSessionId,
+  selectedFile,
+  activeWorkspaceId,
+  onToggle,
+  onSelectSession,
+  onOpenFile,
+}: {
+  node: TreeNode
+  depth: number
+  openNodes: Set<string>
+  activeSessionId: string
+  selectedFile: string
+  activeWorkspaceId: string
+  onToggle: (id: string) => void
+  onSelectSession: (id: string) => void
+  onOpenFile: (path: string) => void
+}) {
+  const hasChildren = Boolean(node.children?.length)
+  const isOpen = openNodes.has(node.id)
+  const session = node.sessionId ? SESSIONS_DATA[node.sessionId] : undefined
+  const label = node.label || session?.name || 'Сессия'
+  const selected =
+    (node.kind === 'file' && node.path === selectedFile) ||
+    (node.kind === 'session' && node.sessionId === activeSessionId)
+  const folderActive = node.kind === 'folder' && node.id === activeWorkspaceId
+
+  const handleClick = () => {
+    if (node.kind === 'file' && node.path) onOpenFile(node.path)
+    else if (node.kind === 'session' && node.sessionId) onSelectSession(node.sessionId)
+    else if (hasChildren) onToggle(node.id)
+  }
+
+  return (
+    <>
+      <div
+        className={`v3-tree-row ${node.kind} ${node.active || folderActive ? 'active' : ''} ${selected ? 'selected' : ''}`}
+        style={{ paddingLeft: 6 + depth * 13 }}
+        onClick={handleClick}
+        role="treeitem"
+        aria-expanded={hasChildren ? isOpen : undefined}
+        title={node.kind === 'kanban' ? 'Канбан: 4 задачи' : label}
+      >
+        <span className="v3-tree-caret">{hasChildren ? (isOpen ? '▾' : '▸') : ''}</span>
+        <span className="v3-tree-icon">
+          <Icon
+            name={
+              node.kind === 'project'
+                ? 'project'
+                : node.kind === 'folder'
+                  ? 'folder'
+                  : node.kind === 'file'
+                    ? 'file'
+                    : node.kind === 'kanban'
+                      ? 'kanban'
+                      : 'session'
+            }
+            size={13}
+          />
+        </span>
+        <span className="v3-tree-label">{label}</span>
+        {node.badge && <span className="v3-tree-badge">{node.badge}</span>}
+        {session && <span className={`v3-status-dot ${session.status}`} />}
+      </div>
+      {hasChildren && isOpen && node.children?.map((child) => (
+        <TreeRow
+          key={child.id}
+          node={child}
+          depth={depth + 1}
+          openNodes={openNodes}
+          activeSessionId={activeSessionId}
+          selectedFile={selectedFile}
+          activeWorkspaceId={activeWorkspaceId}
+          onToggle={onToggle}
+          onSelectSession={onSelectSession}
+          onOpenFile={onOpenFile}
+        />
+      ))}
+    </>
+  )
+}
+
 export default function NewStudioPage() {
   const [activeNav, setActiveNav] = useState('project')
-  const [messages, setMessages] = useState<ChatMessage[]>(() => [...SESSIONS_DATA.executor.messages])
+  const [project, setProject] = useState('ОЗОН')
+  const [workspace, setWorkspace] = useState('Backend / Service1')
+  const [activeSessionId, setActiveSessionId] = useState('executor')
+  const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>(() =>
+    Object.fromEntries(
+      Object.entries(SESSIONS_DATA).map(([sessionId, session]) => [sessionId, [...session.messages]]),
+    ),
+  )
   const [text, setText] = useState('')
   const [approval, setApproval] = useState<Approval>('pending')
+  const [openNodes, setOpenNodes] = useState<Set<string>>(
+    () => new Set(['project', 'backend', 'service1', 'src', 'team']),
+  )
+  const [selectedFile, setSelectedFile] = useState('backend/service1/src/handler.go')
+  const [previewFile, setPreviewFile] = useState<string | null>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
+  const activeSession = SESSIONS_DATA[activeSessionId]
+  const activeWorkspaceId = WORKSPACE_NODE_IDS[workspace] ?? 'service1'
+  const messages = messagesBySession[activeSessionId] ?? []
 
   useEffect(() => {
     const element = messagesRef.current
     if (element) element.scrollTop = element.scrollHeight
-  }, [messages.length])
+  }, [activeSessionId, messages.length])
+
+  const toggleNode = (nodeId: string) => {
+    setOpenNodes((previous) => {
+      const next = new Set(previous)
+      if (next.has(nodeId)) next.delete(nodeId)
+      else next.add(nodeId)
+      return next
+    })
+  }
+
+  const openFile = (path: string) => {
+    setSelectedFile(path)
+    setPreviewFile(path)
+  }
 
   const send = () => {
     const value = text.trim()
     if (!value) return
-    setMessages((previous) => [...previous, { author: 'Вы', text: value, time: timeNow(), type: 'user' }])
+    const sessionId = activeSessionId
+    const author = SESSIONS_DATA[sessionId]?.name ?? 'Агент'
+    setMessagesBySession((previous) => ({
+      ...previous,
+      [sessionId]: [
+        ...(previous[sessionId] ?? []),
+        { author: 'Вы', text: value, time: timeNow(), type: 'user' },
+      ],
+    }))
     setText('')
     window.setTimeout(() => {
-      setMessages((previous) => [
+      setMessagesBySession((previous) => ({
         ...previous,
-        {
-          author: 'Исполнитель',
-          text: `Принял: «${value}». Работаю над этим.`,
-          time: timeNow(),
-          type: 'agent',
-        },
-      ])
+        [sessionId]: [
+          ...(previous[sessionId] ?? []),
+          {
+            author,
+            text: `Принял: «${value}». Работаю над этим.`,
+            time: timeNow(),
+            type: 'agent',
+          },
+        ],
+      }))
     }, 700)
   }
 
@@ -186,9 +418,23 @@ export default function NewStudioPage() {
             </div>
           </div>
           <div className="v3-breadcrumb">
-            <span>ОЗОН</span>
+            <select
+              className="v3-select"
+              aria-label="Проект"
+              value={project}
+              onChange={(event) => setProject(event.target.value)}
+            >
+              {PROJECT_OPTIONS.map((option) => <option key={option}>{option}</option>)}
+            </select>
             <span className="v3-breadcrumb-sep">/</span>
-            <span className="v3-breadcrumb-muted">Backend · Service1</span>
+            <select
+              className="v3-select v3-select-workspace"
+              aria-label="Воркспейс"
+              value={workspace}
+              onChange={(event) => setWorkspace(event.target.value)}
+            >
+              {WORKSPACE_OPTIONS.map((option) => <option key={option}>{option}</option>)}
+            </select>
           </div>
           <label className="v3-search">
             <Icon name="search" size={16} />
@@ -225,28 +471,19 @@ export default function NewStudioPage() {
             <div className="v3-project-title">ОЗОН</div>
             <div className="v3-panel-sub">Рабочее пространство</div>
 
-            <div className="v3-section-label">ПРОСТРАНСТВО</div>
-            <div className="v3-workspace-list">
-              {WORKSPACES.map((workspace) => (
-                <div key={workspace.name} className={`v3-workspace ${workspace.active ? 'active' : ''}`}>
-                  <span className="v3-workspace-dot" />
-                  <span>{workspace.name}</span>
-                </div>
-              ))}
-            </div>
-
-            <div className="v3-section-label">СЕССИИ</div>
-            <div className="v3-session-list">
-              {SESSION_ORDER.map((sessionId) => {
-                const session = SESSIONS_DATA[sessionId]
-                if (!session) return null
-                return (
-                  <div key={sessionId} className="v3-session">
-                    <span className={`v3-status-dot ${session.status}`} />
-                    <span>{session.name}</span>
-                  </div>
-                )
-              })}
+            <div className="v3-section-label">ДЕРЕВО ПРОЕКТА</div>
+            <div className="v3-tree" role="tree" aria-label="Дерево проекта ОЗОН">
+              <TreeRow
+                node={PROJECT_TREE}
+                depth={0}
+                openNodes={openNodes}
+                activeSessionId={activeSessionId}
+                selectedFile={selectedFile}
+                activeWorkspaceId={activeWorkspaceId}
+                onToggle={toggleNode}
+                onSelectSession={setActiveSessionId}
+                onOpenFile={openFile}
+              />
             </div>
 
             <div className="v3-project-foot">
@@ -273,7 +510,7 @@ export default function NewStudioPage() {
             <section className="v3-card v3-chat-card">
               <div className="v3-card-head">
                 <span>Диалог с агентом</span>
-                <span className="v3-card-meta">@Исполнитель</span>
+                <span className="v3-card-meta">@{activeSession?.name ?? 'Агент'}</span>
               </div>
               <div className="v3-messages" ref={messagesRef}>
                 {messages.map((message, index) => (
@@ -380,6 +617,31 @@ export default function NewStudioPage() {
           </aside>
         </div>
       </div>
+
+      {previewFile && FILES_DATA[previewFile] && (
+        <div className="v3-modal-backdrop" onClick={() => setPreviewFile(null)}>
+          <div
+            className="v3-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Файл ${FILES_DATA[previewFile].name}`}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="v3-modal-head">
+              <div>
+                <div className="v3-kicker">Файл</div>
+                <div className="v3-modal-title">{FILES_DATA[previewFile].name}</div>
+              </div>
+              <button type="button" className="v3-modal-close" onClick={() => setPreviewFile(null)} aria-label="Закрыть">
+                ×
+              </button>
+            </div>
+            <div className="v3-modal-path">{previewFile}</div>
+            <pre className="v3-modal-code">{FILES_DATA[previewFile].content}</pre>
+            <div className="v3-modal-hint">Превью файла из мока; редактор — следующий шаг.</div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
