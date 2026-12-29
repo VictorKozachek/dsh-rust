@@ -46,6 +46,7 @@ type ModalKind = 'rule' | 'skill' | 'goal' | 'task' | 'palette' | 'project' | 'w
 type ProjectEntry = { name: string; workspaces: string[]; description?: string; idea?: string; directory?: string }
 type WorkspaceProposal = { id: string; name: string; folder: string; description: string; team: string[] }
 type ProjectAnalysis = { project: string; idea: string; proposals: WorkspaceProposal[] }
+type PaletteItem = { label: string; hint: string; run: () => void }
 type StoredState = {
   version?: number
   projects?: ProjectEntry[]
@@ -301,6 +302,11 @@ const EN: Record<string, string> = {
   'Проект, команды, файлы и действия': 'Project, teams, files and actions', 'Поиск': 'Search',
   'Экран, файл, проект, воркспейс, команда, действие...': 'Screen, file, project, workspace, team, action...',
   'Действия — это операции; команда — это агенты воркспейса.': 'Actions are operations; a team is the workspace agents.',
+  'Файл, проект... или > действия, # текст, @ символы': 'File, project... or > actions, # text, @ symbols',
+  'Ничего не найдено': 'Nothing found', 'Режим действий: введите название команды.': 'Actions mode: type a command name.',
+  'Поиск по тексту файлов.': 'Search text in files.', 'Символы текущего файла.': 'Symbols in the current file.',
+  '> — действия, # — текст в файлах, @ — символы. Команда — это агенты воркспейса.': '> — actions, # — text in files, @ — symbols. A team is the workspace agents.',
+  'текст': 'text', 'символ': 'symbol',
   'проект': 'project', 'воркспейс': 'workspace', 'команда': 'team', 'агент': 'agent', 'экран': 'screen', 'действие': 'action', 'файл': 'file', 'чат': 'chat',
   'Цель команде': 'Team goal', 'Правило команде': 'Team rule', 'Скилл команде': 'Team skill',
   'Донайм бота': 'Hire bot', 'MCP-сервер': 'MCP server',
@@ -1966,6 +1972,31 @@ export default function NewStudioPage() {
     </>
   )
 
+  const paletteQuery = modal === 'palette' ? form.title.trim() : ''
+  const paletteMode = paletteQuery.startsWith('>') ? 'commands' : paletteQuery.startsWith('#') ? 'text' : paletteQuery.startsWith('@') ? 'symbols' : 'default'
+  const paletteTerm = paletteMode === 'default' ? paletteQuery.trim().toLowerCase() : paletteQuery.slice(1).trim().toLowerCase()
+  const palettePath = activeTab?.file ?? selectedFile
+  const paletteFile = FILES_DATA[palettePath]
+  const paletteContent = fileContents[palettePath] ?? paletteFile?.content ?? ''
+  const paletteTextResults: PaletteItem[] = paletteMode === 'text' && paletteTerm.length > 0
+    ? Object.entries(fileContents).flatMap(([path, content]) => {
+        const name = FILES_DATA[path]?.name ?? path.split('/').pop() ?? path
+        return content.split('\n').flatMap((line, index): PaletteItem[] => {
+          if (!line.toLowerCase().includes(paletteTerm)) return []
+          return [{ label: `${name}:${index + 1} · ${line.trim().slice(0, 90)}`, hint: 'текст', run: () => openFile(path) }]
+        })
+      }).slice(0, 60)
+    : []
+  const paletteSymbolItems: PaletteItem[] = paletteMode === 'symbols'
+    ? Array.from(paletteContent.matchAll(/^\s*(?:func(?:\s*\([^)]*\))?\s+([A-Za-z_]\w*)|function\s+([A-Za-z_]\w*)|class\s+([A-Za-z_]\w*)|type\s+([A-Za-z_]\w*))/gm))
+        .map((match): PaletteItem => {
+          const name = match[1] || match[2] || match[3] || match[4]
+          return { label: `${name}`, hint: 'символ', run: () => openFile(palettePath) }
+        })
+        .filter((item) => item.label.toLowerCase().includes(paletteTerm))
+        .slice(0, 30)
+    : []
+
   const modalContextLabel = modal === 'goal' ? 'Цель для команды'
     : modal === 'rule' ? 'Правило для команды'
       : modal === 'skill' ? 'Скилл для команды'
@@ -2499,9 +2530,26 @@ export default function NewStudioPage() {
                     autoFocus
                     value={form.title}
                     onChange={(event) => setForm((previous) => ({ ...previous, title: event.target.value }))}
-                    placeholder={tr('Экран, файл, проект, воркспейс, команда, действие...')}
+                    placeholder={tr('Файл, проект... или > действия, # текст, @ символы')}
                   />
                 </div>
+                <div className="v3-palette-hints">
+                  <button type="button" onClick={() => { setForm((previous) => ({ ...previous, title: '> ' })); requestAnimationFrame(() => (document.querySelector('.v3-palette-search input') as HTMLInputElement | null)?.focus()) }}>&gt; действия</button>
+                  <button type="button" onClick={() => { setForm((previous) => ({ ...previous, title: '# ' })); requestAnimationFrame(() => (document.querySelector('.v3-palette-search input') as HTMLInputElement | null)?.focus()) }}># текст в файлах</button>
+                  <button type="button" onClick={() => { setForm((previous) => ({ ...previous, title: '@ ' })); requestAnimationFrame(() => (document.querySelector('.v3-palette-search input') as HTMLInputElement | null)?.focus()) }}>@ символы</button>
+                </div>
+                {paletteMode === 'text' || paletteMode === 'symbols' ? (
+                  <div className="v3-palette-list">
+                    {(paletteMode === 'text' ? paletteTextResults : paletteSymbolItems).length === 0 ? (
+                      <div className="v3-palette-empty">{tr('Ничего не найдено')}</div>
+                    ) : (paletteMode === 'text' ? paletteTextResults : paletteSymbolItems).map((item, index) => (
+                      <button type="button" key={`${item.label}-${index}`} className="v3-palette-row" onClick={() => { closeModal(); item.run() }}>
+                        <span>{item.label}</span>
+                        <span className="v3-palette-hint">{tr(item.hint)}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
                 <div className="v3-palette-list">
                   {[
                     { label: 'Фокус задачи', hint: 'экран', run: () => openScreen('focus') },
@@ -2552,7 +2600,11 @@ export default function NewStudioPage() {
                       run: () => openChat(sessionId),
                     })),
                   ]
-                    .filter((item) => `${item.label} ${item.hint}`.toLowerCase().includes(form.title.trim().toLowerCase()))
+                    .filter((item) => {
+                      if (!`${item.label} ${item.hint}`.toLowerCase().includes(paletteTerm)) return false
+                      if (paletteMode === 'commands') return item.hint === 'действие' || item.hint === 'экран'
+                      return item.hint !== 'действие'
+                    })
                     .map((item, index) => (
                       <button
                         type="button"
@@ -2568,7 +2620,13 @@ export default function NewStudioPage() {
                       </button>
                     ))}
                 </div>
-                <div className="v3-palette-foot">{tr('Действия — это операции; команда — это агенты воркспейса.')}</div>
+                )}
+                <div className="v3-palette-foot">
+                  {paletteMode === 'commands' ? tr('Режим действий: введите название команды.')
+                    : paletteMode === 'text' ? tr('Поиск по тексту файлов.')
+                      : paletteMode === 'symbols' ? tr('Символы текущего файла.')
+                        : tr('> — действия, # — текст в файлах, @ — символы. Команда — это агенты воркспейса.')}
+                </div>
               </>
             ) : (
               <>
