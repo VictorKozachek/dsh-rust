@@ -38,8 +38,9 @@ type IconName =
   | 'tests'
   | 'plus'
   | 'mcp'
+  | 'stats'
 type Approval = 'pending' | 'approved' | 'rejected'
-type ScreenKind = 'focus' | 'editor' | 'chat' | 'kanban' | 'team' | 'tests' | 'rules' | 'design' | 'tools' | 'mcp' | 'activity' | 'settings'
+type ScreenKind = 'focus' | 'editor' | 'chat' | 'kanban' | 'team' | 'tests' | 'rules' | 'design' | 'tools' | 'mcp' | 'stats' | 'activity' | 'settings'
 type AppTab = { id: string; kind: ScreenKind; title: string; file?: string; sessionId?: string }
 type ModalKind = 'rule' | 'skill' | 'goal' | 'task' | 'palette' | 'project' | 'workspace' | 'bot' | 'mcp' | 'analysis'
 type ProjectEntry = { name: string; workspaces: string[]; description?: string; idea?: string; directory?: string }
@@ -151,6 +152,11 @@ const ICONS: Record<IconName, React.ReactNode> = {
       <path d="M12 18v3" />
     </>
   ),
+  stats: (
+    <>
+      <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />
+    </>
+  ),
   focus: (
     <>
       <circle cx="12" cy="12" r="7" />
@@ -195,6 +201,7 @@ const NAV: { id: ScreenKind; label: string; icon: IconName }[] = [
   { id: 'design', label: 'Дизайн', icon: 'design' },
   { id: 'tools', label: 'Инструменты', icon: 'tools' },
   { id: 'mcp', label: 'MCP', icon: 'mcp' },
+  { id: 'stats', label: 'Статистика', icon: 'stats' },
   { id: 'activity', label: 'Лента', icon: 'activity' },
   { id: 'settings', label: 'Настройки', icon: 'settings' },
 ]
@@ -210,6 +217,7 @@ const SCREEN_TITLES: Record<ScreenKind, string> = {
   design: 'Дизайн',
   tools: 'Инструменты',
   mcp: 'MCP',
+  stats: 'Статистика',
   activity: 'Лента',
   settings: 'Настройки',
 }
@@ -243,6 +251,7 @@ interface TreeNode {
   badge?: string
   active?: boolean
   action?: TreeAction
+  workspace?: string
   children?: TreeNode[]
 }
 
@@ -313,6 +322,10 @@ const EN: Record<string, string> = {
   'Команда или URL': 'Command or URL',
   'В воркспейс': 'Into workspace', 'В проект': 'Into project',
   'Хранилище': 'Storage', 'Недоступно': 'Unavailable',
+  'Статистика': 'Statistics', 'Подпроекты': 'Subprojects', 'Средний прогресс целей': 'Average goal progress',
+  'Воркспейсов': 'Workspaces', 'Агентов': 'Agents', 'Целей': 'Goals', 'Задач': 'Tasks',
+  'Подключённых MCP': 'Connected MCP', 'Исполнитель': 'Assignee', 'Не назначен': 'Unassigned', 'Колонка': 'Column',
+  'Прогресс': 'Progress', 'Нет воркспейсов': 'No workspaces',
   'Цель для команды': 'Goal for team', 'Правило для команды': 'Rule for team', 'Скилл для команды': 'Skill for team',
   'Бот для команды': 'Bot for team', 'MCP для воркспейса': 'MCP for workspace', 'Задача для воркспейса': 'Task for workspace',
   'агентов': 'agents', 'не создана': 'not created',
@@ -375,11 +388,11 @@ const PROJECT_TREE: TreeNode = {
             },
           ],
         },
-        { id: 'service2', label: 'Service2', kind: 'folder' },
+        { id: 'service2', label: 'Service2', kind: 'folder', workspace: 'Backend / Service2' },
       ],
     },
-    { id: 'frontend', label: 'Frontend', kind: 'folder' },
-    { id: 'devops', label: 'Devops', kind: 'folder', children: [{ id: 'deploy', label: 'Deploy', kind: 'folder' }] },
+    { id: 'frontend', label: 'Frontend', kind: 'folder', workspace: 'Frontend' },
+    { id: 'devops', label: 'Devops', kind: 'folder', workspace: 'Devops', children: [{ id: 'deploy', label: 'Deploy', kind: 'folder' }] },
   ],
 }
 
@@ -389,6 +402,7 @@ const workspaceNode = (workspaceName: string, index: number): TreeNode => ({
   id: `ws-${index}-${slug(workspaceName)}`,
   label: workspaceName,
   kind: 'folder',
+  workspace: workspaceName,
   children: [
     { id: `ws-${index}-${slug(workspaceName)}-kanban`, label: 'Kanban', kind: 'kanban', badge: '0' },
     { id: `ws-${index}-${slug(workspaceName)}-src`, label: 'src', kind: 'folder' },
@@ -540,10 +554,11 @@ const EMPTY_KANBAN: KanbanColumn[] = COLUMNS_DATA.map((column) => ({ ...column, 
 function workspaceSetter<T>(
   setMap: Dispatch<SetStateAction<Record<string, T[]>>>,
   workspace: string,
+  fallback: T[] = [],
 ): Dispatch<SetStateAction<T[]>> {
   return (value) => {
     setMap((previous) => {
-      const current = previous[workspace] ?? []
+      const current = previous[workspace] ?? fallback
       const next = typeof value === 'function' ? (value as (previous: T[]) => T[])(current) : value
       return { ...previous, [workspace]: next }
     })
@@ -617,6 +632,8 @@ function TreeRow({
   onOpenFile,
   onOpenScreen,
   onAction,
+  activeWorkspace,
+  onSelectWorkspace,
 }: {
   node: TreeNode
   depth: number
@@ -629,6 +646,8 @@ function TreeRow({
   onOpenFile: (path: string) => void
   onOpenScreen: (kind: ScreenKind) => void
   onAction: (action: TreeAction) => void
+  activeWorkspace: string
+  onSelectWorkspace: (workspace: string) => void
 }) {
   const hasChildren = Boolean(node.children?.length)
   const isOpen = openNodes.has(node.id)
@@ -636,7 +655,8 @@ function TreeRow({
   const label = node.label || session?.name || 'Сессия'
   const selected =
     (node.kind === 'file' && node.path === selectedFile) ||
-    (node.kind === 'session' && node.sessionId === activeSessionId)
+    (node.kind === 'session' && node.sessionId === activeSessionId) ||
+    (Boolean(node.workspace) && node.workspace === activeWorkspace)
   const folderActive = node.kind === 'folder' && node.id === activeWorkspaceId
 
   const handleClick = () => {
@@ -644,6 +664,10 @@ function TreeRow({
     else if (node.kind === 'session' && node.sessionId) onSelectSession(node.sessionId)
     else if (node.kind === 'kanban') onOpenScreen('kanban')
     else if (node.kind === 'action' && node.action) onAction(node.action)
+    else if (node.workspace) {
+      onSelectWorkspace(node.workspace)
+      if (!isOpen && hasChildren) onToggle(node.id)
+    }
     else if (hasChildren) onToggle(node.id)
   }
 
@@ -655,7 +679,7 @@ function TreeRow({
         onClick={handleClick}
         role="treeitem"
         aria-expanded={hasChildren ? isOpen : undefined}
-        title={node.kind === 'kanban' ? 'Канбан: 4 задачи' : label}
+        title={node.workspace ? `Воркспейс: ${node.workspace}` : node.kind === 'kanban' ? 'Канбан: 4 задачи' : label}
       >
         <span className="v3-tree-caret">{hasChildren ? (isOpen ? '▾' : '▸') : ''}</span>
         <span className="v3-tree-icon">
@@ -694,6 +718,8 @@ function TreeRow({
           onOpenFile={onOpenFile}
           onOpenScreen={onOpenScreen}
           onAction={onAction}
+          activeWorkspace={activeWorkspace}
+          onSelectWorkspace={onSelectWorkspace}
         />
       ))}
     </>
@@ -788,7 +814,7 @@ export default function NewStudioPage() {
     'Backend / Service1': MCP_INITIAL.map((server) => ({ ...server, tools: [...server.tools] })),
   }))
   const [modal, setModal] = useState<ModalKind | null>(null)
-  const [form, setForm] = useState({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio', idea: '', folder: '', team: [] as string[] })
+  const [form, setForm] = useState({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio', idea: '', folder: '', team: [] as string[], assignee: '' })
   const folderInputRef = useRef<HTMLInputElement>(null)
   const [knowledgeTab, setKnowledgeTab] = useState<'rules' | 'skills'>('rules')
   const [toolTab, setToolTab] = useState<'git' | 'tracker' | 'db' | 'plugins' | 'services' | 'tests'>('git')
@@ -811,7 +837,7 @@ export default function NewStudioPage() {
   const setGoals = workspaceSetter(setGoalsByWorkspace, workspace)
   const setRules = workspaceSetter(setRulesByWorkspace, workspace)
   const setSkills = workspaceSetter(setSkillsByWorkspace, workspace)
-  const setKanban = workspaceSetter(setKanbanByWorkspace, workspace)
+  const setKanban = workspaceSetter(setKanbanByWorkspace, workspace, EMPTY_KANBAN)
   const setServices = workspaceSetter(setServicesByWorkspace, workspace)
   const projectTree = buildProjectTree(project, workspaceOptions)
   const activeWorkspaceId = WORKSPACE_NODE_IDS[workspace] ?? `ws-${workspaceOptions.indexOf(workspace)}-${slug(workspace)}`
@@ -955,7 +981,7 @@ export default function NewStudioPage() {
   }
 
   const openCreate = (kind: ModalKind) => {
-    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio', idea: '', folder: '', team: kind === 'workspace' ? ['Аналитик', 'Исполнитель', 'Ревьювер'] : [] })
+    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio', idea: '', folder: '', team: kind === 'workspace' ? ['Аналитик', 'Исполнитель', 'Ревьювер'] : [], assignee: '' })
     setModal(kind)
   }
 
@@ -983,7 +1009,7 @@ export default function NewStudioPage() {
 
   const closeModal = () => {
     setModal(null)
-    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio', idea: '', folder: '', team: [] })
+    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio', idea: '', folder: '', team: [], assignee: '' })
     if (modal === 'analysis') {
       setProjectAnalysis(null)
       setSelectedProposals([])
@@ -1051,6 +1077,11 @@ export default function NewStudioPage() {
     setSelectedProposals([])
     setModal(null)
     openScreen('team')
+  }
+
+  const selectProject = (nextProject: string) => {
+    setProject(nextProject)
+    switchWorkspace(projects.find((item) => item.name === nextProject)?.workspaces[0] ?? '')
   }
 
   const switchWorkspace = (next: string) => {
@@ -1208,7 +1239,7 @@ export default function NewStudioPage() {
                 ...column,
                 cards: [
                   ...column.cards,
-                  { id: `#K-${String(Date.now()).slice(-3)}`, title, lead: null, action: null },
+                  { id: `#K-${String(Date.now()).slice(-3)}`, title, lead: form.assignee || null, action: null },
                 ],
               }
             : column,
@@ -1368,6 +1399,7 @@ export default function NewStudioPage() {
     design: 'design',
     tools: 'tools',
     mcp: 'mcp',
+    stats: 'stats',
     activity: 'activity',
     settings: 'settings',
   }
@@ -1472,6 +1504,12 @@ export default function NewStudioPage() {
           <div className="v3-subtitle">{kanban.reduce((sum, column) => sum + column.cards.length, 0)} карточек на доске · {workspace}</div>
         </div>
         <div className="v3-head-meta">
+          <label className="v3-task-team">
+            <span>{tr('Команда')}</span>
+            <select value={workspace} onChange={(event) => switchWorkspace(event.target.value)}>
+              {workspaceOptions.map((option) => <option key={option}>{option}</option>)}
+            </select>
+          </label>
           <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('task')}>{tr('＋ Новая задача')}</button>
         </div>
       </div>
@@ -1751,6 +1789,85 @@ export default function NewStudioPage() {
     </>
   )
 
+  const renderStats = () => {
+    const projectStats = projects.map((item) => {
+      const workspaces = item.workspaces.map((name) => {
+        const wsGoals = goalsByWorkspace[name] ?? []
+        const wsTasks = (kanbanByWorkspace[name] ?? []).flatMap((column) => column.cards)
+        const wsProgress = wsGoals.length > 0 ? Math.round(wsGoals.reduce((sum, goal) => sum + goal.progress, 0) / wsGoals.length) : null
+        return {
+          name,
+          folder: workspaceFolders[name] ?? '—',
+          team: teamsByWorkspace[name]?.length ?? 0,
+          goals: wsGoals.length,
+          tasks: wsTasks.length,
+          mcp: (mcpByWorkspace[name] ?? []).filter((server) => server.status === 'connected').length,
+          progress: wsProgress,
+        }
+      })
+      const allGoals = item.workspaces.flatMap((name) => goalsByWorkspace[name] ?? [])
+      return {
+        name: item.name,
+        description: item.description,
+        workspaces,
+        team: workspaces.reduce((sum, workspace) => sum + workspace.team, 0),
+        goals: allGoals.length,
+        tasks: workspaces.reduce((sum, workspace) => sum + workspace.tasks, 0),
+        mcp: workspaces.reduce((sum, workspace) => sum + workspace.mcp, 0),
+        progress: allGoals.length > 0 ? Math.round(allGoals.reduce((sum, goal) => sum + goal.progress, 0) / allGoals.length) : null,
+      }
+    })
+    const current = projectStats.find((item) => item.name === project) ?? projectStats[0]
+    return (
+      <>
+        <div className="v3-main-head">
+          <div>
+            <div className="v3-kicker">{tr('Проект')}</div>
+            <h1 className="v3-title">{tr('Статистика')}</h1>
+            <div className="v3-subtitle">Проект и подпроекты: команды, цели, задачи, MCP</div>
+          </div>
+        </div>
+        <div className="v3-stats-grid">
+          {projectStats.map((item) => (
+            <button type="button" className={`v3-card v3-stat-card ${item.name === project ? 'active' : ''}`} key={item.name} onClick={() => selectProject(item.name)}>
+              <div className="v3-stat-card-head"><strong>{item.name}</strong><span>{item.workspaces.length} {tr('Воркспейсов')}</span></div>
+              {item.description && <div className="v3-stat-desc">{item.description}</div>}
+              <div className="v3-stat-metrics">
+                <span><small>{tr('Агентов')}</small><strong>{item.team}</strong></span>
+                <span><small>{tr('Целей')}</small><strong>{item.goals}</strong></span>
+                <span><small>{tr('Задач')}</small><strong>{item.tasks}</strong></span>
+                <span><small>{tr('Подключённых MCP')}</small><strong>{item.mcp}</strong></span>
+              </div>
+              <div className="v3-stat-progress-row"><span>{tr('Средний прогресс целей')}</span><strong>{item.progress === null ? '—' : `${item.progress}%`}</strong></div>
+              <div className="v3-stat-bar"><i style={{ width: `${item.progress ?? 0}%` }} /></div>
+            </button>
+          ))}
+        </div>
+        {current && (
+          <section className="v3-card v3-stat-subprojects">
+            <div className="v3-card-head"><span>{tr('Подпроекты')} · {current.name}</span><span className="v3-card-meta">{current.workspaces.length} {tr('Воркспейсов')}</span></div>
+            {current.workspaces.length === 0 ? (
+              <div className="v3-team-empty">{tr('Нет воркспейсов')}</div>
+            ) : (
+              <div className="v3-stat-workspace-list">
+                {current.workspaces.map((workspace) => (
+                  <button type="button" className="v3-stat-workspace" key={workspace.name} onClick={() => { switchWorkspace(workspace.name); openScreen('kanban') }}>
+                    <span className="v3-stat-ws-name"><strong>{workspace.name}</strong><small>{workspace.folder}</small></span>
+                    <span><small>{tr('Агентов')}</small><strong>{workspace.team}</strong></span>
+                    <span><small>{tr('Целей')}</small><strong>{workspace.goals}</strong></span>
+                    <span><small>{tr('Задач')}</small><strong>{workspace.tasks}</strong></span>
+                    <span><small>MCP</small><strong>{workspace.mcp}</strong></span>
+                    <span className="v3-stat-ws-progress"><small>{tr('Прогресс')}</small><strong>{workspace.progress === null ? '—' : `${workspace.progress}%`}</strong></span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+      </>
+    )
+  }
+
   const renderTests = () => {
     const results = countTestResults(TEST_DATA)
     return (
@@ -1889,31 +2006,6 @@ export default function NewStudioPage() {
               <div className="v3-brand-sub">AI-native workspace</div>
             </div>
           </div>
-          <div className="v3-breadcrumb">
-            <select
-              className="v3-select"
-              aria-label="Проект"
-              value={project}
-              onChange={(event) => {
-                const nextProject = event.target.value
-                setProject(nextProject)
-                switchWorkspace(projects.find((item) => item.name === nextProject)?.workspaces[0] ?? '')
-              }}
-            >
-              {projectOptions.map((option) => <option key={option}>{option}</option>)}
-            </select>
-            <span className="v3-breadcrumb-sep">/</span>
-            <select
-              className="v3-select v3-select-workspace"
-              aria-label="Воркспейс"
-              value={workspace}
-              title={workspaceFolders[workspace] ? `Папка: ${workspaceFolders[workspace]}` : undefined}
-              onChange={(event) => switchWorkspace(event.target.value)}
-            >
-              {workspaceOptions.map((option) => <option key={option}>{option}</option>)}
-            </select>
-            <button type="button" className="v3-workspace-add" title="Добавить воркспейс" aria-label="Добавить воркспейс" onClick={() => openCreate('workspace')}>＋</button>
-          </div>
           <label className="v3-search">
             <Icon name="search" size={16} />
             <input
@@ -1925,11 +2017,6 @@ export default function NewStudioPage() {
             />
           </label>
           <div className="v3-top-right">
-            <div className="v3-top-goal">
-              <span>{tr('Цель')}</span>
-              <strong>{primaryGoal ? `${primaryGoal.progress}%` : '—'}</strong>
-            </div>
-            <button type="button" className="v3-top-action" onClick={() => openCreate('task')}>{tr('＋ Задача')}</button>
             <div className="v3-avatar v3-avatar-user">В</div>
           </div>
         </header>
@@ -1984,7 +2071,14 @@ export default function NewStudioPage() {
 
           <aside className="v3-projects">
             <div className="v3-kicker">{tr('Проект')}</div>
-            <div className="v3-project-title">{project}</div>
+            <select
+              className="v3-project-title v3-project-select"
+              aria-label={tr('Проект')}
+              value={project}
+              onChange={(event) => selectProject(event.target.value)}
+            >
+              {projectOptions.map((option) => <option key={option}>{option}</option>)}
+            </select>
             <div className="v3-panel-sub">{tr('Рабочее пространство')}</div>
             <div className="v3-project-actions">
               <button type="button" onClick={() => openCreate('workspace')}>＋ {tr('Воркспейс')}</button>
@@ -2016,6 +2110,8 @@ export default function NewStudioPage() {
                   onOpenFile={openFile}
                   onOpenScreen={openScreen}
                   onAction={handleTreeAction}
+                  activeWorkspace={workspace}
+                  onSelectWorkspace={switchWorkspace}
                 />
               </div>
             )}
@@ -2091,7 +2187,7 @@ export default function NewStudioPage() {
               ))}
             </div>}
               </>
-            ) : activeKind === 'editor' ? renderEditor() : activeKind === 'chat' ? renderChat() : activeKind === 'kanban' ? renderKanban() : activeKind === 'team' ? renderTeam() : activeKind === 'rules' ? renderKnowledge() : activeKind === 'design' ? renderDesign() : activeKind === 'tools' ? renderTools() : activeKind === 'mcp' ? renderMcp() : activeKind === 'tests' ? renderTests() : activeKind === 'activity' ? renderActivity() : renderSettings()}
+            ) : activeKind === 'editor' ? renderEditor() : activeKind === 'chat' ? renderChat() : activeKind === 'kanban' ? renderKanban() : activeKind === 'team' ? renderTeam() : activeKind === 'rules' ? renderKnowledge() : activeKind === 'design' ? renderDesign() : activeKind === 'tools' ? renderTools() : activeKind === 'mcp' ? renderMcp() : activeKind === 'stats' ? renderStats() : activeKind === 'tests' ? renderTests() : activeKind === 'activity' ? renderActivity() : renderSettings()}
           </main>
 
           <aside className="v3-team">
@@ -2555,12 +2651,23 @@ export default function NewStudioPage() {
                       </select>
                     </label>
                   ) : modal === 'task' ? (
-                    <label className="v3-field">
-                      Колонка
-                      <select value={form.column} onChange={(event) => setForm((previous) => ({ ...previous, column: event.target.value }))}>
-                        {kanban.map((column) => <option key={column.key} value={column.key}>{column.name}</option>)}
-                      </select>
-                    </label>
+                    <>
+                      <label className="v3-field">
+                        {tr('Колонка')}
+                        <select value={form.column} onChange={(event) => setForm((previous) => ({ ...previous, column: event.target.value }))}>
+                          {kanban.map((column) => <option key={column.key} value={column.key}>{column.name}</option>)}
+                        </select>
+                      </label>
+                      <label className="v3-field">
+                        {tr('Исполнитель')}
+                        <select value={form.assignee} onChange={(event) => setForm((previous) => ({ ...previous, assignee: event.target.value }))}>
+                          <option value="">{tr('Не назначен')}</option>
+                          {teamMembers.map((member) => (
+                            <option key={member.session} value={sessionInfo(member.session)?.name ?? member.role}>{sessionInfo(member.session)?.name ?? member.role}</option>
+                          ))}
+                        </select>
+                      </label>
+                    </>
                   ) : (
                     <label className="v3-field">
                       Описание
