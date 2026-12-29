@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import './new-studio.css'
 import { RichChat } from './RichChat'
+import { TestTreeView, countTestResults } from './TestTreeView'
+import type { TestNode } from './components/TestTree'
 import { INITIAL_THREADS, type ChatAttachment, type ChatBlock, type RichMessage } from './chat-data'
 import {
   DB_CONNECTIONS,
@@ -31,8 +33,9 @@ type IconName =
   | 'session'
   | 'focus'
   | 'tools'
+  | 'tests'
 type Approval = 'pending' | 'approved' | 'rejected'
-type ScreenKind = 'focus' | 'editor' | 'chat' | 'kanban' | 'team' | 'rules' | 'design' | 'tools' | 'activity' | 'settings'
+type ScreenKind = 'focus' | 'editor' | 'chat' | 'kanban' | 'team' | 'tests' | 'rules' | 'design' | 'tools' | 'activity' | 'settings'
 type AppTab = { id: string; kind: ScreenKind; title: string; file?: string; sessionId?: string }
 type ModalKind = 'rule' | 'skill' | 'goal' | 'task' | 'palette'
 type KnowledgeItem = { id: string; name: string; description: string; content: string; path?: string }
@@ -106,6 +109,12 @@ const ICONS: Record<IconName, React.ReactNode> = {
     </>
   ),
   tools: <path d="M14 6a4 4 0 0 0-5 5L4 16v4h4l5-5a4 4 0 0 0 5-5l-2 2-2-2 2-2Z" />,
+  tests: (
+    <>
+      <path d="M9 3h6M10 3v6l-4.5 8.5A2 2 0 0 0 7.3 21h9.4a2 2 0 0 0 1.8-3.5L14 9V3" />
+      <path d="M8.5 15h7" />
+    </>
+  ),
 }
 
 function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
@@ -128,8 +137,10 @@ function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
 
 const NAV: { id: ScreenKind; label: string; icon: IconName }[] = [
   { id: 'focus', label: 'Фокус', icon: 'focus' },
+  { id: 'editor', label: 'Код', icon: 'file' },
   { id: 'kanban', label: 'Задачи', icon: 'tasks' },
   { id: 'team', label: 'Команда', icon: 'team' },
+  { id: 'tests', label: 'Тесты', icon: 'tests' },
   { id: 'rules', label: 'Правила', icon: 'file' },
   { id: 'design', label: 'Дизайн', icon: 'design' },
   { id: 'tools', label: 'Инструменты', icon: 'tools' },
@@ -143,6 +154,7 @@ const SCREEN_TITLES: Record<ScreenKind, string> = {
   chat: 'Чат',
   kanban: 'Задачи',
   team: 'Команда и цели',
+  tests: 'Тесты',
   rules: 'Правила и скиллы',
   design: 'Дизайн',
   tools: 'Инструменты',
@@ -290,7 +302,7 @@ const GIT_DATA = GIT_STATUS as unknown as { branch: string; ahead: number; behin
 const ISSUES_DATA = TRACKER_ISSUES as unknown as { key: string; title: string; status: string; assignee: string; priority: string }[]
 const DB_DATA = DB_CONNECTIONS as unknown as { name: string; access: string; status: string }[]
 const PLUGIN_DATA = PLUGINS as unknown as { name: string; status: string }[]
-const TEST_DATA = TEST_TREE as unknown as { name: string; status: string; children?: { name: string; status: string; children?: unknown[] }[] }[]
+const TEST_DATA = TEST_TREE as unknown as TestNode[]
 
 const CHECKLIST = [
   { text: 'POST /orders принимает UserID и Items', done: true },
@@ -429,7 +441,7 @@ function TreeRow({
 }
 
 export default function NewStudioPage() {
-  const [activeNav, setActiveNav] = useState<ScreenKind>('focus')
+  const [activeNav, setActiveNav] = useState<ScreenKind>('editor')
   const [project, setProject] = useState('ОЗОН')
   const [workspace, setWorkspace] = useState('Backend / Service1')
   const [activeSessionId, setActiveSessionId] = useState('executor')
@@ -454,8 +466,12 @@ export default function NewStudioPage() {
     Object.fromEntries(Object.entries(FILES_DATA).map(([path, file]) => [path, file.content])),
   )
   const [dirtyFiles, setDirtyFiles] = useState<Record<string, boolean>>({})
-  const [tabs, setTabs] = useState<AppTab[]>([{ id: 'focus', kind: 'focus', title: 'Фокус' }])
-  const [activeTabId, setActiveTabId] = useState('focus')
+  const initialFile = 'backend/service1/src/handler.go'
+  const [tabs, setTabs] = useState<AppTab[]>([
+    { id: 'focus', kind: 'focus', title: 'Фокус' },
+    { id: `file:${initialFile}`, kind: 'editor', title: 'handler.go', file: initialFile },
+  ])
+  const [activeTabId, setActiveTabId] = useState(`file:${initialFile}`)
   const [goals, setGoals] = useState<Goal[]>(() => [...GOALS_DATA])
   const [rules, setRules] = useState<KnowledgeItem[]>(() => knowledgeFromPaths(RULE_PATHS))
   const [skills, setSkills] = useState<KnowledgeItem[]>(() => knowledgeFromPaths(SKILL_PATHS))
@@ -494,6 +510,7 @@ export default function NewStudioPage() {
   }
 
   const openFile = (path: string) => {
+    setActiveNav('editor')
     openTab({
       id: `file:${path}`,
       kind: 'editor',
@@ -512,7 +529,12 @@ export default function NewStudioPage() {
   }
 
   const openScreen = (kind: ScreenKind) => {
-    if (kind === 'editor' || kind === 'chat') return
+    if (kind === 'chat') return
+    if (kind === 'editor') {
+      setActiveNav('editor')
+      openFile(selectedFile)
+      return
+    }
     if (kind === 'focus') setActiveSessionId('executor')
     openTab({
       id: kind === 'focus' ? 'focus' : `screen:${kind}`,
@@ -528,7 +550,8 @@ export default function NewStudioPage() {
     if (tab?.file) setSelectedFile(tab.file)
     if (tab?.sessionId) setActiveSessionId(tab.sessionId)
     if (tab?.kind === 'focus') setActiveSessionId('executor')
-    if (tab && tab.kind !== 'editor' && tab.kind !== 'chat') setActiveNav(tab.kind)
+    if (tab?.kind === 'editor') setActiveNav('editor')
+    else if (tab && tab.kind !== 'chat') setActiveNav(tab.kind)
   }
 
   const closeTab = (tabId: string) => {
@@ -752,6 +775,7 @@ export default function NewStudioPage() {
     chat: 'session',
     kanban: 'kanban',
     team: 'team',
+    tests: 'tests',
     rules: 'file',
     design: 'design',
     tools: 'tools',
@@ -1078,18 +1102,40 @@ export default function NewStudioPage() {
         <section className="v3-card v3-list-card">
           <div className="v3-card-head"><span>Тесты</span><span className="v3-card-meta">мок-прогон</span></div>
           <div className="v3-list-body">
-            {TEST_DATA.map((node) => (
-              <div className="v3-tool-row" key={node.name}>
-                <span className={`v3-status-dot ${node.status === 'passed' ? 'running' : 'idle'}`} />
-                <span>{node.name}</span>
-                <span className="v3-tool-dim">{node.status}{node.children?.length ? ` · ${node.children.length} вложенных` : ''}</span>
-              </div>
-            ))}
+            <TestTreeView nodes={TEST_DATA} />
           </div>
         </section>
       )}
     </>
   )
+
+  const renderTests = () => {
+    const results = countTestResults(TEST_DATA)
+    return (
+      <>
+        <div className="v3-main-head">
+          <div>
+            <div className="v3-kicker">Проверка</div>
+            <h1 className="v3-title">Тесты</h1>
+            <div className="v3-subtitle">Дерево пакетов и тестов · как в макете</div>
+          </div>
+          <div className="v3-head-meta">
+            <button type="button" className="v3-btn v3-btn-primary" onClick={() => undefined}>▶ Запустить все</button>
+          </div>
+        </div>
+        <div className="v3-test-summary">
+          <span className="v3-test-pill"><strong>{results.passed}</strong> прошли</span>
+          <span className="v3-test-pill failed"><strong>{results.failed}</strong> упал</span>
+          <span className="v3-test-pill running"><strong>{results.running}</strong> выполняется</span>
+          <span className="v3-test-pill"><strong>{results.skipped}</strong> пропущено</span>
+        </div>
+        <section className="v3-card v3-test-card">
+          <div className="v3-card-head"><span>Дерево тестов</span><span className="v3-card-meta">go test ./...</span></div>
+          <TestTreeView nodes={TEST_DATA} />
+        </section>
+      </>
+    )
+  }
 
   const renderActivity = () => (
     <>
@@ -1288,7 +1334,7 @@ export default function NewStudioPage() {
               ))}
             </div>
               </>
-            ) : activeKind === 'editor' ? renderEditor() : activeKind === 'chat' ? renderChat() : activeKind === 'kanban' ? renderKanban() : activeKind === 'team' ? renderTeam() : activeKind === 'rules' ? renderKnowledge() : activeKind === 'design' ? renderDesign() : activeKind === 'tools' ? renderTools() : activeKind === 'activity' ? renderActivity() : renderSettings()}
+            ) : activeKind === 'editor' ? renderEditor() : activeKind === 'chat' ? renderChat() : activeKind === 'kanban' ? renderKanban() : activeKind === 'team' ? renderTeam() : activeKind === 'rules' ? renderKnowledge() : activeKind === 'design' ? renderDesign() : activeKind === 'tools' ? renderTools() : activeKind === 'tests' ? renderTests() : activeKind === 'activity' ? renderActivity() : renderSettings()}
           </main>
 
           <aside className="v3-team">
