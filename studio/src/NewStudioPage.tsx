@@ -325,7 +325,7 @@ const EN: Record<string, string> = {
   'Статистика': 'Statistics', 'Подпроекты': 'Subprojects', 'Средний прогресс целей': 'Average goal progress',
   'Воркспейсов': 'Workspaces', 'Агентов': 'Agents', 'Целей': 'Goals', 'Задач': 'Tasks',
   'Подключённых MCP': 'Connected MCP', 'Исполнитель': 'Assignee', 'Не назначен': 'Unassigned', 'Колонка': 'Column',
-  'Прогресс': 'Progress', 'Нет воркспейсов': 'No workspaces',
+  'Прогресс': 'Progress', 'Нет воркспейсов': 'No workspaces', 'Воркспейс и команда': 'Workspace & team', 'Выбрать проект': 'Choose project',
   'Цель для команды': 'Goal for team', 'Правило для команды': 'Rule for team', 'Скилл для команды': 'Skill for team',
   'Бот для команды': 'Bot for team', 'MCP для воркспейса': 'MCP for workspace', 'Задача для воркспейса': 'Task for workspace',
   'агентов': 'agents', 'не создана': 'not created',
@@ -2073,13 +2073,27 @@ export default function NewStudioPage() {
             <div className="v3-kicker">{tr('Проект')}</div>
             <select
               className="v3-project-title v3-project-select"
-              aria-label={tr('Проект')}
+              aria-label={tr('Выбрать проект')}
+              title={tr('Выбрать проект')}
               value={project}
               onChange={(event) => selectProject(event.target.value)}
             >
               {projectOptions.map((option) => <option key={option}>{option}</option>)}
             </select>
             <div className="v3-panel-sub">{tr('Рабочее пространство')}</div>
+            <div className="v3-workspace-picker">
+              <div className="v3-picker-label">{tr('Воркспейс и команда')}</div>
+              <select
+                className="v3-panel-workspace-select"
+                aria-label={tr('Воркспейс и команда')}
+                title={workspaceFolders[workspace] ? `Папка: ${workspaceFolders[workspace]}` : undefined}
+                value={workspace}
+                onChange={(event) => switchWorkspace(event.target.value)}
+              >
+                {workspaceOptions.map((option) => <option key={option}>{option}</option>)}
+              </select>
+              <div className="v3-picker-hint">{teamMembers.length > 0 ? `${tr('Команда')}: ${agentCount}` : tr('Команда не создана')}</div>
+            </div>
             <div className="v3-project-actions">
               <button type="button" onClick={() => openCreate('workspace')}>＋ {tr('Воркспейс')}</button>
               <button type="button" onClick={() => openCreate('project')}>＋ {tr('Проект')}</button>
@@ -2546,8 +2560,19 @@ export default function NewStudioPage() {
                 <div className="v3-modal-body">
                   {(modal === 'goal' || modal === 'rule' || modal === 'skill' || modal === 'bot' || modal === 'task' || modal === 'mcp') && (
                     <div className="v3-modal-context">
-                      <div className="v3-modal-context-main">{tr(modalContextLabel)}: <strong>{workspace}</strong></div>
-                      <div className="v3-modal-context-sub">{tr('Проект')}: {project} · {tr('Команда')}: {teamMembers.length > 0 ? agentCount : tr('не создана')}</div>
+                      <div className="v3-modal-context-main">
+                        {tr(modalContextLabel)}:
+                        <select className="v3-inline-select" aria-label={tr('Воркспейс и команда')} value={workspace} onChange={(event) => switchWorkspace(event.target.value)}>
+                          {workspaceOptions.map((option) => <option key={option}>{option}</option>)}
+                        </select>
+                      </div>
+                      <div className="v3-modal-context-sub">
+                        {tr('Проект')}:
+                        <select className="v3-inline-select" aria-label={tr('Выбрать проект')} value={project} onChange={(event) => selectProject(event.target.value)}>
+                          {projectOptions.map((option) => <option key={option}>{option}</option>)}
+                        </select>
+                        <span>· {tr('Команда')}: {teamMembers.length > 0 ? agentCount : tr('не создана')}</span>
+                      </div>
                     </div>
                   )}
                   <label className="v3-field">
