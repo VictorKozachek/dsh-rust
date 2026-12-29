@@ -287,13 +287,15 @@
 .v3-approval-hint { margin-top: 8px; font-size: 9px; color: rgba(28, 26, 49, 0.45); }
 
 @media (max-width: 1180px) {
-  .v3-projects { display: none; }
+  /* На узких окнах прячем правую колонку, а не дерево: файлы должны оставаться доступны. */
+  .v3-team { display: none; }
+  .v3-projects { width: 220px; }
 }
 @media (max-width: 960px) {
   .v3-team { display: none; }
-  .v3-breadcrumb { display: none; }
   .v3-page { padding: 0; }
   .v3-app { border-radius: 0; }
+  .v3-projects { width: 210px; }
 }
 @media (max-width: 720px) {
   .v3-rail { display: none; }
