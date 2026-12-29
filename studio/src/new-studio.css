@@ -912,3 +912,18 @@ button.v3-side-row { cursor: pointer; }
 .v3-team-approval { margin-top: 18px; max-width: 440px; }
 .v3-team-approval .v3-approval-card { margin-top: 0; }
 .v3-page[data-theme='light'] .v3-tree-screen-card { background: #fffdf8; }
+
+/* stats: task and worker status breakdown */
+.v3-stat-status-block { display: flex; flex-direction: column; gap: 5px; }
+.v3-stat-status-label { color: var(--v3-dim); font-size: 9px; }
+.v3-stat-status-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.v3-stat-status-chip { display: inline-flex; align-items: center; gap: 4px; padding: 3px 6px; border: 1px solid var(--v3-line); border-radius: 5px; background: rgba(255, 255, 255, 0.025); color: var(--v3-dim); font-size: 9px; line-height: 1.2; }
+.v3-stat-status-chip i { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+.v3-stat-status-chip span { white-space: nowrap; }
+.v3-stat-status-chip strong { color: var(--v3-text); font-size: 9px; }
+.v3-stat-workspace-block { border-bottom: 1px solid var(--v3-line); }
+.v3-stat-workspace-block:last-child { border-bottom: none; }
+.v3-stat-workspace-block .v3-stat-workspace { border-bottom: none; }
+.v3-stat-workspace-statuses { display: flex; flex-wrap: wrap; gap: 16px; padding: 0 14px 10px 14px; margin-top: -2px; }
+.v3-stat-workspace-statuses .v3-stat-status-block { flex: 1; min-width: 220px; }
+.v3-page[data-theme='light'] .v3-stat-status-chip { background: rgba(28, 26, 49, 0.025); }
