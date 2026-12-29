@@ -35,10 +35,12 @@ type IconName =
   | 'focus'
   | 'tools'
   | 'tests'
+  | 'plus'
+  | 'mcp'
 type Approval = 'pending' | 'approved' | 'rejected'
-type ScreenKind = 'focus' | 'editor' | 'chat' | 'kanban' | 'team' | 'tests' | 'rules' | 'design' | 'tools' | 'activity' | 'settings'
+type ScreenKind = 'focus' | 'editor' | 'chat' | 'kanban' | 'team' | 'tests' | 'rules' | 'design' | 'tools' | 'mcp' | 'activity' | 'settings'
 type AppTab = { id: string; kind: ScreenKind; title: string; file?: string; sessionId?: string }
-type ModalKind = 'rule' | 'skill' | 'goal' | 'task' | 'palette' | 'project' | 'workspace' | 'bot'
+type ModalKind = 'rule' | 'skill' | 'goal' | 'task' | 'palette' | 'project' | 'workspace' | 'bot' | 'mcp'
 type ProjectEntry = { name: string; workspaces: string[] }
 type RightRailTab = 'team' | 'git' | 'tracker' | 'db' | 'plugins'
 type TerminalTab = 'terminal' | 'problems' | 'output'
@@ -105,6 +107,13 @@ const ICONS: Record<IconName, React.ReactNode> = {
     </>
   ),
   session: <circle cx="12" cy="12" r="6" />,
+  plus: <path d="M12 5v14M5 12h14" />,
+  mcp: (
+    <>
+      <path d="M9 3v6M15 3v6M7 9h10v4a5 5 0 0 1-10 0V9Z" />
+      <path d="M12 18v3" />
+    </>
+  ),
   focus: (
     <>
       <circle cx="12" cy="12" r="7" />
@@ -148,6 +157,7 @@ const NAV: { id: ScreenKind; label: string; icon: IconName }[] = [
   { id: 'rules', label: 'Правила', icon: 'file' },
   { id: 'design', label: 'Дизайн', icon: 'design' },
   { id: 'tools', label: 'Инструменты', icon: 'tools' },
+  { id: 'mcp', label: 'MCP', icon: 'mcp' },
   { id: 'activity', label: 'Лента', icon: 'activity' },
   { id: 'settings', label: 'Настройки', icon: 'settings' },
 ]
@@ -162,6 +172,7 @@ const SCREEN_TITLES: Record<ScreenKind, string> = {
   rules: 'Правила и скиллы',
   design: 'Дизайн',
   tools: 'Инструменты',
+  mcp: 'MCP',
   activity: 'Лента',
   settings: 'Настройки',
 }
@@ -175,7 +186,10 @@ const WORKSPACE_NODE_IDS: Record<string, string> = {
   Devops: 'devops',
 }
 
-type TreeKind = 'project' | 'folder' | 'file' | 'session' | 'kanban'
+type TreeKind = 'project' | 'folder' | 'file' | 'session' | 'kanban' | 'action'
+type TreeAction = 'goal' | 'rule' | 'skill' | 'bot' | 'mcp' | 'workspace' | 'project'
+type McpTransport = 'stdio' | 'sse' | 'http'
+type McpServer = { id: string; name: string; transport: McpTransport; target: string; status: 'connected' | 'disconnected'; tools: string[] }
 
 interface TreeNode {
   id: string
@@ -185,6 +199,7 @@ interface TreeNode {
   sessionId?: string
   badge?: string
   active?: boolean
+  action?: TreeAction
   children?: TreeNode[]
 }
 
@@ -241,6 +256,8 @@ const PROJECT_TREE: TreeNode = {
                 projectSession('team-executor', 'executor'),
                 projectSession('team-reviewer', 'reviewer'),
                 projectSession('team-tester', 'tester'),
+                { id: 'team-add-goal', label: '＋ Цель', kind: 'action', action: 'goal' },
+                { id: 'team-add-bot', label: '＋ Донайм бота', kind: 'action', action: 'bot' },
               ],
             },
             {
@@ -252,6 +269,8 @@ const PROJECT_TREE: TreeNode = {
                 projectFile('rule-review', 'review-checklist.md', 'backend/service1/team/rules/review-checklist.md'),
                 projectFile('skill-test-gen', 'test-generation.md', 'backend/service1/team/skills/test-generation.md'),
                 projectFile('skill-scaffold', 'endpoint-scaffold.md', 'backend/service1/team/skills/endpoint-scaffold.md'),
+                { id: 'knowledge-add-rule', label: '＋ Правило', kind: 'action', action: 'rule' },
+                { id: 'knowledge-add-skill', label: '＋ Скилл', kind: 'action', action: 'skill' },
               ],
             },
           ],
@@ -273,7 +292,39 @@ const workspaceNode = (workspaceName: string, index: number): TreeNode => ({
   children: [
     { id: `ws-${index}-${slug(workspaceName)}-kanban`, label: 'Kanban', kind: 'kanban', badge: '0' },
     { id: `ws-${index}-${slug(workspaceName)}-src`, label: 'src', kind: 'folder' },
-    { id: `ws-${index}-${slug(workspaceName)}-team`, label: 'Команда', kind: 'folder' },
+    {
+      id: `ws-${index}-${slug(workspaceName)}-team`,
+      label: 'Команда',
+      kind: 'folder',
+      children: [
+        { id: `ws-${index}-${slug(workspaceName)}-team-goal`, label: '＋ Цель', kind: 'action', action: 'goal' },
+        { id: `ws-${index}-${slug(workspaceName)}-team-bot`, label: '＋ Донайм бота', kind: 'action', action: 'bot' },
+      ],
+    },
+    {
+      id: `ws-${index}-${slug(workspaceName)}-knowledge`,
+      label: 'Правила и скиллы',
+      kind: 'folder',
+      children: [
+        { id: `ws-${index}-${slug(workspaceName)}-rule`, label: '＋ Правило', kind: 'action', action: 'rule' },
+        { id: `ws-${index}-${slug(workspaceName)}-skill`, label: '＋ Скилл', kind: 'action', action: 'skill' },
+      ],
+    },
+  ],
+})
+
+const treeAddNode = (): TreeNode => ({
+  id: 'tree-add',
+  label: 'Добавить',
+  kind: 'folder',
+  children: [
+    { id: 'tree-add-goal', label: 'Цель команде', kind: 'action', action: 'goal' },
+    { id: 'tree-add-rule', label: 'Правило команде', kind: 'action', action: 'rule' },
+    { id: 'tree-add-skill', label: 'Скилл команде', kind: 'action', action: 'skill' },
+    { id: 'tree-add-bot', label: 'Донайм бота', kind: 'action', action: 'bot' },
+    { id: 'tree-add-mcp', label: 'MCP-сервер', kind: 'action', action: 'mcp' },
+    { id: 'tree-add-workspace', label: 'Воркспейс', kind: 'action', action: 'workspace' },
+    { id: 'tree-add-project', label: 'Проект', kind: 'action', action: 'project' },
   ],
 })
 
@@ -287,6 +338,7 @@ const buildProjectTree = (projectName: string, workspaces: string[]): TreeNode =
       children: [
         ...(PROJECT_TREE.children ?? []),
         ...extras.map((name, index) => workspaceNode(name, index)),
+        treeAddNode(),
       ],
     }
   }
@@ -294,7 +346,7 @@ const buildProjectTree = (projectName: string, workspaces: string[]): TreeNode =
     id: 'project',
     label: projectName,
     kind: 'project',
-    children: workspaces.map((name, index) => workspaceNode(name, index)),
+    children: [...workspaces.map((name, index) => workspaceNode(name, index)), treeAddNode()],
   }
 }
 
@@ -380,6 +432,11 @@ const DIFF_LINES = [
 const SESSIONS_DATA = SESSIONS as unknown as SessionsMap
 const TEAM_DATA = TEAM as unknown as TeamMember[]
 const TEAM_ROLES = ['Оркестратор', 'Исполнитель', 'Ревьювер', 'Тестировщик', 'Дизайнер', 'Аналитик', 'Менеджер', 'SRE']
+const MCP_INITIAL: McpServer[] = [
+  { id: 'mcp-filesystem', name: 'filesystem', transport: 'stdio', target: 'npx -y @modelcontextprotocol/server-filesystem .', status: 'connected', tools: ['read_file', 'write_file', 'list_dir'] },
+  { id: 'mcp-github', name: 'github', transport: 'sse', target: 'https://mcp.github.local/sse', status: 'connected', tools: ['search_code', 'create_issue'] },
+  { id: 'mcp-postgres', name: 'postgres', transport: 'stdio', target: 'mcp-server-postgres', status: 'disconnected', tools: ['query', 'describe'] },
+]
 
 function timeNow(): string {
   const now = new Date()
@@ -416,6 +473,7 @@ function TreeRow({
   onSelectSession,
   onOpenFile,
   onOpenScreen,
+  onAction,
 }: {
   node: TreeNode
   depth: number
@@ -427,6 +485,7 @@ function TreeRow({
   onSelectSession: (id: string) => void
   onOpenFile: (path: string) => void
   onOpenScreen: (kind: ScreenKind) => void
+  onAction: (action: TreeAction) => void
 }) {
   const hasChildren = Boolean(node.children?.length)
   const isOpen = openNodes.has(node.id)
@@ -441,6 +500,7 @@ function TreeRow({
     if (node.kind === 'file' && node.path) onOpenFile(node.path)
     else if (node.kind === 'session' && node.sessionId) onSelectSession(node.sessionId)
     else if (node.kind === 'kanban') onOpenScreen('kanban')
+    else if (node.kind === 'action' && node.action) onAction(node.action)
     else if (hasChildren) onToggle(node.id)
   }
 
@@ -466,7 +526,9 @@ function TreeRow({
                     ? 'file'
                     : node.kind === 'kanban'
                       ? 'kanban'
-                      : 'session'
+                      : node.kind === 'action'
+                        ? 'plus'
+                        : 'session'
             }
             size={13}
           />
@@ -488,6 +550,7 @@ function TreeRow({
           onSelectSession={onSelectSession}
           onOpenFile={onOpenFile}
           onOpenScreen={onOpenScreen}
+          onAction={onAction}
         />
       ))}
     </>
@@ -528,7 +591,7 @@ export default function NewStudioPage() {
   const [text, setText] = useState('')
   const [approval, setApproval] = useState<Approval>('pending')
   const [openNodes, setOpenNodes] = useState<Set<string>>(
-    () => new Set(['project', 'backend', 'service1', 'src', 'team', 'knowledge']),
+    () => new Set(['project', 'backend', 'service1', 'src', 'team', 'knowledge', 'tree-add']),
   )
   const [selectedFile, setSelectedFile] = useState('backend/service1/src/handler.go')
   const [previewFile, setPreviewFile] = useState<string | null>(null)
@@ -557,8 +620,11 @@ export default function NewStudioPage() {
   const [servicesByWorkspace, setServicesByWorkspace] = useState<Record<string, Service[]>>(() => ({
     'Backend / Service1': SERVICES_DATA.map((service) => ({ ...service })),
   }))
+  const [mcpByWorkspace, setMcpByWorkspace] = useState<Record<string, McpServer[]>>(() => ({
+    'Backend / Service1': MCP_INITIAL.map((server) => ({ ...server, tools: [...server.tools] })),
+  }))
   const [modal, setModal] = useState<ModalKind | null>(null)
-  const [form, setForm] = useState({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель' })
+  const [form, setForm] = useState({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio' })
   const [knowledgeTab, setKnowledgeTab] = useState<'rules' | 'skills'>('rules')
   const [toolTab, setToolTab] = useState<'git' | 'tracker' | 'db' | 'plugins' | 'services' | 'tests'>('git')
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -573,6 +639,8 @@ export default function NewStudioPage() {
   const skills = skillsByWorkspace[workspace] ?? []
   const kanban = kanbanByWorkspace[workspace] ?? EMPTY_KANBAN
   const services = servicesByWorkspace[workspace] ?? []
+  const mcpServers = mcpByWorkspace[workspace] ?? []
+  const setMcpServers = workspaceSetter(setMcpByWorkspace, workspace)
   const primaryGoal = goals.find((goal) => goal.status === 'active') ?? goals[0]
   const hasFocusTask = workspace === 'Backend / Service1'
   const setGoals = workspaceSetter(setGoalsByWorkspace, workspace)
@@ -671,13 +739,17 @@ export default function NewStudioPage() {
   }
 
   const openCreate = (kind: ModalKind) => {
-    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель' })
+    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio' })
     setModal(kind)
+  }
+
+  const handleTreeAction = (action: TreeAction) => {
+    openCreate(action)
   }
 
   const closeModal = () => {
     setModal(null)
-    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель' })
+    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio' })
   }
 
   const saveFile = (path: string) => {
@@ -715,6 +787,13 @@ export default function NewStudioPage() {
       if (fallback.kind === 'focus') setActiveSessionId(nextTeam[0]?.session ?? '')
       else if (fallback.sessionId) setActiveSessionId(fallback.sessionId)
     }
+  }
+
+  const toggleMcp = (id: string) => {
+    setMcpServers((previous) => previous.map((server) => server.id === id ? {
+      ...server,
+      status: server.status === 'connected' ? 'disconnected' : 'connected',
+    } : server))
   }
 
   const runTerminalCommand = () => {
@@ -760,6 +839,18 @@ export default function NewStudioPage() {
       setExtraSessions((previous) => ({ ...previous, [sessionId]: { name: title, role, status: 'idle' } }))
       setThreads((previous) => ({ ...previous, [sessionId]: [] }))
       closeModal()
+    } else if (modal === 'mcp' && title) {
+      const transport = form.transport as McpTransport
+      setMcpServers((previous) => [...previous, {
+        id: `mcp-${Date.now()}`,
+        name: title,
+        transport,
+        target: form.content.trim() || (transport === 'stdio' ? 'npx -y <mcp-server>' : 'https://mcp.local/sse'),
+        status: 'connected',
+        tools: [],
+      }])
+      closeModal()
+      openScreen('mcp')
     } else if (modal === 'rule' && title) {
       setRules((previous) => [
         ...previous,
@@ -951,6 +1042,7 @@ export default function NewStudioPage() {
     rules: 'file',
     design: 'design',
     tools: 'tools',
+    mcp: 'mcp',
     activity: 'activity',
     settings: 'settings',
   }
@@ -1198,6 +1290,50 @@ export default function NewStudioPage() {
           <figcaption><strong>Workbench</strong> — универсальный воркбенч</figcaption>
         </figure>
       </div>
+    </>
+  )
+
+  const renderMcp = () => (
+    <>
+      <div className="v3-main-head">
+        <div>
+          <div className="v3-kicker">Интеграции</div>
+          <h1 className="v3-title">MCP</h1>
+          <div className="v3-subtitle">Model Context Protocol · серверы и инструменты · {workspace}</div>
+        </div>
+        <div className="v3-head-meta">
+          <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('mcp')}>＋ Подключить MCP</button>
+        </div>
+      </div>
+      {mcpServers.length === 0 ? (
+        <section className="v3-card">
+          <div className="v3-team-empty">
+            <div>В этом воркспейсе MCP-серверы ещё не подключены.</div>
+            <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('mcp')}>＋ Подключить MCP</button>
+          </div>
+        </section>
+      ) : (
+        <div className="v3-mcp-grid">
+          {mcpServers.map((server) => (
+            <section className="v3-card v3-mcp-card" key={server.id}>
+              <div className="v3-card-head">
+                <span>{server.name}</span>
+                <span className={`v3-mcp-status ${server.status}`}><span className="v3-status-dot" />{server.status === 'connected' ? 'подключён' : 'отключён'}</span>
+              </div>
+              <div className="v3-mcp-body">
+                <div className="v3-mcp-line"><span>Транспорт</span><code>{server.transport}</code></div>
+                <div className="v3-mcp-line"><span>Команда / URL</span><code className="v3-mcp-target">{server.target}</code></div>
+                <div className="v3-mcp-tools">
+                  {server.tools.length > 0 ? server.tools.map((tool) => <span key={tool}>{tool}</span>) : <span className="v3-mcp-empty">Инструменты появятся после рукопожатия</span>}
+                </div>
+                <button type="button" className="v3-btn" onClick={() => toggleMcp(server.id)}>
+                  {server.status === 'connected' ? 'Отключить' : 'Подключить'}
+                </button>
+              </div>
+            </section>
+          ))}
+        </div>
+      )}
     </>
   )
 
@@ -1463,6 +1599,7 @@ export default function NewStudioPage() {
                 onSelectSession={openChat}
                 onOpenFile={openFile}
                 onOpenScreen={openScreen}
+                onAction={handleTreeAction}
               />
             </div>
 
@@ -1537,7 +1674,7 @@ export default function NewStudioPage() {
               ))}
             </div>}
               </>
-            ) : activeKind === 'editor' ? renderEditor() : activeKind === 'chat' ? renderChat() : activeKind === 'kanban' ? renderKanban() : activeKind === 'team' ? renderTeam() : activeKind === 'rules' ? renderKnowledge() : activeKind === 'design' ? renderDesign() : activeKind === 'tools' ? renderTools() : activeKind === 'tests' ? renderTests() : activeKind === 'activity' ? renderActivity() : renderSettings()}
+            ) : activeKind === 'editor' ? renderEditor() : activeKind === 'chat' ? renderChat() : activeKind === 'kanban' ? renderKanban() : activeKind === 'team' ? renderTeam() : activeKind === 'rules' ? renderKnowledge() : activeKind === 'design' ? renderDesign() : activeKind === 'tools' ? renderTools() : activeKind === 'mcp' ? renderMcp() : activeKind === 'tests' ? renderTests() : activeKind === 'activity' ? renderActivity() : renderSettings()}
           </main>
 
           <aside className="v3-team">
@@ -1810,6 +1947,7 @@ export default function NewStudioPage() {
                     { label: 'Новый проект', hint: 'действие', run: () => openCreate('project') },
                     { label: 'Новый воркспейс', hint: 'действие', run: () => openCreate('workspace') },
                     { label: 'Донайм бота', hint: 'действие', run: () => openCreate('bot') },
+                    { label: 'Подключить MCP', hint: 'действие', run: () => openCreate('mcp') },
                     ...Object.keys(FILES_DATA).slice(0, 8).map((path) => ({
                       label: FILES_DATA[path].name,
                       hint: 'файл',
@@ -1843,10 +1981,10 @@ export default function NewStudioPage() {
                 <div className="v3-modal-head">
                   <div>
                     <div className="v3-kicker">
-                      {modal === 'rule' ? 'Правило' : modal === 'skill' ? 'Скилл' : modal === 'goal' ? 'Цель' : modal === 'task' ? 'Задача' : modal === 'project' ? 'Проект' : modal === 'workspace' ? 'Воркспейс' : 'Бот'}
+                      {modal === 'rule' ? 'Правило' : modal === 'skill' ? 'Скилл' : modal === 'goal' ? 'Цель' : modal === 'task' ? 'Задача' : modal === 'project' ? 'Проект' : modal === 'workspace' ? 'Воркспейс' : modal === 'mcp' ? 'MCP' : 'Бот'}
                     </div>
                     <div className="v3-modal-title">
-                      {modal === 'rule' ? 'Новое правило' : modal === 'skill' ? 'Новый скилл' : modal === 'goal' ? 'Новая цель' : modal === 'task' ? 'Новая задача' : modal === 'project' ? 'Новый проект' : modal === 'workspace' ? 'Новый воркспейс' : 'Нанять бота'}
+                      {modal === 'rule' ? 'Новое правило' : modal === 'skill' ? 'Новый скилл' : modal === 'goal' ? 'Новая цель' : modal === 'task' ? 'Новая задача' : modal === 'project' ? 'Новый проект' : modal === 'workspace' ? 'Новый воркспейс' : modal === 'mcp' ? 'Подключить MCP' : 'Нанять бота'}
                     </div>
                   </div>
                   <button type="button" className="v3-modal-close" onClick={closeModal} aria-label="Закрыть">×</button>
@@ -1858,10 +1996,29 @@ export default function NewStudioPage() {
                       autoFocus
                       value={form.title}
                       onChange={(event) => setForm((previous) => ({ ...previous, title: event.target.value }))}
-                      placeholder={modal === 'goal' ? 'Например, Order API v2' : modal === 'task' ? 'Что нужно сделать' : modal === 'project' ? 'Например, Маркетплейс' : modal === 'workspace' ? 'Например, Backend / Payments' : modal === 'bot' ? 'Имя бота' : 'Название'}
+                      placeholder={modal === 'goal' ? 'Например, Order API v2' : modal === 'task' ? 'Что нужно сделать' : modal === 'project' ? 'Например, Маркетплейс' : modal === 'workspace' ? 'Например, Backend / Payments' : modal === 'bot' ? 'Имя бота' : modal === 'mcp' ? 'Имя сервера' : 'Название'}
                     />
                   </label>
-                  {modal === 'project' ? (
+                  {modal === 'mcp' ? (
+                    <>
+                      <label className="v3-field">
+                        Транспорт
+                        <select value={form.transport} onChange={(event) => setForm((previous) => ({ ...previous, transport: event.target.value }))}>
+                          <option value="stdio">stdio</option>
+                          <option value="sse">sse</option>
+                          <option value="http">http</option>
+                        </select>
+                      </label>
+                      <label className="v3-field">
+                        Команда или URL
+                        <input
+                          value={form.content}
+                          onChange={(event) => setForm((previous) => ({ ...previous, content: event.target.value }))}
+                          placeholder="npx -y @modelcontextprotocol/server-filesystem ."
+                        />
+                      </label>
+                    </>
+                  ) : modal === 'project' ? (
                     <label className="v3-field">
                       Воркспейсы (по одному на строку)
                       <textarea
@@ -1910,7 +2067,7 @@ export default function NewStudioPage() {
                 <div className="v3-modal-actions">
                   <button type="button" className="v3-btn" onClick={closeModal}>Отмена</button>
                   <button type="button" className="v3-btn v3-btn-primary" disabled={!form.title.trim()} onClick={submitForm}>
-                    Создать
+                    {modal === 'mcp' ? 'Подключить' : 'Создать'}
                   </button>
                 </div>
               </>
