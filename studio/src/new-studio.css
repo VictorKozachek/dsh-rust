@@ -886,3 +886,5 @@ button.v3-side-row { cursor: pointer; }
 
 .v3-inline-select { appearance: none; border: 1px solid rgba(126, 160, 255, 0.4); border-radius: 6px; background-color: rgba(78, 125, 243, 0.14); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='7' viewBox='0 0 10 7'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%237ea0ff' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 5px center; padding: 2px 19px 2px 6px; cursor: pointer; }
 .v3-inline-select:hover { border-color: var(--v3-blue-2); }
+
+.v3-palette-foot { padding: 10px 18px; border-top: 1px solid var(--v3-line); color: var(--v3-dim); font-size: 9.5px; }

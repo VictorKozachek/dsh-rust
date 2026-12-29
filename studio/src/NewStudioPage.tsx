@@ -297,7 +297,11 @@ const EN: Record<string, string> = {
   'Прототип: действие не отправляется на сервер.': 'Prototype: the action is not sent to the server.',
   'Для этого воркспейса нет ожидающих решений.': 'No pending decisions for this workspace.',
   'Трекер': 'Tracker', 'БД': 'DB', 'Плагины': 'Plugins',
-  'Поиск и команды... (⌘K)': 'Search & commands... (⌘K)', '＋ Задача': '＋ Task',
+  'Поиск по проекту... (⌘K)': 'Search project... (⌘K)', '＋ Задача': '＋ Task',
+  'Проект, команды, файлы и действия': 'Project, teams, files and actions', 'Поиск': 'Search',
+  'Экран, файл, проект, воркспейс, команда, действие...': 'Screen, file, project, workspace, team, action...',
+  'Действия — это операции; команда — это агенты воркспейса.': 'Actions are operations; a team is the workspace agents.',
+  'проект': 'project', 'воркспейс': 'workspace', 'команда': 'team', 'агент': 'agent', 'экран': 'screen', 'действие': 'action', 'файл': 'file', 'чат': 'chat',
   'Цель команде': 'Team goal', 'Правило команде': 'Team rule', 'Скилл команде': 'Team skill',
   'Донайм бота': 'Hire bot', 'MCP-сервер': 'MCP server',
   'Параметры прототипа; изменения не сохраняются на сервер': 'Prototype settings; changes are not saved to the server',
@@ -2010,7 +2014,7 @@ export default function NewStudioPage() {
             <Icon name="search" size={16} />
             <input
               aria-label="Поиск"
-              placeholder={tr('Поиск и команды... (⌘K)')}
+              placeholder={tr('Поиск по проекту... (⌘K)')}
               readOnly
               onFocus={() => openCreate('palette')}
               onClick={() => openCreate('palette')}
@@ -2484,8 +2488,8 @@ export default function NewStudioPage() {
               <>
                 <div className="v3-modal-head">
                   <div>
-                    <div className="v3-kicker">{tr('Навигация и действия')}</div>
-                    <div className="v3-modal-title">{tr('Команды')}</div>
+                    <div className="v3-kicker">{tr('Проект, команды, файлы и действия')}</div>
+                    <div className="v3-modal-title">{tr('Поиск')}</div>
                   </div>
                   <button type="button" className="v3-modal-close" onClick={closeModal} aria-label="Закрыть">×</button>
                 </div>
@@ -2495,7 +2499,7 @@ export default function NewStudioPage() {
                     autoFocus
                     value={form.title}
                     onChange={(event) => setForm((previous) => ({ ...previous, title: event.target.value }))}
-                    placeholder="Экран, файл или действие..."
+                    placeholder={tr('Экран, файл, проект, воркспейс, команда, действие...')}
                   />
                 </div>
                 <div className="v3-palette-list">
@@ -2506,8 +2510,29 @@ export default function NewStudioPage() {
                     { label: 'Правила и скиллы', hint: 'экран', run: () => openScreen('rules') },
                     { label: 'Дизайн', hint: 'экран', run: () => openScreen('design') },
                     { label: 'Инструменты', hint: 'экран', run: () => openScreen('tools') },
+                    { label: 'Статистика', hint: 'экран', run: () => openScreen('stats') },
                     { label: 'Лента активности', hint: 'экран', run: () => openScreen('activity') },
                     { label: 'Настройки', hint: 'экран', run: () => openScreen('settings') },
+                    ...projects.map((item) => ({
+                      label: `Проект · ${item.name}`,
+                      hint: 'проект',
+                      run: () => selectProject(item.name),
+                    })),
+                    ...workspaceOptions.map((name) => ({
+                      label: `Воркспейс · ${name}`,
+                      hint: 'воркспейс',
+                      run: () => switchWorkspace(name),
+                    })),
+                    ...workspaceOptions.map((name) => ({
+                      label: `Команда · ${name}`,
+                      hint: 'команда',
+                      run: () => { switchWorkspace(name); openScreen('team') },
+                    })),
+                    ...teamMembers.map((member) => ({
+                      label: sessionInfo(member.session)?.name ?? member.role,
+                      hint: 'агент',
+                      run: () => openChat(member.session),
+                    })),
                     { label: 'Новая задача', hint: 'действие', run: () => openCreate('task') },
                     { label: 'Новая цель', hint: 'действие', run: () => openCreate('goal') },
                     { label: 'Новое правило', hint: 'действие', run: () => openCreate('rule') },
@@ -2527,7 +2552,7 @@ export default function NewStudioPage() {
                       run: () => openChat(sessionId),
                     })),
                   ]
-                    .filter((item) => item.label.toLowerCase().includes(form.title.trim().toLowerCase()))
+                    .filter((item) => `${item.label} ${item.hint}`.toLowerCase().includes(form.title.trim().toLowerCase()))
                     .map((item, index) => (
                       <button
                         type="button"
@@ -2543,6 +2568,7 @@ export default function NewStudioPage() {
                       </button>
                     ))}
                 </div>
+                <div className="v3-palette-foot">{tr('Действия — это операции; команда — это агенты воркспейса.')}</div>
               </>
             ) : (
               <>
