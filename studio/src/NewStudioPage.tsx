@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
+import { useEffect, useRef, useState, type Dispatch, type MouseEvent, type SetStateAction } from 'react'
 import './new-studio.css'
 import { RichChat } from './RichChat'
 import { CodeEditor } from './CodeEditor'
@@ -226,6 +226,58 @@ const projectSession = (id: string, sessionId: string): TreeNode => ({
   sessionId,
 })
 
+const ADD_ACTIONS: { action: TreeAction; label: string; icon: IconName }[] = [
+  { action: 'goal', label: 'Цель команде', icon: 'focus' },
+  { action: 'rule', label: 'Правило команде', icon: 'file' },
+  { action: 'skill', label: 'Скилл команде', icon: 'file' },
+  { action: 'bot', label: 'Донайм бота', icon: 'team' },
+  { action: 'mcp', label: 'MCP-сервер', icon: 'mcp' },
+  { action: 'workspace', label: 'Воркспейс', icon: 'folder' },
+  { action: 'project', label: 'Проект', icon: 'project' },
+]
+
+const EN: Record<string, string> = {
+  'Фокус': 'Focus', 'Код': 'Code', 'Задачи': 'Tasks', 'Команда': 'Team', 'Тесты': 'Tests',
+  'Правила': 'Rules', 'Дизайн': 'Design', 'Инструменты': 'Tools', 'Лента': 'Activity', 'Настройки': 'Settings',
+  'Добавить': 'Add', 'Файл': 'File', 'Чат': 'Chat', 'Команда и цели': 'Team & goals',
+  'Правила и скиллы': 'Rules & skills', 'Фокус задачи': 'Task focus',
+  'Проект': 'Project', 'Рабочее пространство': 'Workspace', 'Дерево проекта': 'Project tree',
+  'Спрятать': 'Hide', 'Показать': 'Show', 'Воркспейс': 'Workspace', 'Цель': 'Goal',
+  'Цель не задана': 'No goal', 'Нет активной цели': 'No active goal', 'Создайте цель в «Команде»': 'Create a goal in Team',
+  'Команда не создана': 'Team not created', 'Создать команду': 'Create team',
+  'Команда для этого воркспейса ещё не создана.': 'Team for this workspace is not created yet.',
+  'Донайм': 'Hire', 'Нужно ваше решение': 'Needs your decision',
+  'Слияние task/ORD-123 в main': 'Merge task/ORD-123 into main',
+  'Агент подготовил изменения. Merge и push выполняет только человек.': 'The agent prepared changes. Merge and push are done by a human.',
+  'Одобрить': 'Approve', 'Отклонить': 'Reject',
+  'Прототип: действие не отправляется на сервер.': 'Prototype: the action is not sent to the server.',
+  'Для этого воркспейса нет ожидающих решений.': 'No pending decisions for this workspace.',
+  'Трекер': 'Tracker', 'БД': 'DB', 'Плагины': 'Plugins',
+  'Поиск и команды... (⌘K)': 'Search & commands... (⌘K)', '＋ Задача': '＋ Task',
+  'Цель команде': 'Team goal', 'Правило команде': 'Team rule', 'Скилл команде': 'Team skill',
+  'Донайм бота': 'Hire bot', 'MCP-сервер': 'MCP server',
+  'Параметры прототипа; изменения не сохраняются на сервер': 'Prototype settings; changes are not saved to the server',
+  'Модель по умолчанию': 'Default model', 'Лимит WIP': 'WIP limit',
+  'Бюджет, токенов в сутки': 'Daily token budget', 'Воркспейс по умолчанию': 'Default workspace',
+  'Тёмная тема': 'Dark theme', 'Требовать одобрение на merge': 'Require approval for merge',
+  'Сохранить (демо)': 'Save (demo)', 'Язык интерфейса': 'Interface language',
+  'Цветовая схема': 'Color scheme', 'Тёмная': 'Dark', 'Светлая': 'Light',
+  'Русский': 'Russian', 'English': 'English',
+  'Редактор файла': 'File editor', 'Просмотр': 'Preview', 'Сохранить': 'Save',
+  'Редактор': 'Editor', 'Сессия': 'Session', 'К фокусу задачи': 'Back to task focus',
+  '＋ Новая задача': '＋ New task', '＋ Новая цель': '＋ New goal', 'Знания команды': 'Team knowledge',
+  'Дизайн-концепты': 'Design concepts', 'Интеграции': 'Integrations', '＋ Подключить MCP': '＋ Connect MCP',
+  'Рабочие инструменты': 'Work tools', 'Проверка': 'Verification', '▶ Запустить все': '▶ Run all',
+  'Активность': 'Activity', 'Нет активной задачи': 'No active task', 'Аналитик': 'Analyst',
+  'Выбрать папку': 'Choose folder', 'Отмена': 'Cancel', 'Создать': 'Create', 'Позже': 'Later',
+  'Навигация и действия': 'Navigation and actions', 'Команды': 'Commands', 'Новая задача': 'New task',
+  'Новая цель': 'New goal', 'Новое правило': 'New rule', 'Новый скилл': 'New skill',
+  'Новый проект': 'New project', 'Новый воркспейс': 'New workspace', 'Нанять бота': 'Hire bot',
+  'Подключить MCP': 'Connect MCP', 'Название': 'Name', 'Описание': 'Description', 'Идея': 'Idea',
+  'Каталог на диске': 'Catalog on disk', 'Папка на диске': 'Folder on disk', 'Транспорт': 'Transport',
+  'Команда или URL': 'Command or URL',
+}
+
 const PROJECT_TREE: TreeNode = {
   id: 'project',
   label: 'ОЗОН',
@@ -321,20 +373,6 @@ const workspaceNode = (workspaceName: string, index: number): TreeNode => ({
   ],
 })
 
-const treeAddNode = (): TreeNode => ({
-  id: 'tree-add',
-  label: 'Добавить',
-  kind: 'folder',
-  children: [
-    { id: 'tree-add-goal', label: 'Цель команде', kind: 'action', action: 'goal' },
-    { id: 'tree-add-rule', label: 'Правило команде', kind: 'action', action: 'rule' },
-    { id: 'tree-add-skill', label: 'Скилл команде', kind: 'action', action: 'skill' },
-    { id: 'tree-add-bot', label: 'Донайм бота', kind: 'action', action: 'bot' },
-    { id: 'tree-add-mcp', label: 'MCP-сервер', kind: 'action', action: 'mcp' },
-    { id: 'tree-add-workspace', label: 'Воркспейс', kind: 'action', action: 'workspace' },
-    { id: 'tree-add-project', label: 'Проект', kind: 'action', action: 'project' },
-  ],
-})
 
 const STATIC_WORKSPACES = ['Backend / Service1', 'Backend / Service2', 'Frontend', 'Devops']
 
@@ -346,7 +384,6 @@ const buildProjectTree = (projectName: string, workspaces: string[]): TreeNode =
       children: [
         ...(PROJECT_TREE.children ?? []),
         ...extras.map((name, index) => workspaceNode(name, index)),
-        treeAddNode(),
       ],
     }
   }
@@ -354,7 +391,7 @@ const buildProjectTree = (projectName: string, workspaces: string[]): TreeNode =
     id: 'project',
     label: projectName,
     kind: 'project',
-    children: [...workspaces.map((name, index) => workspaceNode(name, index)), treeAddNode()],
+    children: workspaces.map((name, index) => workspaceNode(name, index)),
   }
 }
 
@@ -626,6 +663,7 @@ function TreeRow({
 export default function NewStudioPage() {
   const [activeNav, setActiveNav] = useState<ScreenKind>('editor')
   const [treeOpen, setTreeOpen] = useState(true)
+  const tr = (text: string) => language === 'en' ? (EN[text] ?? text) : text
   const [projects, setProjects] = useState<ProjectEntry[]>([{
     name: 'ОЗОН',
     workspaces: [...WORKSPACE_OPTIONS],
@@ -635,6 +673,14 @@ export default function NewStudioPage() {
   }])
   const [project, setProject] = useState('ОЗОН')
   const [workspace, setWorkspace] = useState('Backend / Service1')
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    try { return localStorage.getItem('ds-theme') === 'light' ? 'light' : 'dark' } catch { return 'dark' }
+  })
+  const [language, setLanguage] = useState<'ru' | 'en'>(() => {
+    try { return localStorage.getItem('ds-language') === 'en' ? 'en' : 'ru' } catch { return 'ru' }
+  })
+  const [addMenuOpen, setAddMenuOpen] = useState(false)
+  const [addMenuPos, setAddMenuPos] = useState<{ top: number; left: number } | null>(null)
   const [workspaceFolders, setWorkspaceFolders] = useState<Record<string, string>>(() => ({ ...WORKSPACE_FOLDERS }))
   const [projectAnalysis, setProjectAnalysis] = useState<ProjectAnalysis | null>(null)
   const [selectedProposals, setSelectedProposals] = useState<string[]>([])
@@ -667,7 +713,7 @@ export default function NewStudioPage() {
   const [text, setText] = useState('')
   const [approval, setApproval] = useState<Approval>('pending')
   const [openNodes, setOpenNodes] = useState<Set<string>>(
-    () => new Set(['project', 'backend', 'service1', 'src', 'team', 'knowledge', 'tree-add']),
+    () => new Set(['project', 'backend', 'service1', 'src', 'team', 'knowledge']),
   )
   const [selectedFile, setSelectedFile] = useState('backend/service1/src/handler.go')
   const [previewFile, setPreviewFile] = useState<string | null>(null)
@@ -735,6 +781,14 @@ export default function NewStudioPage() {
     const element = messagesRef.current
     if (element) element.scrollTop = element.scrollHeight
   }, [activeSessionId, messages.length, activeTabId])
+
+  useEffect(() => {
+    try { localStorage.setItem('ds-theme', theme) } catch { /* prototype */ }
+  }, [theme])
+
+  useEffect(() => {
+    try { localStorage.setItem('ds-language', language) } catch { /* prototype */ }
+  }, [language])
 
   const toggleNode = (nodeId: string) => {
     setOpenNodes((previous) => {
@@ -821,6 +875,24 @@ export default function NewStudioPage() {
   }
 
   const handleTreeAction = (action: TreeAction) => {
+    openCreate(action)
+  }
+
+  const openAddMenu = (event: MouseEvent<HTMLButtonElement>) => {
+    if (addMenuOpen) {
+      setAddMenuOpen(false)
+      return
+    }
+    const rect = event.currentTarget.getBoundingClientRect()
+    setAddMenuPos({
+      top: Math.max(16, Math.min(rect.top, window.innerHeight - 330)),
+      left: rect.right + 10,
+    })
+    setAddMenuOpen(true)
+  }
+
+  const runAddAction = (action: TreeAction) => {
+    setAddMenuOpen(false)
     openCreate(action)
   }
 
@@ -1226,7 +1298,7 @@ export default function NewStudioPage() {
           onClick={() => selectTab(tab.id)}
         >
           <Icon name={tabIcons[tab.kind]} size={13} />
-          <span>{tab.title}</span>
+          <span>{tr(tab.title)}</span>
           <button
             type="button"
             className="v3-tab-close"
@@ -1255,18 +1327,18 @@ export default function NewStudioPage() {
       <>
         <div className="v3-main-head">
           <div>
-            <div className="v3-kicker">Редактор файла</div>
-            <h1 className="v3-title">{file?.name ?? path.split('/').pop() ?? 'Файл'}</h1>
+            <div className="v3-kicker">{tr('Редактор файла')}</div>
+            <h1 className="v3-title">{file?.name ?? path.split('/').pop() ?? tr('Файл')}</h1>
             <div className="v3-subtitle">{path} · {dirtyFiles[path] ? 'есть несохранённые изменения' : 'сохранено'}</div>
           </div>
           <div className="v3-head-meta">
-            <button type="button" className="v3-btn" onClick={() => setPreviewFile(path)}>Просмотр</button>
-            <button type="button" className="v3-btn v3-btn-primary" onClick={() => saveFile(path)}>Сохранить</button>
+            <button type="button" className="v3-btn" onClick={() => setPreviewFile(path)}>{tr('Просмотр')}</button>
+            <button type="button" className="v3-btn v3-btn-primary" onClick={() => saveFile(path)}>{tr('Сохранить')}</button>
           </div>
         </div>
         <section className="v3-card v3-editor-card">
           <div className="v3-card-head">
-            <span>Редактор</span>
+            <span>{tr('Редактор')}</span>
             <span className="v3-card-meta">{file?.language ?? 'text'} · {lines.length} строк</span>
           </div>
           <CodeEditor
@@ -1287,12 +1359,12 @@ export default function NewStudioPage() {
     <>
       <div className="v3-main-head">
         <div>
-          <div className="v3-kicker">Сессия</div>
+          <div className="v3-kicker">{tr('Сессия')}</div>
           <h1 className="v3-title">{activeSession?.name ?? 'Чат'}</h1>
           <div className="v3-subtitle">@{activeSessionId} · {activeSession?.role ?? 'агент'}</div>
         </div>
         <div className="v3-head-meta">
-          <button type="button" className="v3-btn" onClick={() => openScreen('focus')}>К фокусу задачи</button>
+          <button type="button" className="v3-btn" onClick={() => openScreen('focus')}>{tr('К фокусу задачи')}</button>
         </div>
       </div>
       <RichChat
@@ -1310,12 +1382,12 @@ export default function NewStudioPage() {
     <>
       <div className="v3-main-head">
         <div>
-          <div className="v3-kicker">Команда</div>
-          <h1 className="v3-title">Задачи</h1>
+          <div className="v3-kicker">{tr('Команда')}</div>
+          <h1 className="v3-title">{tr('Задачи')}</h1>
           <div className="v3-subtitle">{kanban.reduce((sum, column) => sum + column.cards.length, 0)} карточек на доске · {workspace}</div>
         </div>
         <div className="v3-head-meta">
-          <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('task')}>＋ Новая задача</button>
+          <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('task')}>{tr('＋ Новая задача')}</button>
         </div>
       </div>
       <div className="v3-kanban">
@@ -1342,15 +1414,15 @@ export default function NewStudioPage() {
     <>
       <div className="v3-main-head">
         <div>
-          <div className="v3-kicker">Команда</div>
-          <h1 className="v3-title">Команда и цели</h1>
+          <div className="v3-kicker">{tr('Команда')}</div>
+          <h1 className="v3-title">{tr('Команда и цели')}</h1>
           <div className="v3-subtitle">Цели, роли и загрузка агентов · {workspace}</div>
         </div>
         <div className="v3-head-meta">
-          <button type="button" className="v3-btn" onClick={() => openCreate('goal')}>＋ Новая цель</button>
+          <button type="button" className="v3-btn" onClick={() => openCreate('goal')}>{tr('＋ Новая цель')}</button>
           {teamMembers.length === 0
-            ? <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>Создать команду</button>
-            : <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('bot')}>＋ Донайм</button>}
+            ? <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>{tr('Создать команду')}</button>
+            : <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('bot')}>＋ {tr('Донайм')}</button>}
         </div>
       </div>
       <div className="v3-two-col">
@@ -1360,7 +1432,7 @@ export default function NewStudioPage() {
             {goals.length === 0 && (
               <div className="v3-team-empty">
                 <div>В этом воркспейсе целей пока нет.</div>
-                <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('goal')}>＋ Новая цель</button>
+                <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('goal')}>{tr('＋ Новая цель')}</button>
               </div>
             )}
             {goals.map((goal) => (
@@ -1377,8 +1449,8 @@ export default function NewStudioPage() {
           <div className="v3-list-body">
             {teamMembers.length === 0 && (
               <div className="v3-team-empty">
-                <div>Команда для этого воркспейса ещё не создана.</div>
-                <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>Создать команду</button>
+                <div>{tr('Команда для этого воркспейса ещё не создана.')}</div>
+                <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>{tr('Создать команду')}</button>
               </div>
             )}
             {teamMembers.map((member) => (
@@ -1403,8 +1475,8 @@ export default function NewStudioPage() {
       <>
         <div className="v3-main-head">
           <div>
-            <div className="v3-kicker">Знания команды</div>
-            <h1 className="v3-title">Правила и скиллы</h1>
+            <div className="v3-kicker">{tr('Знания команды')}</div>
+            <h1 className="v3-title">{tr('Правила и скиллы')}</h1>
             <div className="v3-subtitle">Файлы-источники: правила и навыки, которые используют агенты · {workspace}</div>
           </div>
           <div className="v3-head-meta">
@@ -1439,8 +1511,8 @@ export default function NewStudioPage() {
     <>
       <div className="v3-main-head">
         <div>
-          <div className="v3-kicker">Дизайн</div>
-          <h1 className="v3-title">Дизайн-концепты</h1>
+          <div className="v3-kicker">{tr('Дизайн')}</div>
+          <h1 className="v3-title">{tr('Дизайн-концепты')}</h1>
           <div className="v3-subtitle">FLUX-направления для DS Studio; текст на странице — кодом</div>
         </div>
       </div>
@@ -1465,19 +1537,19 @@ export default function NewStudioPage() {
     <>
       <div className="v3-main-head">
         <div>
-          <div className="v3-kicker">Интеграции</div>
+          <div className="v3-kicker">{tr('Интеграции')}</div>
           <h1 className="v3-title">MCP</h1>
           <div className="v3-subtitle">Model Context Protocol · серверы и инструменты · {workspace}</div>
         </div>
         <div className="v3-head-meta">
-          <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('mcp')}>＋ Подключить MCP</button>
+          <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('mcp')}>{tr('＋ Подключить MCP')}</button>
         </div>
       </div>
       {mcpServers.length === 0 ? (
         <section className="v3-card">
           <div className="v3-team-empty">
             <div>В этом воркспейсе MCP-серверы ещё не подключены.</div>
-            <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('mcp')}>＋ Подключить MCP</button>
+            <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('mcp')}>{tr('＋ Подключить MCP')}</button>
           </div>
         </section>
       ) : (
@@ -1509,8 +1581,8 @@ export default function NewStudioPage() {
     <>
       <div className="v3-main-head">
         <div>
-          <div className="v3-kicker">Рабочие инструменты</div>
-          <h1 className="v3-title">Инструменты</h1>
+          <div className="v3-kicker">{tr('Рабочие инструменты')}</div>
+          <h1 className="v3-title">{tr('Инструменты')}</h1>
           <div className="v3-subtitle">Git, трекер, БД, плагины, сервисы и тесты — демо-данные</div>
         </div>
       </div>
@@ -1600,12 +1672,12 @@ export default function NewStudioPage() {
       <>
         <div className="v3-main-head">
           <div>
-            <div className="v3-kicker">Проверка</div>
-            <h1 className="v3-title">Тесты</h1>
+            <div className="v3-kicker">{tr('Проверка')}</div>
+            <h1 className="v3-title">{tr('Тесты')}</h1>
             <div className="v3-subtitle">Дерево пакетов и тестов · как в макете</div>
           </div>
           <div className="v3-head-meta">
-            <button type="button" className="v3-btn v3-btn-primary" onClick={() => undefined}>▶ Запустить все</button>
+            <button type="button" className="v3-btn v3-btn-primary" onClick={() => undefined}>{tr('▶ Запустить все')}</button>
           </div>
         </div>
         <div className="v3-test-summary">
@@ -1626,8 +1698,8 @@ export default function NewStudioPage() {
     <>
       <div className="v3-main-head">
         <div>
-          <div className="v3-kicker">Лента</div>
-          <h1 className="v3-title">Активность</h1>
+          <div className="v3-kicker">{tr('Лента')}</div>
+          <h1 className="v3-title">{tr('Активность')}</h1>
           <div className="v3-subtitle">Что делают агенты и команда</div>
         </div>
       </div>
@@ -1655,27 +1727,40 @@ export default function NewStudioPage() {
     <>
       <div className="v3-main-head">
         <div>
-          <div className="v3-kicker">Настройки</div>
-          <h1 className="v3-title">Настройки</h1>
-          <div className="v3-subtitle">Параметры прототипа; изменения не сохраняются на сервер</div>
+          <div className="v3-kicker">{tr('Настройки')}</div>
+          <h1 className="v3-title">{tr('Настройки')}</h1>
+          <div className="v3-subtitle">{tr('Параметры прототипа; изменения не сохраняются на сервер')}</div>
         </div>
       </div>
       <section className="v3-card v3-list-card">
         <div className="v3-list-body v3-settings-form">
-          <label>Модель по умолчанию<input defaultValue="local/ollama · qwen2.5-coder" /></label>
-          <label>Лимит WIP<input defaultValue="3" /></label>
-          <label>Бюджет, токенов в сутки<input defaultValue="100000" /></label>
-          <label>Воркспейс по умолчанию<input defaultValue="Backend / Service1" /></label>
-          <div className="v3-setting-toggle"><span>Тёмная тема</span><input type="checkbox" defaultChecked /></div>
-          <div className="v3-setting-toggle"><span>Требовать одобрение на merge</span><input type="checkbox" defaultChecked disabled /></div>
-          <button type="button" className="v3-btn v3-btn-primary" onClick={() => setModal(null)}>Сохранить (демо)</button>
+          <label>
+            {tr('Язык интерфейса')}
+            <select value={language} onChange={(event) => setLanguage(event.target.value as 'ru' | 'en')}>
+              <option value="ru">{tr('Русский')}</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+          <label>
+            {tr('Цветовая схема')}
+            <select value={theme} onChange={(event) => setTheme(event.target.value as 'dark' | 'light')}>
+              <option value="dark">{tr('Тёмная')}</option>
+              <option value="light">{tr('Светлая')}</option>
+            </select>
+          </label>
+          <label>{tr('Модель по умолчанию')}<input defaultValue="local/ollama · qwen2.5-coder" /></label>
+          <label>{tr('Лимит WIP')}<input defaultValue="3" /></label>
+          <label>{tr('Бюджет, токенов в сутки')}<input defaultValue="100000" /></label>
+          <label>{tr('Воркспейс по умолчанию')}<input defaultValue="Backend / Service1" /></label>
+          <div className="v3-setting-toggle"><span>{tr('Требовать одобрение на merge')}</span><input type="checkbox" defaultChecked disabled /></div>
+          <button type="button" className="v3-btn v3-btn-primary" onClick={() => setModal(null)}>{tr('Сохранить (демо)')}</button>
         </div>
       </section>
     </>
   )
 
   return (
-    <div className="v3-page">
+    <div className="v3-page" data-theme={theme}>
       <div className="v3-app">
         <header className="v3-topbar">
           <div className="v3-brand">
@@ -1714,7 +1799,7 @@ export default function NewStudioPage() {
             <Icon name="search" size={16} />
             <input
               aria-label="Поиск"
-              placeholder="Поиск и команды… (⌘K)"
+              placeholder={tr('Поиск и команды... (⌘K)')}
               readOnly
               onFocus={() => openCreate('palette')}
               onClick={() => openCreate('palette')}
@@ -1722,10 +1807,10 @@ export default function NewStudioPage() {
           </label>
           <div className="v3-top-right">
             <div className="v3-top-goal">
-              <span>Цель</span>
+              <span>{tr('Цель')}</span>
               <strong>{primaryGoal ? `${primaryGoal.progress}%` : '—'}</strong>
             </div>
-            <button type="button" className="v3-top-action" onClick={() => openCreate('task')}>＋ Задача</button>
+            <button type="button" className="v3-top-action" onClick={() => openCreate('task')}>{tr('＋ Задача')}</button>
             <div className="v3-avatar v3-avatar-user">В</div>
           </div>
         </header>
@@ -1741,29 +1826,53 @@ export default function NewStudioPage() {
                 aria-pressed={activeNav === item.id}
               >
                 <span className="v3-nav-icon"><Icon name={item.icon} size={19} /></span>
-                <span>{item.label}</span>
+                <span>{tr(item.label)}</span>
               </button>
             ))}
+            <button
+              type="button"
+              className="v3-nav-item v3-nav-add"
+              aria-haspopup="menu"
+              aria-expanded={addMenuOpen}
+              onClick={openAddMenu}
+            >
+              <span className="v3-nav-icon"><Icon name="plus" size={19} /></span>
+              <span>{tr('Добавить')}</span>
+            </button>
+            {addMenuOpen && addMenuPos && (
+              <>
+                <div className="v3-add-backdrop" onClick={() => setAddMenuOpen(false)} />
+                <div className="v3-add-menu" role="menu" style={{ top: addMenuPos.top, left: addMenuPos.left }}>
+                  <div className="v3-add-menu-title">{tr('Добавить')}</div>
+                  {ADD_ACTIONS.map((item) => (
+                    <button type="button" key={item.action} role="menuitem" className="v3-add-item" onClick={() => runAddAction(item.action)}>
+                      <span className="v3-add-item-icon"><Icon name={item.icon} size={14} /></span>
+                      <span>{tr(item.label)}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
           </nav>
 
           <aside className="v3-projects">
-            <div className="v3-kicker">Проект</div>
+            <div className="v3-kicker">{tr('Проект')}</div>
             <div className="v3-project-title">{project}</div>
-            <div className="v3-panel-sub">Рабочее пространство</div>
+            <div className="v3-panel-sub">{tr('Рабочее пространство')}</div>
             <div className="v3-project-actions">
-              <button type="button" onClick={() => openCreate('workspace')}>＋ Воркспейс</button>
-              <button type="button" onClick={() => openCreate('project')}>＋ Проект</button>
+              <button type="button" onClick={() => openCreate('workspace')}>＋ {tr('Воркспейс')}</button>
+              <button type="button" onClick={() => openCreate('project')}>＋ {tr('Проект')}</button>
             </div>
 
             <div className="v3-tree-head">
-              <div className="v3-section-label">ДЕРЕВО ПРОЕКТА</div>
+              <div className="v3-section-label">{tr('Дерево проекта')}</div>
               <button
                 type="button"
                 className="v3-tree-toggle"
-                title={treeOpen ? 'Спрятать дерево' : 'Показать дерево'}
+                title={tr(treeOpen ? 'Спрятать дерево' : 'Показать дерево')}
                 onClick={() => setTreeOpen((value) => !value)}
               >
-                {treeOpen ? 'Спрятать' : 'Показать'}
+                {tr(treeOpen ? 'Спрятать' : 'Показать')}
               </button>
             </div>
             {treeOpen && (
@@ -1796,8 +1905,8 @@ export default function NewStudioPage() {
               <>
             <div className="v3-main-head">
               <div>
-                <div className="v3-kicker">Фокус задачи</div>
-                <h1 className="v3-title">{hasFocusTask ? 'ORD-123 · Реализовать endpoint POST /orders' : 'Нет активной задачи'}</h1>
+                <div className="v3-kicker">{tr('Фокус задачи')}</div>
+                <h1 className="v3-title">{hasFocusTask ? 'ORD-123 · Реализовать endpoint POST /orders' : tr('Нет активной задачи')}</h1>
                 <div className="v3-subtitle">
                   {hasFocusTask
                     ? `Одна задача, один агент, одно решение. Критерии: ${done} из ${CHECKLIST.length}.`
@@ -1826,7 +1935,7 @@ export default function NewStudioPage() {
               <section className="v3-card">
                 <div className="v3-team-empty">
                   <div>В этом воркспейсе пока нет активной сессии.</div>
-                  <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>Создать команду</button>
+                  <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>{tr('Создать команду')}</button>
                 </div>
               </section>
             )}
@@ -1875,7 +1984,7 @@ export default function NewStudioPage() {
                   className={`v3-right-tab ${rightTab === id ? 'active' : ''}`}
                   onClick={() => setRightTab(id)}
                 >
-                  {label}
+                  {tr(label)}
                 </button>
               ))}
             </div>
@@ -1885,22 +1994,22 @@ export default function NewStudioPage() {
                 <div className="v3-goal-card">
                   <GoalRing value={primaryGoal?.progress ?? 0} />
                   <div>
-                    <div className="v3-kicker">{primaryGoal ? 'Цель' : 'Цель не задана'}</div>
-                    <div className="v3-goal-name">{primaryGoal?.name ?? 'Нет активной цели'}</div>
-                    <div className="v3-panel-sub">{primaryGoal ? `${primaryGoal.progress}% · ${teamMembers.length} агентов` : 'Создайте цель в «Команде»'}</div>
+                    <div className="v3-kicker">{tr(primaryGoal ? 'Цель' : 'Цель не задана')}</div>
+                    <div className="v3-goal-name">{primaryGoal?.name ?? tr('Нет активной цели')}</div>
+                    <div className="v3-panel-sub">{primaryGoal ? `${primaryGoal.progress}% · ${teamMembers.length} агентов` : tr('Создайте цель в «Команде»')}</div>
                   </div>
                 </div>
 
                 <div className="v3-right-section-head">
-                  <div className="v3-team-label">КОМАНДА</div>
+                  <div className="v3-team-label">{tr('Команда').toUpperCase()}</div>
                   {teamMembers.length > 0 && (
-                    <button type="button" className="v3-side-action" onClick={() => openCreate('bot')}>＋ Донайм</button>
+                    <button type="button" className="v3-side-action" onClick={() => openCreate('bot')}>＋ {tr('Донайм')}</button>
                   )}
                 </div>
                 {teamMembers.length === 0 ? (
                   <div className="v3-side-empty">
-                    <div>Команда для этого воркспейса ещё не создана.</div>
-                    <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>Создать команду</button>
+                    <div>{tr('Команда для этого воркспейса ещё не создана.')}</div>
+                    <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>{tr('Создать команду')}</button>
                   </div>
                 ) : (
                   <div className="v3-agent-list">
@@ -1925,19 +2034,19 @@ export default function NewStudioPage() {
                 <div className="v3-approval-card">
                   <div className="v3-approval-eyebrow">
                     <span className="v3-approval-bullet" />
-                    Нужно ваше решение
+                    {tr('Нужно ваше решение')}
                   </div>
-                  <div className="v3-approval-title">Слияние task/ORD-123 в main</div>
+                  <div className="v3-approval-title">{tr('Слияние task/ORD-123 в main')}</div>
                   <div className="v3-approval-copy">
-                    Агент подготовил изменения. Merge и push выполняет только человек.
+                    {tr('Агент подготовил изменения. Merge и push выполняет только человек.')}
                   </div>
                   {approval === 'pending' ? (
                     <div className="v3-approval-actions">
                       <button type="button" className="v3-approve" onClick={() => setApproval('approved')}>
-                        Одобрить
+                        {tr('Одобрить')}
                       </button>
                       <button type="button" className="v3-reject" onClick={() => setApproval('rejected')}>
-                        Отклонить
+                        {tr('Отклонить')}
                       </button>
                     </div>
                   ) : (
@@ -1945,10 +2054,10 @@ export default function NewStudioPage() {
                       {approval === 'approved' ? 'Одобрено (демо)' : 'Отклонено (демо)'}
                     </div>
                   )}
-                  <div className="v3-approval-hint">Прототип: действие не отправляется на сервер.</div>
+                  <div className="v3-approval-hint">{tr('Прототип: действие не отправляется на сервер.')}</div>
                 </div>
                 ) : (
-                  <div className="v3-side-empty">Для этого воркспейса нет ожидающих решений.</div>
+                  <div className="v3-side-empty">{tr('Для этого воркспейса нет ожидающих решений.')}</div>
                 )}
               </>
             )}
@@ -2097,7 +2206,7 @@ export default function NewStudioPage() {
               <>
                 <div className="v3-modal-head">
                   <div>
-                    <div className="v3-kicker">Аналитик</div>
+                    <div className="v3-kicker">{tr('Аналитик')}</div>
                     <div className="v3-modal-title">Разбить проект на воркспейсы?</div>
                   </div>
                   <button type="button" className="v3-modal-close" onClick={closeModal} aria-label="Закрыть">×</button>
@@ -2138,8 +2247,8 @@ export default function NewStudioPage() {
               <>
                 <div className="v3-modal-head">
                   <div>
-                    <div className="v3-kicker">Навигация и действия</div>
-                    <div className="v3-modal-title">Команды</div>
+                    <div className="v3-kicker">{tr('Навигация и действия')}</div>
+                    <div className="v3-modal-title">{tr('Команды')}</div>
                   </div>
                   <button type="button" className="v3-modal-close" onClick={closeModal} aria-label="Закрыть">×</button>
                 </div>
@@ -2213,7 +2322,7 @@ export default function NewStudioPage() {
                 </div>
                 <div className="v3-modal-body">
                   <label className="v3-field">
-                    Название
+                    {tr('Название')}
                     <input
                       autoFocus
                       value={form.title}
@@ -2224,7 +2333,7 @@ export default function NewStudioPage() {
                   {modal === 'mcp' ? (
                     <>
                       <label className="v3-field">
-                        Транспорт
+                        {tr('Транспорт')}
                         <select value={form.transport} onChange={(event) => setForm((previous) => ({ ...previous, transport: event.target.value }))}>
                           <option value="stdio">stdio</option>
                           <option value="sse">sse</option>
@@ -2232,7 +2341,7 @@ export default function NewStudioPage() {
                         </select>
                       </label>
                       <label className="v3-field">
-                        Команда или URL
+                        {tr('Команда или URL')}
                         <input
                           value={form.content}
                           onChange={(event) => setForm((previous) => ({ ...previous, content: event.target.value }))}
@@ -2243,7 +2352,7 @@ export default function NewStudioPage() {
                   ) : modal === 'project' ? (
                     <>
                       <label className="v3-field">
-                        Описание
+                        {tr('Описание')}
                         <input
                           value={form.description}
                           onChange={(event) => setForm((previous) => ({ ...previous, description: event.target.value }))}
@@ -2251,7 +2360,7 @@ export default function NewStudioPage() {
                         />
                       </label>
                       <label className="v3-field">
-                        Идея
+                        {tr('Идея')}
                         <textarea
                           rows={4}
                           value={form.idea}
@@ -2260,14 +2369,14 @@ export default function NewStudioPage() {
                         />
                       </label>
                       <label className="v3-field">
-                        Каталог на диске
+                        {tr('Каталог на диске')}
                         <span className="v3-folder-row">
                           <input
                             value={form.folder}
                             onChange={(event) => setForm((previous) => ({ ...previous, folder: event.target.value }))}
                             placeholder={`~/projects/${slug(form.title || 'project')}`}
                           />
-                          <button type="button" className="v3-btn" onClick={() => folderInputRef.current?.click()}>Выбрать папку</button>
+                          <button type="button" className="v3-btn" onClick={() => folderInputRef.current?.click()}>{tr('Выбрать папку')}</button>
                         </span>
                       </label>
                       <div className="v3-form-hint">Создастся рутовый воркспейс Root / {form.title || 'Проект'} с одним аналитиком. Если идея заполнена, он сразу предложит разбиение на воркспейсы с командами.</div>
@@ -2275,18 +2384,18 @@ export default function NewStudioPage() {
                   ) : modal === 'workspace' ? (
                     <>
                       <label className="v3-field">
-                        Папка на диске
+                        {tr('Папка на диске')}
                         <span className="v3-folder-row">
                           <input
                             value={form.folder}
                             onChange={(event) => setForm((previous) => ({ ...previous, folder: event.target.value }))}
                             placeholder="~/projects/…"
                           />
-                          <button type="button" className="v3-btn" onClick={() => folderInputRef.current?.click()}>Выбрать папку</button>
+                          <button type="button" className="v3-btn" onClick={() => folderInputRef.current?.click()}>{tr('Выбрать папку')}</button>
                         </span>
                       </label>
                       <label className="v3-field">
-                        Команда
+                        {tr('Команда')}
                         <span className="v3-team-picker">
                           {TEAM_ROLES.map((role) => {
                             const checked = form.team.includes(role)
@@ -2342,9 +2451,9 @@ export default function NewStudioPage() {
                   )}
                 </div>
                 <div className="v3-modal-actions">
-                  <button type="button" className="v3-btn" onClick={closeModal}>Отмена</button>
+                  <button type="button" className="v3-btn" onClick={closeModal}>{tr('Отмена')}</button>
                   <button type="button" className="v3-btn v3-btn-primary" disabled={!form.title.trim()} onClick={submitForm}>
-                    {modal === 'mcp' ? 'Подключить' : 'Создать'}
+                    {tr(modal === 'mcp' ? 'Подключить' : 'Создать')}
                   </button>
                 </div>
               </>
