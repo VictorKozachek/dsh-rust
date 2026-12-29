@@ -990,8 +990,8 @@ export default function NewStudioPage() {
     }
   }
 
-  const openCreate = (kind: ModalKind) => {
-    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio', idea: '', folder: '', team: kind === 'workspace' ? ['Аналитик', 'Исполнитель', 'Ревьювер'] : [], assignee: '' })
+  const openCreate = (kind: ModalKind, column = 'backlog') => {
+    setForm({ title: '', description: '', content: '', column, role: 'Исполнитель', transport: 'stdio', idea: '', folder: '', team: kind === 'workspace' ? ['Аналитик', 'Исполнитель', 'Ревьювер'] : [], assignee: '' })
     setModal(kind)
   }
 
@@ -1528,7 +1528,10 @@ export default function NewStudioPage() {
           <div className="v3-kanban-col" key={column.key}>
             <div className="v3-kanban-col-head">
               <span><i style={{ background: column.dot }} />{column.name}</span>
-              <span>{column.cards.length}</span>
+              <span className="v3-kanban-col-actions">
+                <span>{column.cards.length}</span>
+                <button type="button" title={`Добавить задачу в колонку «${column.name}»`} aria-label={`Добавить задачу в колонку «${column.name}»`} onClick={() => openCreate('task', column.key)}>＋</button>
+              </span>
             </div>
             {column.cards.map((card) => (
               <div className="v3-kanban-card" key={card.id}>

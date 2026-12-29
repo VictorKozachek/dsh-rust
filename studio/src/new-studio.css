@@ -894,3 +894,8 @@ button.v3-side-row { cursor: pointer; }
 .v3-palette-hints button:hover { color: var(--v3-text); background: rgba(255, 255, 255, 0.07); }
 .v3-palette-empty { padding: 18px 12px; color: var(--v3-dim); font-size: 11px; }
 .v3-page[data-theme='light'] .v3-palette-hints button { background: rgba(28, 26, 49, 0.03); }
+
+.v3-kanban-col-actions { display: inline-flex; align-items: center; gap: 5px; }
+.v3-kanban-col-actions button { width: 20px; height: 20px; display: grid; place-items: center; border: 1px solid var(--v3-line); border-radius: 6px; background: rgba(255, 255, 255, 0.04); color: var(--v3-dim); font-size: 12px; line-height: 1; cursor: pointer; }
+.v3-kanban-col-actions button:hover { color: var(--v3-text); background: rgba(255, 255, 255, 0.1); }
+.v3-page[data-theme='light'] .v3-kanban-col-actions button { background: rgba(28, 26, 49, 0.03); }
