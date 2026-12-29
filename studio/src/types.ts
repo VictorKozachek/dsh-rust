@@ -1,6 +1,7 @@
 export type Activity = 'tree' | 'services' | 'tests' | 'sessions' | 'team'
 export type BottomTab = 'terminal' | 'problems' | 'debug' | 'output' | 'tests'
-export type RightTab = 'git' | 'tracker' | 'db' | 'plugins'
+export type RightTab = 'git' | 'tracker' | 'db' | 'plugins' | 'team'
+export type StudioView = 'shell' | 'focus'
 
 export interface ChatMessage {
   author: string

@@ -27,7 +27,7 @@ export const MODES: ModeConfig[] = [
     icon: '💻',
     activities: ['tree', 'services', 'tests', 'sessions', 'team'],
     defaultActivity: 'tree',
-    rightTabs: ['git', 'tracker', 'db', 'plugins'],
+    rightTabs: ['git', 'tracker', 'db', 'plugins', 'team'],
     bottomTabs: ['terminal', 'problems', 'debug', 'output', 'tests'],
   },
   {
@@ -36,7 +36,7 @@ export const MODES: ModeConfig[] = [
     icon: '🧭',
     activities: ['tree', 'services', 'tests', 'sessions', 'team'],
     defaultActivity: 'team',
-    rightTabs: ['tracker', 'git', 'plugins'],
+    rightTabs: ['tracker', 'git', 'plugins', 'team'],
     bottomTabs: ['output', 'tests', 'problems'],
   },
   {
@@ -54,7 +54,7 @@ export const MODES: ModeConfig[] = [
     icon: '🧪',
     activities: ['tests', 'services', 'sessions', 'team'],
     defaultActivity: 'tests',
-    rightTabs: ['tracker', 'plugins'],
+    rightTabs: ['tracker', 'plugins', 'team'],
     bottomTabs: ['tests', 'output', 'problems'],
   },
   {
@@ -63,7 +63,7 @@ export const MODES: ModeConfig[] = [
     icon: '📊',
     activities: ['team', 'sessions', 'services', 'tests'],
     defaultActivity: 'team',
-    rightTabs: ['tracker', 'plugins'],
+    rightTabs: ['tracker', 'plugins', 'team'],
     bottomTabs: ['output'],
   },
   {
@@ -72,7 +72,7 @@ export const MODES: ModeConfig[] = [
     icon: '📐',
     activities: ['tree', 'sessions', 'team'],
     defaultActivity: 'sessions',
-    rightTabs: ['tracker', 'plugins'],
+    rightTabs: ['tracker', 'plugins', 'team'],
     bottomTabs: ['output'],
   },
   {
@@ -81,7 +81,7 @@ export const MODES: ModeConfig[] = [
     icon: '🎨',
     activities: ['tree', 'sessions', 'team'],
     defaultActivity: 'tree',
-    rightTabs: ['plugins'],
+    rightTabs: ['plugins', 'team'],
     bottomTabs: ['output'],
   },
   {
@@ -90,7 +90,7 @@ export const MODES: ModeConfig[] = [
     icon: '🛡',
     activities: ['services', 'sessions', 'team'],
     defaultActivity: 'services',
-    rightTabs: ['plugins'],
+    rightTabs: ['plugins', 'team'],
     bottomTabs: ['output', 'problems'],
   },
 ]

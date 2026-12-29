@@ -1,12 +1,15 @@
 import type { ModeConfig, ModeId } from '../modes'
+import type { StudioView } from '../types'
 
 interface Props {
   mode: ModeId
   modes: ModeConfig[]
   onModeChange: (mode: ModeId) => void
+  view: StudioView
+  onViewChange: (view: StudioView) => void
 }
 
-export function Topbar({ mode, modes, onModeChange }: Props) {
+export function Topbar({ mode, modes, onModeChange, view, onViewChange }: Props) {
   return (
     <header className="topbar">
       <div className="selector">Проект: ОЗОН ▾</div>
@@ -25,6 +28,22 @@ export function Topbar({ mode, modes, onModeChange }: Props) {
           ))}
         </select>
       </label>
+      <div className="view-switch" role="tablist" aria-label="Вид">
+        <button
+          type="button"
+          className={view === 'shell' ? 'active' : ''}
+          onClick={() => onViewChange('shell')}
+        >
+          Оболочка
+        </button>
+        <button
+          type="button"
+          className={view === 'focus' ? 'active' : ''}
+          onClick={() => onViewChange('focus')}
+        >
+          Фокус
+        </button>
+      </div>
       <div className="spacer" />
       <div className="goal-progress">
         <span>Цель: 60%</span>
