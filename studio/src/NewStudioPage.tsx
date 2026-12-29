@@ -313,6 +313,9 @@ const EN: Record<string, string> = {
   'Команда или URL': 'Command or URL',
   'В воркспейс': 'Into workspace', 'В проект': 'Into project',
   'Хранилище': 'Storage', 'Недоступно': 'Unavailable',
+  'Цель для команды': 'Goal for team', 'Правило для команды': 'Rule for team', 'Скилл для команды': 'Skill for team',
+  'Бот для команды': 'Bot for team', 'MCP для воркспейса': 'MCP for workspace', 'Задача для воркспейса': 'Task for workspace',
+  'агентов': 'agents', 'не создана': 'not created',
 }
 
 const PROJECT_TREE: TreeNode = {
@@ -1842,6 +1845,14 @@ export default function NewStudioPage() {
     </>
   )
 
+  const modalContextLabel = modal === 'goal' ? 'Цель для команды'
+    : modal === 'rule' ? 'Правило для команды'
+      : modal === 'skill' ? 'Скилл для команды'
+        : modal === 'bot' ? 'Бот для команды'
+          : modal === 'task' ? 'Задача для воркспейса'
+            : 'MCP для воркспейса'
+  const agentCount = `${teamMembers.length} ${language === 'en' ? 'agents' : teamMembers.length === 1 ? 'агент' : teamMembers.length >= 2 && teamMembers.length <= 4 ? 'агента' : 'агентов'}`
+
   const snapshot = useMemo<StoredState>(() => ({
     version: 1,
     projects, project, workspace, workspaceFolders, teamsByWorkspace, extraSessions,
@@ -2011,7 +2022,7 @@ export default function NewStudioPage() {
 
             <div className="v3-project-foot">
               <div className="v3-foot-label">Правила и скиллы</div>
-              <div className="v3-foot-value">{teamMembers.length} агентов · {workspaceOptions.length} воркспейсов</div>
+              <div className="v3-foot-value">{agentCount} · {workspaceOptions.length} воркспейсов</div>
             </div>
           </aside>
 
@@ -2112,7 +2123,7 @@ export default function NewStudioPage() {
                   <div>
                     <div className="v3-kicker">{tr(primaryGoal ? 'Цель' : 'Цель не задана')}</div>
                     <div className="v3-goal-name">{primaryGoal?.name ?? tr('Нет активной цели')}</div>
-                    <div className="v3-panel-sub">{primaryGoal ? `${primaryGoal.progress}% · ${teamMembers.length} агентов` : tr('Создайте цель в «Команде»')}</div>
+                    <div className="v3-panel-sub">{primaryGoal ? `${primaryGoal.progress}% · ${agentCount}` : tr('Создайте цель в «Команде»')}</div>
                   </div>
                 </div>
 
@@ -2437,8 +2448,11 @@ export default function NewStudioPage() {
                   <button type="button" className="v3-modal-close" onClick={closeModal} aria-label="Закрыть">×</button>
                 </div>
                 <div className="v3-modal-body">
-                  {(modal === 'goal' || modal === 'rule' || modal === 'skill' || modal === 'bot' || modal === 'mcp') && (
-                    <div className="v3-modal-context">{tr('Воркспейс')}: <strong>{workspace}</strong></div>
+                  {(modal === 'goal' || modal === 'rule' || modal === 'skill' || modal === 'bot' || modal === 'task' || modal === 'mcp') && (
+                    <div className="v3-modal-context">
+                      <div className="v3-modal-context-main">{tr(modalContextLabel)}: <strong>{workspace}</strong></div>
+                      <div className="v3-modal-context-sub">{tr('Проект')}: {project} · {tr('Команда')}: {teamMembers.length > 0 ? agentCount : tr('не создана')}</div>
+                    </div>
                   )}
                   <label className="v3-field">
                     {tr('Название')}

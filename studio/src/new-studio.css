@@ -821,3 +821,8 @@ button.v3-side-row { cursor: pointer; }
 .v3-modal-context strong { color: var(--v3-text); }
 
 .v3-storage-value { color: var(--v3-dim); font-size: 10px; }
+
+.v3-modal-context { display: flex; flex-direction: column; gap: 3px; border-left: 3px solid var(--v3-blue); }
+.v3-modal-context-main { color: var(--v3-text); font-size: 11px; font-weight: 650; }
+.v3-modal-context-main strong { color: var(--v3-blue-2); }
+.v3-modal-context-sub { color: var(--v3-dim); font-size: 10px; }
