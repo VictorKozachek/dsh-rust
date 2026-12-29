@@ -801,8 +801,11 @@ export default function NewStudioPage() {
   )
   const [dirtyFiles, setDirtyFiles] = useState<Record<string, boolean>>({})
   const initialFile = 'backend/service1/src/handler.go'
-  const [tabs, setTabs] = useState<AppTab[]>([{ id: 'screen:tree', kind: 'tree', title: 'Дерево' }])
-  const [activeTabId, setActiveTabId] = useState('screen:tree')
+  const [tabs, setTabs] = useState<AppTab[]>([
+    { id: 'focus', kind: 'focus', title: 'Фокус' },
+    { id: `file:${initialFile}`, kind: 'editor', title: 'handler.go', file: initialFile },
+  ])
+  const [activeTabId, setActiveTabId] = useState(`file:${initialFile}`)
   const [goalsByWorkspace, setGoalsByWorkspace] = useState<Record<string, Goal[]>>(() => ({
     'Backend / Service1': GOALS_DATA.map((goal) => ({ ...goal })),
   }))
@@ -926,7 +929,6 @@ export default function NewStudioPage() {
   }
 
   const openFile = (path: string) => {
-    setActiveNav('editor')
     openTab({
       id: `file:${path}`,
       kind: 'editor',
@@ -946,6 +948,10 @@ export default function NewStudioPage() {
 
   const openScreen = (kind: ScreenKind) => {
     if (kind === 'chat') return
+    if (kind === 'tree') {
+      setActiveNav('tree')
+      return
+    }
     if (kind === 'editor') {
       setActiveNav('editor')
       openFile(selectedFile)
@@ -966,8 +972,7 @@ export default function NewStudioPage() {
     if (tab?.file) setSelectedFile(tab.file)
     if (tab?.sessionId) setActiveSessionId(tab.sessionId)
     if (tab?.kind === 'focus') setActiveSessionId(focusSessionId)
-    if (tab?.kind === 'editor') setActiveNav('editor')
-    else if (tab && tab.kind !== 'chat') setActiveNav(tab.kind)
+    if (tab && tab.kind !== 'editor' && tab.kind !== 'chat') setActiveNav(tab.kind)
   }
 
   const closeTab = (tabId: string) => {
@@ -1442,87 +1447,6 @@ export default function NewStudioPage() {
         ＋
       </button>
     </div>
-  )
-
-  const renderTree = () => (
-    <>
-      <div className="v3-main-head">
-        <div>
-          <div className="v3-kicker">{tr('Проект')}</div>
-          <h1 className="v3-title">{tr('Дерево проекта')}</h1>
-          <div className="v3-subtitle">{project} · {workspace} · {teamMembers.length > 0 ? agentCount : tr('Команда не создана')}</div>
-        </div>
-      </div>
-      <section className="v3-card v3-tree-screen-card">
-        <div className="v3-card-head"><span>{tr('Дерево проекта')}</span><span className="v3-card-meta">{project}</span></div>
-        <div className="v3-tree-screen-body">
-          <div className="v3-tree-screen-toolbar">
-            <select
-              className="v3-project-title v3-project-select"
-              aria-label={tr('Выбрать проект')}
-              title={tr('Выбрать проект')}
-              value={project}
-              onChange={(event) => selectProject(event.target.value)}
-            >
-              {projectOptions.map((option) => <option key={option}>{option}</option>)}
-            </select>
-            <div className="v3-workspace-picker">
-              <div className="v3-picker-label">{tr('Воркспейс и команда')}</div>
-              <select
-                className="v3-panel-workspace-select"
-                aria-label={tr('Воркспейс и команда')}
-                title={workspaceFolders[workspace] ? `Папка: ${workspaceFolders[workspace]}` : undefined}
-                value={workspace}
-                onChange={(event) => switchWorkspace(event.target.value)}
-              >
-                {workspaceOptions.map((option) => <option key={option}>{option}</option>)}
-              </select>
-              <div className="v3-picker-hint">{teamMembers.length > 0 ? `${tr('Команда')}: ${agentCount}` : tr('Команда не создана')}</div>
-            </div>
-            <div className="v3-project-actions">
-              <button type="button" onClick={() => openCreate('workspace')}>＋ {tr('Воркспейс')}</button>
-              <button type="button" onClick={() => openCreate('project')}>＋ {tr('Проект')}</button>
-            </div>
-          </div>
-
-          <div className="v3-tree-head">
-            <div className="v3-section-label">{tr('Дерево проекта')}</div>
-            <button
-              type="button"
-              className="v3-tree-toggle"
-              title={tr(treeOpen ? 'Спрятать дерево' : 'Показать дерево')}
-              onClick={() => setTreeOpen((value) => !value)}
-            >
-              {tr(treeOpen ? 'Спрятать' : 'Показать')}
-            </button>
-          </div>
-          {treeOpen && (
-            <div className="v3-tree" role="tree" aria-label={`Дерево проекта ${project}`}>
-              <TreeRow
-                node={projectTree}
-                depth={0}
-                openNodes={openNodes}
-                activeSessionId={activeSessionId}
-                selectedFile={selectedFile}
-                activeWorkspaceId={activeWorkspaceId}
-                onToggle={toggleNode}
-                onSelectSession={openChat}
-                onOpenFile={openFile}
-                onOpenScreen={openScreen}
-                onAction={handleTreeAction}
-                activeWorkspace={workspace}
-                onSelectWorkspace={switchWorkspace}
-              />
-            </div>
-          )}
-
-          <div className="v3-project-foot">
-            <div className="v3-foot-label">{tr('Правила и скиллы')}</div>
-            <div className="v3-foot-value">{agentCount} · {workspaceOptions.length} воркспейсов</div>
-          </div>
-        </div>
-      </section>
-    </>
   )
 
   const renderEditor = () => {
@@ -2208,10 +2132,78 @@ export default function NewStudioPage() {
             )}
           </nav>
 
+          {activeNav === 'tree' && (
+            <aside className="v3-projects">
+              <div className="v3-kicker">{tr('Проект')}</div>
+              <select
+                className="v3-project-title v3-project-select"
+                aria-label={tr('Выбрать проект')}
+                title={tr('Выбрать проект')}
+                value={project}
+                onChange={(event) => selectProject(event.target.value)}
+              >
+                {projectOptions.map((option) => <option key={option}>{option}</option>)}
+              </select>
+              <div className="v3-panel-sub">{tr('Рабочее пространство')}</div>
+              <div className="v3-workspace-picker">
+                <div className="v3-picker-label">{tr('Воркспейс и команда')}</div>
+                <select
+                  className="v3-panel-workspace-select"
+                  aria-label={tr('Воркспейс и команда')}
+                  title={workspaceFolders[workspace] ? `Папка: ${workspaceFolders[workspace]}` : undefined}
+                  value={workspace}
+                  onChange={(event) => switchWorkspace(event.target.value)}
+                >
+                  {workspaceOptions.map((option) => <option key={option}>{option}</option>)}
+                </select>
+                <div className="v3-picker-hint">{teamMembers.length > 0 ? `${tr('Команда')}: ${agentCount}` : tr('Команда не создана')}</div>
+              </div>
+              <div className="v3-project-actions">
+                <button type="button" onClick={() => openCreate('workspace')}>＋ {tr('Воркспейс')}</button>
+                <button type="button" onClick={() => openCreate('project')}>＋ {tr('Проект')}</button>
+              </div>
+
+              <div className="v3-tree-head">
+                <div className="v3-section-label">{tr('Дерево проекта')}</div>
+                <button
+                  type="button"
+                  className="v3-tree-toggle"
+                  title={tr(treeOpen ? 'Спрятать дерево' : 'Показать дерево')}
+                  onClick={() => setTreeOpen((value) => !value)}
+                >
+                  {tr(treeOpen ? 'Спрятать' : 'Показать')}
+                </button>
+              </div>
+              {treeOpen && (
+                <div className="v3-tree" role="tree" aria-label={`Дерево проекта ${project}`}>
+                  <TreeRow
+                    node={projectTree}
+                    depth={0}
+                    openNodes={openNodes}
+                    activeSessionId={activeSessionId}
+                    selectedFile={selectedFile}
+                    activeWorkspaceId={activeWorkspaceId}
+                    onToggle={toggleNode}
+                    onSelectSession={openChat}
+                    onOpenFile={openFile}
+                    onOpenScreen={openScreen}
+                    onAction={handleTreeAction}
+                    activeWorkspace={workspace}
+                    onSelectWorkspace={switchWorkspace}
+                  />
+                </div>
+              )}
+
+              <div className="v3-project-foot">
+                <div className="v3-foot-label">{tr('Правила и скиллы')}</div>
+                <div className="v3-foot-value">{agentCount} · {workspaceOptions.length} воркспейсов</div>
+              </div>
+            </aside>
+          )}
 
           <main className="v3-main">
             {renderTabs()}
-            {activeKind === 'tree' ? renderTree() : activeKind === 'focus' ? (
+            {activeKind === 'focus' ? (
               <>
             <div className="v3-main-head">
               <div>
