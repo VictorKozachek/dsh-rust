@@ -1,0 +1,62 @@
+[
+  {
+    "provider": "local",
+    "path": "/Users/victor/projects/dsh-rust/studio/design/flux/concept-01-refined.png",
+    "model": "flux2-klein-4b",
+    "quantize": "4",
+    "steps": 4,
+    "width": 1440,
+    "height": 896,
+    "seed": 911262550,
+    "bytes": 673700,
+    "seconds": 155.9,
+    "prompt": "High-fidelity desktop IDE user interface concept for an AI-native development studio. Keep the familiar structure of a professional code editor: slim top bar, narrow left activity rail, project tree sidebar with sessions, workspaces, kanban and files, central editor with tabs, compact bottom panel with terminal and tests, right inspector with git, tracker, database and plugin sections, subtle status bar. Dark charcoal-indigo theme, soft sapphire blue accent with tiny mint and amber highlights, generous spacing, clear visual hierarchy, minimal borders, crisp 1px dividers, subtle hover glow, premium calm productivity app, modern flat design with soft depth. Desktop app UI concept, 16:10, labels as thin grey placeholder lines, no readable text, no letters, no numbers, no watermark, no browser chrome, no device mockup, no photo of a screen.",
+    "name": "concept-01-refined",
+    "ok": true
+  },
+  {
+    "provider": "local",
+    "path": "/Users/victor/projects/dsh-rust/studio/design/flux/concept-02-focus.png",
+    "model": "flux2-klein-4b",
+    "quantize": "4",
+    "steps": 4,
+    "width": 1440,
+    "height": 896,
+    "seed": 1151464138,
+    "bytes": 592326,
+    "seconds": 155.4,
+    "prompt": "High-fidelity desktop application UI concept for an AI-native IDE with a calm human-in-the-loop focus. Slim vertical icon rail on far left; narrow project sidebar; central workspace showing one active task card, an AI agent conversation thread and a code diff preview; calm right rail with team agents (orchestrator, designer, developer, reviewer, tester) as small status cards, goal progress and a human approval prompt; collapsible bottom drawer; top command/search bar. Deep warm charcoal and midnight blue, muted lavender and soft amber accents, gentle glow on the active agent, generous whitespace, layered glass panels, rounded corners, fine dividers, premium productivity app, calm and intuitive, uncluttered. Desktop UI concept, 16:10, labels as thin grey placeholder lines, no readable text, no letters, no numbers, no watermark, no browser chrome, no device mockup, no photo of a screen.",
+    "name": "concept-02-focus",
+    "ok": true
+  },
+  {
+    "provider": "local",
+    "path": "/Users/victor/projects/dsh-rust/studio/design/flux/concept-03-command.png",
+    "model": "flux2-klein-4b",
+    "quantize": "4",
+    "steps": 4,
+    "width": 1440,
+    "height": 896,
+    "seed": 1151217601,
+    "bytes": 617663,
+    "seconds": 154.9,
+    "prompt": "High-fidelity desktop application UI concept: an AI team command center for a software project. Slim left navigation rail, top goal and progress header, central kanban board with wide task cards in several columns, right rail with team agent avatars and statuses, a live activity feed, approvals and budget, a small timeline. Calm dark theme, deep slate and ink blue, soft cyan, amber and coral accents, elegant card design, clear hierarchy, generous spacing, human-friendly, approachable, not developer-only, modern minimal. Desktop UI concept, 16:10, labels as thin grey placeholder lines, no readable text, no letters, no numbers, no watermark, no browser chrome, no device mockup, no photo of a screen.",
+    "name": "concept-03-command",
+    "ok": true
+  },
+  {
+    "provider": "local",
+    "path": "/Users/victor/projects/dsh-rust/studio/design/flux/concept-04-workbench.png",
+    "model": "flux2-klein-4b",
+    "quantize": "4",
+    "steps": 4,
+    "width": 1440,
+    "height": 896,
+    "seed": 504339936,
+    "bytes": 698075,
+    "seconds": 154.5,
+    "prompt": "High-fidelity desktop UI concept for a universal AI-native workbench, a more intuitive alternative to a traditional IDE. One large command canvas in the center with an omni search bar, a stack of rich task cards and an inline AI assistant panel; collapsible left workspace explorer; a right panel showing a visual graph of project, agents and goals plus a design asset preview card; slim bottom timeline strip. Deep graphite and indigo, soft cream glass cards, cool blue accent, warm amber highlights, spacious bento-like layout, clear visual hierarchy, approachable and human, modern desktop app. Desktop UI concept, 16:10, labels as thin grey placeholder lines, no readable text, no letters, no numbers, no watermark, no browser chrome, no device mockup, no photo of a screen.",
+    "name": "concept-04-workbench",
+    "ok": true
+  }
+]
