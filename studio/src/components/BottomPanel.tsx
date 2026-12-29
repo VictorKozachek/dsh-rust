@@ -4,6 +4,7 @@ import { TestTree, type TestNode } from './TestTree'
 
 interface Props {
   activeBottom: BottomTab
+  tabs: BottomTab[]
   collapsed: boolean
   onSelect: (tab: BottomTab) => void
   onToggleCollapse: () => void
@@ -19,11 +20,11 @@ const TABS: { id: BottomTab; label: string; badge?: string }[] = [
   { id: 'tests', label: 'Тесты' },
 ]
 
-export function BottomPanel({ activeBottom, collapsed, onSelect, onToggleCollapse }: Props) {
+export function BottomPanel({ activeBottom, tabs, collapsed, onSelect, onToggleCollapse }: Props) {
   return (
     <div className={`bottom-panel ${collapsed ? 'collapsed' : ''}`}>
       <div className="bottom-tabs">
-        {TABS.map((tab) => (
+        {TABS.filter((tab) => tabs.includes(tab.id)).map((tab) => (
           <div
             key={tab.id}
             className={`bottom-tab ${activeBottom === tab.id ? 'active' : ''}`}
