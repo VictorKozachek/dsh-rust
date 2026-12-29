@@ -8,6 +8,7 @@ import { StatusBar } from './components/StatusBar'
 import { Tabs } from './components/Tabs'
 import { Topbar } from './components/Topbar'
 import { FILES, SERVICES, SESSIONS } from './data/mock'
+import { DEFAULT_MODE_ID, MODES, findMode, type ModeId } from './modes'
 import type {
   Activity,
   BottomTab,
@@ -38,6 +39,7 @@ function nowTime(): string {
 }
 
 export default function App() {
+  const [mode, setMode] = useState<ModeId>(DEFAULT_MODE_ID)
   const [activeActivity, setActiveActivity] = useState<Activity>('tree')
   const [tabs, setTabs] = useState<Tab[]>([INITIAL_TAB])
   const [activeTab, setActiveTab] = useState<string | null>(INITIAL_TAB.id)
@@ -46,6 +48,7 @@ export default function App() {
   const [activeBottom, setActiveBottom] = useState<BottomTab>('terminal')
   const [bottomCollapsed, setBottomCollapsed] = useState(false)
   const [activeRight, setActiveRight] = useState<RightTab>('git')
+  const modeConfig = findMode(mode)
 
   const openFile = (path: string) => {
     const file = FILES_DATA[path]
@@ -155,13 +158,21 @@ export default function App() {
     )
   }
 
+  const changeMode = (nextMode: ModeId) => {
+    const config = findMode(nextMode)
+    setMode(nextMode)
+    setActiveActivity(config.defaultActivity)
+    setActiveRight(config.rightTabs[0] ?? 'plugins')
+    setActiveBottom(config.bottomTabs[0] ?? 'output')
+  }
+
   const active = tabs.find((tab) => tab.id === activeTab)
 
   return (
     <>
-      <Topbar />
+      <Topbar mode={mode} modes={MODES} onModeChange={changeMode} />
       <div className="app-body">
-        <ActivityBar active={activeActivity} onChange={setActiveActivity} />
+        <ActivityBar active={activeActivity} activities={modeConfig.activities} onChange={setActiveActivity} />
         <Sidebar
           activeActivity={activeActivity}
           sessions={sessions}
@@ -182,12 +193,13 @@ export default function App() {
           <Center activeTab={active} sessions={sessions} onSend={sendMessage} />
           <BottomPanel
             activeBottom={activeBottom}
+            tabs={modeConfig.bottomTabs}
             collapsed={bottomCollapsed}
             onSelect={setActiveBottom}
             onToggleCollapse={() => setBottomCollapsed((value) => !value)}
           />
         </main>
-        <RightPanel activeRight={activeRight} onSelect={setActiveRight} onOpenFile={openFile} />
+        <RightPanel activeRight={activeRight} tabs={modeConfig.rightTabs} onSelect={setActiveRight} onOpenFile={openFile} />
       </div>
       <StatusBar />
     </>

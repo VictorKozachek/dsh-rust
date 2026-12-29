@@ -483,3 +483,21 @@
   height: 100vh;
   overflow: hidden;
 }
+
+.mode-selector {
+  gap: 6px;
+  cursor: pointer;
+}
+.mode-selector select {
+  font: inherit;
+  color: var(--text);
+  background: transparent;
+  border: none;
+  outline: none;
+  cursor: pointer;
+  padding: 0;
+}
+.mode-selector select option {
+  background: var(--bg-panel);
+  color: var(--text);
+}

@@ -10,13 +10,14 @@ const ITEMS: { id: Activity; title: string; icon: string; badge?: string }[] = [
 
 interface Props {
   active: Activity
+  activities: Activity[]
   onChange: (activity: Activity) => void
 }
 
-export function ActivityBar({ active, onChange }: Props) {
+export function ActivityBar({ active, activities, onChange }: Props) {
   return (
     <nav className="activity-bar" aria-label="Разделы">
-      {ITEMS.map((item) => (
+      {ITEMS.filter((item) => activities.includes(item.id)).map((item) => (
         <div
           key={item.id}
           className={`activity-icon ${active === item.id ? 'active' : ''}`}

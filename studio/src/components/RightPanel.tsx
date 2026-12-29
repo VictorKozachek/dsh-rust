@@ -3,6 +3,7 @@ import type { RightTab } from '../types'
 
 interface Props {
   activeRight: RightTab
+  tabs: RightTab[]
   onSelect: (tab: RightTab) => void
   onOpenFile: (path: string) => void
 }
@@ -31,11 +32,11 @@ const ISSUES = TRACKER_ISSUES as unknown as {
 const DB = DB_CONNECTIONS as unknown as { name: string; access: string; status: string }[]
 const PLUGIN_LIST = PLUGINS as unknown as { name: string; status: string }[]
 
-export function RightPanel({ activeRight, onSelect, onOpenFile }: Props) {
+export function RightPanel({ activeRight, tabs, onSelect, onOpenFile }: Props) {
   return (
     <aside className="right-panel">
       <div className="right-tabs">
-        {TABS.map((tab) => (
+        {TABS.filter((tab) => tabs.includes(tab.id)).map((tab) => (
           <div
             key={tab.id}
             className={`right-tab ${activeRight === tab.id ? 'active' : ''}`}
