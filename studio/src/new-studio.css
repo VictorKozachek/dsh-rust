@@ -870,3 +870,19 @@ button.v3-side-row { cursor: pointer; }
 }
 
 .v3-project-select { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%23a09cbb' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 2px center; padding-right: 20px; }
+
+/* explicit project/workspace/team pickers */
+.v3-workspace-picker { margin-top: 12px; padding: 10px; border: 1px solid var(--v3-line); border-radius: 10px; background: rgba(255, 255, 255, 0.03); }
+.v3-picker-label { margin-bottom: 5px; color: var(--v3-dim); font-size: 8px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; }
+.v3-panel-workspace-select { width: 100%; appearance: none; border: 1px solid var(--v3-line); border-radius: 7px; outline: none; background: rgba(255, 255, 255, 0.05); color: var(--v3-text); padding: 6px 8px; font: inherit; font-size: 10px; font-weight: 650; cursor: pointer; }
+.v3-panel-workspace-select option { background: var(--v3-panel); color: var(--v3-text); }
+.v3-picker-hint { margin-top: 6px; color: var(--v3-dim); font-size: 9px; }
+.v3-inline-select { appearance: none; border: none; border-bottom: 1px dashed rgba(126, 160, 255, 0.6); outline: none; background: transparent; color: var(--v3-blue-2); font: inherit; font-size: inherit; font-weight: 650; padding: 0 2px 1px; cursor: pointer; }
+.v3-inline-select option { background: var(--v3-panel); color: var(--v3-text); }
+.v3-modal-context-main { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.v3-modal-context-sub { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.v3-page[data-theme='light'] .v3-workspace-picker { background: rgba(28, 26, 49, 0.025); }
+.v3-page[data-theme='light'] .v3-panel-workspace-select { background: rgba(28, 26, 49, 0.04); }
+
+.v3-inline-select { appearance: none; border: 1px solid rgba(126, 160, 255, 0.4); border-radius: 6px; background-color: rgba(78, 125, 243, 0.14); background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='7' viewBox='0 0 10 7'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%237ea0ff' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 5px center; padding: 2px 19px 2px 6px; cursor: pointer; }
+.v3-inline-select:hover { border-color: var(--v3-blue-2); }
