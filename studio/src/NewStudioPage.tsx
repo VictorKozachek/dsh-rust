@@ -17,7 +17,7 @@ import {
   TEST_TREE,
   TRACKER_ISSUES,
 } from './data/mock'
-import type { ChatMessage, FileInfo, Goal, KanbanColumn, Service, SessionsMap } from './types'
+import type { ChatMessage, FileInfo, Goal, KanbanColumn, Service, SessionsMap, TeamMember } from './types'
 
 type IconName =
   | 'project'
@@ -37,7 +37,10 @@ type IconName =
 type Approval = 'pending' | 'approved' | 'rejected'
 type ScreenKind = 'focus' | 'editor' | 'chat' | 'kanban' | 'team' | 'tests' | 'rules' | 'design' | 'tools' | 'activity' | 'settings'
 type AppTab = { id: string; kind: ScreenKind; title: string; file?: string; sessionId?: string }
-type ModalKind = 'rule' | 'skill' | 'goal' | 'task' | 'palette'
+type ModalKind = 'rule' | 'skill' | 'goal' | 'task' | 'palette' | 'project' | 'workspace' | 'bot'
+type ProjectEntry = { name: string; workspaces: string[] }
+type RightRailTab = 'team' | 'git' | 'tracker' | 'db' | 'plugins'
+type TerminalTab = 'terminal' | 'problems' | 'output'
 type KnowledgeItem = { id: string; name: string; description: string; content: string; path?: string }
 
 const ICONS: Record<IconName, React.ReactNode> = {
@@ -260,6 +263,40 @@ const PROJECT_TREE: TreeNode = {
   ],
 }
 
+const slug = (value: string): string => value.toLowerCase().replace(/[^a-z0-9а-я]+/gi, '-').replace(/^-+|-+$/g, '') || 'item'
+
+const workspaceNode = (workspaceName: string, index: number): TreeNode => ({
+  id: `ws-${index}-${slug(workspaceName)}`,
+  label: workspaceName,
+  kind: 'folder',
+  children: [
+    { id: `ws-${index}-${slug(workspaceName)}-kanban`, label: 'Kanban', kind: 'kanban', badge: '0' },
+    { id: `ws-${index}-${slug(workspaceName)}-src`, label: 'src', kind: 'folder' },
+    { id: `ws-${index}-${slug(workspaceName)}-team`, label: 'Команда', kind: 'folder' },
+  ],
+})
+
+const STATIC_WORKSPACES = ['Backend / Service1', 'Backend / Service2', 'Frontend', 'Devops']
+
+const buildProjectTree = (projectName: string, workspaces: string[]): TreeNode => {
+  if (projectName === 'ОЗОН') {
+    const extras = workspaces.filter((name) => !STATIC_WORKSPACES.includes(name))
+    return {
+      ...PROJECT_TREE,
+      children: [
+        ...(PROJECT_TREE.children ?? []),
+        ...extras.map((name, index) => workspaceNode(name, index)),
+      ],
+    }
+  }
+  return {
+    id: 'project',
+    label: projectName,
+    kind: 'project',
+    children: workspaces.map((name, index) => workspaceNode(name, index)),
+  }
+}
+
 const FILES_DATA = FILES as unknown as Record<string, FileInfo>
 const STATUS_LABEL: Record<string, string> = {
   running: 'работает',
@@ -325,7 +362,8 @@ const DIFF_LINES = [
 ]
 
 const SESSIONS_DATA = SESSIONS as unknown as SessionsMap
-const TEAM_DATA = TEAM as unknown as { role: string; session: string; status: string }[]
+const TEAM_DATA = TEAM as unknown as TeamMember[]
+const TEAM_ROLES = ['Оркестратор', 'Исполнитель', 'Ревьювер', 'Тестировщик', 'Дизайнер', 'Аналитик', 'Менеджер', 'SRE']
 
 function timeNow(): string {
   const now = new Date()
@@ -442,8 +480,24 @@ function TreeRow({
 
 export default function NewStudioPage() {
   const [activeNav, setActiveNav] = useState<ScreenKind>('editor')
+  const [projects, setProjects] = useState<ProjectEntry[]>([{ name: 'ОЗОН', workspaces: [...WORKSPACE_OPTIONS] }])
   const [project, setProject] = useState('ОЗОН')
   const [workspace, setWorkspace] = useState('Backend / Service1')
+  const [teamsByWorkspace, setTeamsByWorkspace] = useState<Record<string, TeamMember[]>>(() => ({ 'Backend / Service1': TEAM_DATA.map((member) => ({ ...member })) }))
+  const [extraSessions, setExtraSessions] = useState<Record<string, { name: string; role: string; status: string }>>({})
+  const [rightTab, setRightTab] = useState<RightRailTab>('team')
+  const [bottomOpen, setBottomOpen] = useState(true)
+  const [terminalTab, setTerminalTab] = useState<TerminalTab>('terminal')
+  const [terminalInput, setTerminalInput] = useState('')
+  const [terminalLines, setTerminalLines] = useState<string[]>([
+    '$ go test ./...',
+    'ok  github.com/ozon/service1/src  2.14s',
+    'FAIL github.com/ozon/service1/tests/integration [build failed]',
+    '$ go build ./...',
+    '✓ build succeeded',
+    '$ go run main.go',
+    'Starting server on :8080...',
+  ])
   const [activeSessionId, setActiveSessionId] = useState('executor')
   const [messagesBySession, setMessagesBySession] = useState<Record<string, ChatMessage[]>>(() =>
     Object.fromEntries(
@@ -478,12 +532,17 @@ export default function NewStudioPage() {
   const [kanban, setKanban] = useState<KanbanColumn[]>(() => COLUMNS_DATA.map((column) => ({ ...column, cards: [...column.cards] })))
   const [services, setServices] = useState<Service[]>(() => SERVICES_DATA.map((service) => ({ ...service })))
   const [modal, setModal] = useState<ModalKind | null>(null)
-  const [form, setForm] = useState({ title: '', description: '', content: '', column: 'backlog' })
+  const [form, setForm] = useState({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель' })
   const [knowledgeTab, setKnowledgeTab] = useState<'rules' | 'skills'>('rules')
   const [toolTab, setToolTab] = useState<'git' | 'tracker' | 'db' | 'plugins' | 'services' | 'tests'>('git')
   const messagesRef = useRef<HTMLDivElement>(null)
-  const activeSession = SESSIONS_DATA[activeSessionId]
-  const activeWorkspaceId = WORKSPACE_NODE_IDS[workspace] ?? 'service1'
+  const sessionInfo = (id: string) => SESSIONS_DATA[id] ?? extraSessions[id]
+  const activeSession = sessionInfo(activeSessionId)
+  const projectOptions = projects.map((item) => item.name)
+  const workspaceOptions = projects.find((item) => item.name === project)?.workspaces ?? []
+  const teamMembers = teamsByWorkspace[workspace] ?? []
+  const projectTree = buildProjectTree(project, workspaceOptions)
+  const activeWorkspaceId = WORKSPACE_NODE_IDS[workspace] ?? `ws-${workspaceOptions.indexOf(workspace)}-${slug(workspace)}`
   const messages = messagesBySession[activeSessionId] ?? []
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0]
   const activeKind = activeTab?.kind ?? 'focus'
@@ -523,7 +582,7 @@ export default function NewStudioPage() {
     openTab({
       id: `chat:${sessionId}`,
       kind: 'chat',
-      title: `@${SESSIONS_DATA[sessionId]?.name ?? sessionId}`,
+      title: `@${sessionInfo(sessionId)?.name ?? sessionId}`,
       sessionId,
     })
   }
@@ -573,22 +632,72 @@ export default function NewStudioPage() {
   }
 
   const openCreate = (kind: ModalKind) => {
-    setForm({ title: '', description: '', content: '', column: 'backlog' })
+    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель' })
     setModal(kind)
   }
 
   const closeModal = () => {
     setModal(null)
-    setForm({ title: '', description: '', content: '', column: 'backlog' })
+    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель' })
   }
 
   const saveFile = (path: string) => {
     setDirtyFiles((previous) => ({ ...previous, [path]: false }))
   }
 
+  const createTeam = () => {
+    if (teamMembers.length > 0) return
+    setTeamsByWorkspace((previous) => ({
+      ...previous,
+      [workspace]: [{ role: 'Оркестратор', session: 'orchestrator', status: 'idle' }],
+    }))
+  }
+
+  const runTerminalCommand = () => {
+    const command = terminalInput.trim()
+    if (!command) return
+    if (command === 'clear') {
+      setTerminalLines([])
+      setTerminalInput('')
+      return
+    }
+    let output: string[] = []
+    if (command === 'ls') output = ['src/', 'tests/', 'go.mod', 'handler.go', 'model.go']
+    else if (command === 'git status') output = ['On branch task/ORD-123', 'Changes not staged for commit:', '  modified: backend/service1/src/handler.go']
+    else if (command.startsWith('go test')) output = ['ok  github.com/ozon/service1/src  0.42s', 'PASS']
+    else if (command.startsWith('go build')) output = ['✓ build succeeded']
+    else if (command.startsWith('go run')) output = ['Starting server on :8080...']
+    else if (command === 'pwd') output = ['/workspace/backend/service1']
+    else if (command === 'age' || command === 'history') output = ['(демо-терминал: история недоступна)']
+    else output = [`sh: ${command}: command not found`]
+    setTerminalLines((previous) => [...previous, `$ ${command}`, ...output])
+    setTerminalInput('')
+  }
+
   const submitForm = () => {
     const title = form.title.trim()
-    if (modal === 'rule' && title) {
+    if (modal === 'project' && title) {
+      const workspaces = form.content.split('\n').map((item) => item.trim()).filter(Boolean)
+      const next: ProjectEntry = { name: title, workspaces: workspaces.length > 0 ? workspaces : ['Main'] }
+      setProjects((previous) => [...previous, next])
+      setProject(next.name)
+      setWorkspace(next.workspaces[0])
+      setRightTab('team')
+      closeModal()
+    } else if (modal === 'workspace' && title) {
+      const name = title.split('/').map((part) => part.trim()).filter(Boolean).join(' / ') || title
+      setProjects((previous) => previous.map((item) => item.name === project && !item.workspaces.includes(name) ? { ...item, workspaces: [...item.workspaces, name] } : item))
+      setWorkspace(name)
+      closeModal()
+    } else if (modal === 'bot' && title) {
+      const role = form.role || 'Исполнитель'
+      const sessionId = `bot-${Date.now()}`
+      const member: TeamMember = { role, session: sessionId, status: 'idle' }
+      setTeamsByWorkspace((previous) => ({ ...previous, [workspace]: [...(previous[workspace] ?? []), member] }))
+      setExtraSessions((previous) => ({ ...previous, [sessionId]: { name: title, role, status: 'idle' } }))
+      setThreads((previous) => ({ ...previous, [sessionId]: [] }))
+      closeModal()
+    } else if (modal === 'rule' && title) {
       setRules((previous) => [
         ...previous,
         { id: `rule-${Date.now()}`, name: title, description: form.description, content: form.content || `# ${title}` },
@@ -661,7 +770,7 @@ export default function NewStudioPage() {
 
   const sendRich = (sessionId: string, value: string, attachments: ChatAttachment[]) => {
     if (busySessions[sessionId]) return
-    const name = SESSIONS_DATA[sessionId]?.name ?? 'Агент'
+    const name = sessionInfo(sessionId)?.name ?? 'Агент'
     const time = timeNow()
     const userId = `user-${Date.now()}`
     const assistantId = `assistant-${Date.now() + 1}`
@@ -921,7 +1030,10 @@ export default function NewStudioPage() {
           <div className="v3-subtitle">Цели, роли и загрузка агентов</div>
         </div>
         <div className="v3-head-meta">
-          <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('goal')}>＋ Новая цель</button>
+          <button type="button" className="v3-btn" onClick={() => openCreate('goal')}>＋ Новая цель</button>
+          {teamMembers.length === 0
+            ? <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>Создать команду</button>
+            : <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('bot')}>＋ Донайм</button>}
         </div>
       </div>
       <div className="v3-two-col">
@@ -938,14 +1050,20 @@ export default function NewStudioPage() {
           </div>
         </section>
         <section className="v3-card v3-list-card">
-          <div className="v3-card-head"><span>Агенты</span><span className="v3-card-meta">онлайн</span></div>
+          <div className="v3-card-head"><span>Агенты</span><span className="v3-card-meta">{teamMembers.length} в команде</span></div>
           <div className="v3-list-body">
-            {TEAM_DATA.map((member) => (
-              <div className="v3-team-row" key={member.role} onClick={() => openChat(member.session)}>
-                <div className={`v3-avatar v3-avatar-${member.session}`}>{member.role.slice(0, 1)}</div>
+            {teamMembers.length === 0 && (
+              <div className="v3-team-empty">
+                <div>Команда для этого воркспейса ещё не создана.</div>
+                <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>Создать команду</button>
+              </div>
+            )}
+            {teamMembers.map((member) => (
+              <div className="v3-team-row" key={member.session} onClick={() => openChat(member.session)}>
+                <div className={`v3-avatar v3-avatar-${member.session}`}>{(sessionInfo(member.session)?.name ?? member.role).slice(0, 1)}</div>
                 <div className="v3-agent-copy">
-                  <div className="v3-agent-name">{member.role}</div>
-                  <div className="v3-agent-status"><span className={`v3-status-dot ${member.status}`} />{STATUS_LABEL[member.status] ?? member.status}</div>
+                  <div className="v3-agent-name">{sessionInfo(member.session)?.name ?? member.role}</div>
+                  <div className="v3-agent-status"><span className={`v3-status-dot ${member.status}`} />{STATUS_LABEL[member.status] ?? member.status}{extraSessions[member.session] && <span> · {extraSessions[member.session].role}</span>}</div>
                 </div>
                 <span className="v3-agent-chevron">›</span>
               </div>
@@ -1205,9 +1323,14 @@ export default function NewStudioPage() {
               className="v3-select"
               aria-label="Проект"
               value={project}
-              onChange={(event) => setProject(event.target.value)}
+              onChange={(event) => {
+                const nextProject = event.target.value
+                setProject(nextProject)
+                setWorkspace(projects.find((item) => item.name === nextProject)?.workspaces[0] ?? '')
+                setRightTab('team')
+              }}
             >
-              {PROJECT_OPTIONS.map((option) => <option key={option}>{option}</option>)}
+              {projectOptions.map((option) => <option key={option}>{option}</option>)}
             </select>
             <span className="v3-breadcrumb-sep">/</span>
             <select
@@ -1216,7 +1339,7 @@ export default function NewStudioPage() {
               value={workspace}
               onChange={(event) => setWorkspace(event.target.value)}
             >
-              {WORKSPACE_OPTIONS.map((option) => <option key={option}>{option}</option>)}
+              {workspaceOptions.map((option) => <option key={option}>{option}</option>)}
             </select>
           </div>
           <label className="v3-search">
@@ -1259,11 +1382,15 @@ export default function NewStudioPage() {
             <div className="v3-kicker">Проект</div>
             <div className="v3-project-title">ОЗОН</div>
             <div className="v3-panel-sub">Рабочее пространство</div>
+            <div className="v3-project-actions">
+              <button type="button" onClick={() => openCreate('workspace')}>＋ Воркспейс</button>
+              <button type="button" onClick={() => openCreate('project')}>＋ Проект</button>
+            </div>
 
             <div className="v3-section-label">ДЕРЕВО ПРОЕКТА</div>
             <div className="v3-tree" role="tree" aria-label="Дерево проекта ОЗОН">
               <TreeRow
-                node={PROJECT_TREE}
+                node={projectTree}
                 depth={0}
                 openNodes={openNodes}
                 activeSessionId={activeSessionId}
@@ -1278,7 +1405,7 @@ export default function NewStudioPage() {
 
             <div className="v3-project-foot">
               <div className="v3-foot-label">Правила и скиллы</div>
-              <div className="v3-foot-value">команда · 5 файлов</div>
+              <div className="v3-foot-value">{teamMembers.length} агентов · {workspaceOptions.length} воркспейсов</div>
             </div>
           </aside>
 
@@ -1338,59 +1465,225 @@ export default function NewStudioPage() {
           </main>
 
           <aside className="v3-team">
-            <div className="v3-goal-card">
-              <GoalRing value={60} />
-              <div>
-                <div className="v3-kicker">Цель</div>
-                <div className="v3-goal-name">Order API</div>
-                <div className="v3-panel-sub">60% · 3 активных задачи</div>
-              </div>
-            </div>
-
-            <div className="v3-team-label">КОМАНДА</div>
-            <div className="v3-agent-list">
-              {TEAM_DATA.map((member) => (
-                <div className="v3-agent" key={member.role} onClick={() => openChat(member.session)}>
-                  <div className={`v3-avatar v3-avatar-${member.session}`}>{member.role.slice(0, 1)}</div>
-                  <div className="v3-agent-copy">
-                    <div className="v3-agent-name">{member.role}</div>
-                    <div className="v3-agent-status">
-                      <span className={`v3-status-dot ${member.status}`} />
-                      {STATUS_LABEL[member.status] ?? member.status}
-                    </div>
-                  </div>
-                  <span className="v3-agent-chevron">›</span>
-                </div>
+            <div className="v3-right-tabs" role="tablist" aria-label="Правая панель">
+              {([
+                ['team', 'Команда'],
+                ['git', 'Git'],
+                ['tracker', 'Трекер'],
+                ['db', 'БД'],
+                ['plugins', 'Плагины'],
+              ] as const).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={rightTab === id}
+                  className={`v3-right-tab ${rightTab === id ? 'active' : ''}`}
+                  onClick={() => setRightTab(id)}
+                >
+                  {label}
+                </button>
               ))}
             </div>
 
-            <div className="v3-approval-card">
-              <div className="v3-approval-eyebrow">
-                <span className="v3-approval-bullet" />
-                Нужно ваше решение
-              </div>
-              <div className="v3-approval-title">Слияние task/ORD-123 в main</div>
-              <div className="v3-approval-copy">
-                Агент подготовил изменения. Merge и push выполняет только человек.
-              </div>
-              {approval === 'pending' ? (
-                <div className="v3-approval-actions">
-                  <button type="button" className="v3-approve" onClick={() => setApproval('approved')}>
-                    Одобрить
-                  </button>
-                  <button type="button" className="v3-reject" onClick={() => setApproval('rejected')}>
-                    Отклонить
-                  </button>
+            {rightTab === 'team' && (
+              <>
+                <div className="v3-goal-card">
+                  <GoalRing value={60} />
+                  <div>
+                    <div className="v3-kicker">Цель</div>
+                    <div className="v3-goal-name">Order API</div>
+                    <div className="v3-panel-sub">60% · 3 активных задачи</div>
+                  </div>
                 </div>
-              ) : (
-                <div className={`v3-approval-result ${approval}`}>
-                  {approval === 'approved' ? 'Одобрено (демо)' : 'Отклонено (демо)'}
+
+                <div className="v3-right-section-head">
+                  <div className="v3-team-label">КОМАНДА</div>
+                  {teamMembers.length > 0 && (
+                    <button type="button" className="v3-side-action" onClick={() => openCreate('bot')}>＋ Донайм</button>
+                  )}
                 </div>
-              )}
-              <div className="v3-approval-hint">Прототип: действие не отправляется на сервер.</div>
-            </div>
+                {teamMembers.length === 0 ? (
+                  <div className="v3-side-empty">
+                    <div>Команда для этого воркспейса ещё не создана.</div>
+                    <button type="button" className="v3-btn v3-btn-primary" onClick={createTeam}>Создать команду</button>
+                  </div>
+                ) : (
+                  <div className="v3-agent-list">
+                    {teamMembers.map((member) => (
+                      <div className="v3-agent" key={member.session} onClick={() => openChat(member.session)}>
+                        <div className={`v3-avatar v3-avatar-${member.session}`}>{(sessionInfo(member.session)?.name ?? member.role).slice(0, 1)}</div>
+                        <div className="v3-agent-copy">
+                          <div className="v3-agent-name">{sessionInfo(member.session)?.name ?? member.role}</div>
+                          <div className="v3-agent-status">
+                            <span className={`v3-status-dot ${member.status}`} />
+                            {STATUS_LABEL[member.status] ?? member.status}
+                            {extraSessions[member.session] && <span> · {extraSessions[member.session].role}</span>}
+                          </div>
+                        </div>
+                        <span className="v3-agent-chevron">›</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="v3-approval-card">
+                  <div className="v3-approval-eyebrow">
+                    <span className="v3-approval-bullet" />
+                    Нужно ваше решение
+                  </div>
+                  <div className="v3-approval-title">Слияние task/ORD-123 в main</div>
+                  <div className="v3-approval-copy">
+                    Агент подготовил изменения. Merge и push выполняет только человек.
+                  </div>
+                  {approval === 'pending' ? (
+                    <div className="v3-approval-actions">
+                      <button type="button" className="v3-approve" onClick={() => setApproval('approved')}>
+                        Одобрить
+                      </button>
+                      <button type="button" className="v3-reject" onClick={() => setApproval('rejected')}>
+                        Отклонить
+                      </button>
+                    </div>
+                  ) : (
+                    <div className={`v3-approval-result ${approval}`}>
+                      {approval === 'approved' ? 'Одобрено (демо)' : 'Отклонено (демо)'}
+                    </div>
+                  )}
+                  <div className="v3-approval-hint">Прототип: действие не отправляется на сервер.</div>
+                </div>
+              </>
+            )}
+
+            {rightTab === 'git' && (
+              <>
+                <div className="v3-side-title">Git</div>
+                <div className="v3-side-meta">Ветка {GIT_DATA.branch} · ↑{GIT_DATA.ahead} ↓{GIT_DATA.behind}</div>
+                <div className="v3-side-list">
+                  {GIT_DATA.files.map((file) => (
+                    <button type="button" className="v3-side-row" key={file.path} onClick={() => openFile(file.path)}>
+                      <span className={`v3-git-status ${file.status}`}>{file.status}</span>
+                      <span className="v3-side-row-text">{file.path}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="v3-side-title v3-side-title-small">Действия</div>
+                <div className="v3-side-actions">
+                  <button type="button" className="v3-btn">Commit staged</button>
+                  <button type="button" className="v3-btn">Push</button>
+                  <button type="button" className="v3-btn">Fetch</button>
+                </div>
+                <div className="v3-side-note">Commit / Push / Merge — только через подтверждение человека.</div>
+              </>
+            )}
+
+            {rightTab === 'tracker' && (
+              <>
+                <div className="v3-side-title">Внешний трекер</div>
+                <div className="v3-side-meta">Jira / YouTrack · ozon.atlassian.net</div>
+                <div className="v3-side-list">
+                  {ISSUES_DATA.map((issue) => (
+                    <div className="v3-side-row v3-side-row-col" key={issue.key}>
+                      <div><strong>{issue.key}</strong> <span className="v3-side-dim">{issue.status}</span></div>
+                      <div>{issue.title}</div>
+                      <div className="v3-side-dim">{issue.assignee} · {issue.priority}</div>
+                    </div>
+                  ))}
+                </div>
+                <div className="v3-side-note">Последняя синхронизация: 2 мин назад · демо.</div>
+              </>
+            )}
+
+            {rightTab === 'db' && (
+              <>
+                <div className="v3-side-title">Подключения к БД</div>
+                <div className="v3-side-list">
+                  {DB_DATA.map((db) => (
+                    <div className="v3-side-row" key={db.name}>
+                      <span className={`v3-status-dot ${db.status === 'running' ? 'running' : 'idle'}`} />
+                      <span>{db.name}</span>
+                      <span className="v3-side-dim">{db.access}</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="v3-side-list">
+                  <div className="v3-side-row"><span className="v3-side-dim">▶ Новый запрос</span></div>
+                  <div className="v3-side-row"><span className="v3-side-dim">📋 История запросов</span></div>
+                </div>
+              </>
+            )}
+
+            {rightTab === 'plugins' && (
+              <>
+                <div className="v3-side-title">Плагины</div>
+                <div className="v3-side-list">
+                  {PLUGIN_DATA.map((plugin) => (
+                    <div className="v3-side-row" key={plugin.name}>
+                      <span>{plugin.name}</span>
+                      <span className="v3-side-dim">{plugin.status}</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="v3-side-note">dsh-kanban · dsh-memory · git-integration · tracker-sync · db-explorer</div>
+              </>
+            )}
           </aside>
         </div>
+
+        <section className={`v3-terminal ${bottomOpen ? 'open' : ''}`} aria-label="Нижняя панель">
+          <div className="v3-terminal-bar">
+            {([
+              ['terminal', 'Терминал'],
+              ['problems', 'Проблемы'],
+              ['output', 'Вывод'],
+            ] as const).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`v3-terminal-tab ${terminalTab === id ? 'active' : ''}`}
+                onClick={() => { setTerminalTab(id); setBottomOpen(true) }}
+              >
+                {label}
+                {id === 'problems' && <span className="v3-terminal-badge">2</span>}
+              </button>
+            ))}
+            <span className="v3-terminal-cwd">{workspace}</span>
+            <button type="button" className="v3-terminal-toggle" title={bottomOpen ? 'Свернуть' : 'Развернуть'} onClick={() => setBottomOpen((value) => !value)}>
+              {bottomOpen ? '▾' : '▸'}
+            </button>
+          </div>
+          {bottomOpen && terminalTab === 'terminal' && (
+            <div className="v3-terminal-body">
+              <div className="v3-terminal-lines">
+                {terminalLines.map((line, index) => <div className={`v3-terminal-line ${line.startsWith('$') ? 'cmd' : ''}`} key={index}>{line}</div>)}
+              </div>
+              <div className="v3-terminal-input-row">
+                <span className="v3-terminal-prompt">$</span>
+                <input
+                  value={terminalInput}
+                  onChange={(event) => setTerminalInput(event.target.value)}
+                  onKeyDown={(event) => { if (event.key === 'Enter') runTerminalCommand() }}
+                  placeholder="ls · git status · go test ./... · clear"
+                  aria-label="Команда в терминале"
+                />
+              </div>
+            </div>
+          )}
+          {bottomOpen && terminalTab === 'problems' && (
+            <div className="v3-terminal-body v3-terminal-static">
+              <div className="v3-problem-line"><span className="v3-problem-sev error">error</span><span>handler.go:19</span><span>необработанная ошибка err (go vet: unhandled error)</span></div>
+              <div className="v3-problem-line"><span className="v3-problem-sev warn">warning</span><span>handler.go:20</span><span>TODO: добавить валидацию</span></div>
+            </div>
+          )}
+          {bottomOpen && terminalTab === 'output' && (
+            <div className="v3-terminal-body v3-terminal-static">
+              <div className="v3-terminal-line">[LSP] gopls: connected, 2 projects</div>
+              <div className="v3-terminal-line">[LLM] local/ollama: qwen2.5-coder:14b loaded</div>
+              <div className="v3-terminal-line">[SSE] connected to dsh-server:7822</div>
+              <div className="v3-terminal-line">[Memory] 1247 записей, 38 shared, 12 normative</div>
+            </div>
+          )}
+        </section>
       </div>
 
 
@@ -1434,6 +1727,9 @@ export default function NewStudioPage() {
                     { label: 'Новая цель', hint: 'действие', run: () => openCreate('goal') },
                     { label: 'Новое правило', hint: 'действие', run: () => openCreate('rule') },
                     { label: 'Новый скилл', hint: 'действие', run: () => openCreate('skill') },
+                    { label: 'Новый проект', hint: 'действие', run: () => openCreate('project') },
+                    { label: 'Новый воркспейс', hint: 'действие', run: () => openCreate('workspace') },
+                    { label: 'Донайм бота', hint: 'действие', run: () => openCreate('bot') },
                     ...Object.keys(FILES_DATA).slice(0, 8).map((path) => ({
                       label: FILES_DATA[path].name,
                       hint: 'файл',
@@ -1467,10 +1763,10 @@ export default function NewStudioPage() {
                 <div className="v3-modal-head">
                   <div>
                     <div className="v3-kicker">
-                      {modal === 'rule' ? 'Правило' : modal === 'skill' ? 'Скилл' : modal === 'goal' ? 'Цель' : 'Задача'}
+                      {modal === 'rule' ? 'Правило' : modal === 'skill' ? 'Скилл' : modal === 'goal' ? 'Цель' : modal === 'task' ? 'Задача' : modal === 'project' ? 'Проект' : modal === 'workspace' ? 'Воркспейс' : 'Бот'}
                     </div>
                     <div className="v3-modal-title">
-                      {modal === 'rule' ? 'Новое правило' : modal === 'skill' ? 'Новый скилл' : modal === 'goal' ? 'Новая цель' : 'Новая задача'}
+                      {modal === 'rule' ? 'Новое правило' : modal === 'skill' ? 'Новый скилл' : modal === 'goal' ? 'Новая цель' : modal === 'task' ? 'Новая задача' : modal === 'project' ? 'Новый проект' : modal === 'workspace' ? 'Новый воркспейс' : 'Нанять бота'}
                     </div>
                   </div>
                   <button type="button" className="v3-modal-close" onClick={closeModal} aria-label="Закрыть">×</button>
@@ -1482,10 +1778,27 @@ export default function NewStudioPage() {
                       autoFocus
                       value={form.title}
                       onChange={(event) => setForm((previous) => ({ ...previous, title: event.target.value }))}
-                      placeholder={modal === 'goal' ? 'Например, Order API v2' : modal === 'task' ? 'Что нужно сделать' : 'Название'}
+                      placeholder={modal === 'goal' ? 'Например, Order API v2' : modal === 'task' ? 'Что нужно сделать' : modal === 'project' ? 'Например, Маркетплейс' : modal === 'workspace' ? 'Например, Backend / Payments' : modal === 'bot' ? 'Имя бота' : 'Название'}
                     />
                   </label>
-                  {modal === 'task' ? (
+                  {modal === 'project' ? (
+                    <label className="v3-field">
+                      Воркспейсы (по одному на строку)
+                      <textarea
+                        rows={6}
+                        value={form.content}
+                        onChange={(event) => setForm((previous) => ({ ...previous, content: event.target.value }))}
+                        placeholder={'Backend / API\nFrontend / Web\nDevops'}
+                      />
+                    </label>
+                  ) : modal === 'workspace' ? null : modal === 'bot' ? (
+                    <label className="v3-field">
+                      Роль
+                      <select value={form.role} onChange={(event) => setForm((previous) => ({ ...previous, role: event.target.value }))}>
+                        {TEAM_ROLES.map((role) => <option key={role} value={role}>{role}</option>)}
+                      </select>
+                    </label>
+                  ) : modal === 'task' ? (
                     <label className="v3-field">
                       Колонка
                       <select value={form.column} onChange={(event) => setForm((previous) => ({ ...previous, column: event.target.value }))}>
