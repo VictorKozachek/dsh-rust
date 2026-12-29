@@ -40,8 +40,10 @@ type IconName =
 type Approval = 'pending' | 'approved' | 'rejected'
 type ScreenKind = 'focus' | 'editor' | 'chat' | 'kanban' | 'team' | 'tests' | 'rules' | 'design' | 'tools' | 'mcp' | 'activity' | 'settings'
 type AppTab = { id: string; kind: ScreenKind; title: string; file?: string; sessionId?: string }
-type ModalKind = 'rule' | 'skill' | 'goal' | 'task' | 'palette' | 'project' | 'workspace' | 'bot' | 'mcp'
-type ProjectEntry = { name: string; workspaces: string[] }
+type ModalKind = 'rule' | 'skill' | 'goal' | 'task' | 'palette' | 'project' | 'workspace' | 'bot' | 'mcp' | 'analysis'
+type ProjectEntry = { name: string; workspaces: string[]; description?: string; idea?: string; directory?: string }
+type WorkspaceProposal = { id: string; name: string; folder: string; description: string; team: string[] }
+type ProjectAnalysis = { project: string; idea: string; proposals: WorkspaceProposal[] }
 type RightRailTab = 'team' | 'git' | 'tracker' | 'db' | 'plugins'
 type TerminalTab = 'terminal' | 'problems' | 'output'
 type KnowledgeItem = { id: string; name: string; description: string; content: string; path?: string }
@@ -184,6 +186,12 @@ const WORKSPACE_NODE_IDS: Record<string, string> = {
   'Backend / Service2': 'service2',
   Frontend: 'frontend',
   Devops: 'devops',
+}
+const WORKSPACE_FOLDERS: Record<string, string> = {
+  'Backend / Service1': '~/projects/ozon/backend/service1',
+  'Backend / Service2': '~/projects/ozon/backend/service2',
+  Frontend: '~/projects/ozon/frontend',
+  Devops: '~/projects/ozon/devops',
 }
 
 type TreeKind = 'project' | 'folder' | 'file' | 'session' | 'kanban' | 'action'
@@ -348,6 +356,64 @@ const buildProjectTree = (projectName: string, workspaces: string[]): TreeNode =
     kind: 'project',
     children: [...workspaces.map((name, index) => workspaceNode(name, index)), treeAddNode()],
   }
+}
+
+const rootWorkspaceName = (projectName: string): string => `Root / ${projectName}`
+
+const analyzeIdea = (idea: string, projectName: string, directory: string): WorkspaceProposal[] => {
+  const lower = idea.toLowerCase()
+  const baseFolder = directory || `~/projects/${slug(projectName)}`
+  const proposals: WorkspaceProposal[] = [
+    {
+      id: 'proposal-api',
+      name: 'Backend / API',
+      folder: `${baseFolder}/backend-api`,
+      description: 'Серверная часть, API, хранение данных и бизнес-логика',
+      team: ['Аналитик', 'Исполнитель', 'Ревьювер'],
+    },
+    {
+      id: 'proposal-ui',
+      name: 'Frontend / UI',
+      folder: `${baseFolder}/frontend-ui`,
+      description: 'Пользовательский интерфейс, сценарии и визуальная часть',
+      team: ['Аналитик', 'Исполнитель', 'Дизайнер'],
+    },
+    {
+      id: 'proposal-infra',
+      name: 'DevOps / Infra',
+      folder: `${baseFolder}/devops-infra`,
+      description: 'Сборка, окружения, деплой и мониторинг',
+      team: ['Исполнитель', 'SRE'],
+    },
+  ]
+  if (/оплат|платеж|payment|биллинг|billing/.test(lower)) {
+    proposals.push({
+      id: 'proposal-payments',
+      name: 'Backend / Payments',
+      folder: `${baseFolder}/backend-payments`,
+      description: 'Платежи, биллинг и интеграции с платёжными провайдерами',
+      team: ['Аналитик', 'Исполнитель', 'Тестировщик'],
+    })
+  }
+  if (/доставк|delivery|логист/.test(lower)) {
+    proposals.push({
+      id: 'proposal-delivery',
+      name: 'Backend / Delivery',
+      folder: `${baseFolder}/backend-delivery`,
+      description: 'Доставка, маршруты и статусы заказов',
+      team: ['Аналитик', 'Исполнитель', 'Тестировщик'],
+    })
+  }
+  if (/аналит|отч[её]т|дашборд|dashboard/.test(lower)) {
+    proposals.push({
+      id: 'proposal-analytics',
+      name: 'Аналитика / Отчёты',
+      folder: `${baseFolder}/analytics`,
+      description: 'Метрики, отчёты и витрины данных',
+      team: ['Аналитик', 'Исполнитель'],
+    })
+  }
+  return proposals
 }
 
 const FILES_DATA = FILES as unknown as Record<string, FileInfo>
@@ -560,9 +626,18 @@ function TreeRow({
 export default function NewStudioPage() {
   const [activeNav, setActiveNav] = useState<ScreenKind>('editor')
   const [treeOpen, setTreeOpen] = useState(true)
-  const [projects, setProjects] = useState<ProjectEntry[]>([{ name: 'ОЗОН', workspaces: [...WORKSPACE_OPTIONS] }])
+  const [projects, setProjects] = useState<ProjectEntry[]>([{
+    name: 'ОЗОН',
+    workspaces: [...WORKSPACE_OPTIONS],
+    description: 'Маркетплейс: заказы, доставка и платежи',
+    idea: 'Маркетплейс с заказами, оплатой и доставкой',
+    directory: '~/projects/ozon',
+  }])
   const [project, setProject] = useState('ОЗОН')
   const [workspace, setWorkspace] = useState('Backend / Service1')
+  const [workspaceFolders, setWorkspaceFolders] = useState<Record<string, string>>(() => ({ ...WORKSPACE_FOLDERS }))
+  const [projectAnalysis, setProjectAnalysis] = useState<ProjectAnalysis | null>(null)
+  const [selectedProposals, setSelectedProposals] = useState<string[]>([])
   const [teamsByWorkspace, setTeamsByWorkspace] = useState<Record<string, TeamMember[]>>(() => ({ 'Backend / Service1': TEAM_DATA.map((member) => ({ ...member })) }))
   const [extraSessions, setExtraSessions] = useState<Record<string, { name: string; role: string; status: string }>>({})
   const [rightTab, setRightTab] = useState<RightRailTab>('team')
@@ -625,7 +700,8 @@ export default function NewStudioPage() {
     'Backend / Service1': MCP_INITIAL.map((server) => ({ ...server, tools: [...server.tools] })),
   }))
   const [modal, setModal] = useState<ModalKind | null>(null)
-  const [form, setForm] = useState({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio' })
+  const [form, setForm] = useState({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio', idea: '', folder: '', team: [] as string[] })
+  const folderInputRef = useRef<HTMLInputElement>(null)
   const [knowledgeTab, setKnowledgeTab] = useState<'rules' | 'skills'>('rules')
   const [toolTab, setToolTab] = useState<'git' | 'tracker' | 'db' | 'plugins' | 'services' | 'tests'>('git')
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -740,7 +816,7 @@ export default function NewStudioPage() {
   }
 
   const openCreate = (kind: ModalKind) => {
-    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio' })
+    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio', idea: '', folder: '', team: kind === 'workspace' ? ['Аналитик', 'Исполнитель', 'Ревьювер'] : [] })
     setModal(kind)
   }
 
@@ -750,7 +826,11 @@ export default function NewStudioPage() {
 
   const closeModal = () => {
     setModal(null)
-    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio' })
+    setForm({ title: '', description: '', content: '', column: 'backlog', role: 'Исполнитель', transport: 'stdio', idea: '', folder: '', team: [] })
+    if (modal === 'analysis') {
+      setProjectAnalysis(null)
+      setSelectedProposals([])
+    }
   }
 
   const saveFile = (path: string) => {
@@ -769,6 +849,51 @@ export default function NewStudioPage() {
       setThreads((previous) => ({ ...previous, [sessionId]: [] }))
     }
     setActiveSessionId(sessionId)
+  }
+
+  const buildTeam = (workspaceName: string, roles: string[]) => {
+    const stamp = Date.now()
+    const members: TeamMember[] = []
+    const sessions: Record<string, { name: string; role: string; status: string }> = {}
+    const threads: Record<string, RichMessage[]> = {}
+    roles.forEach((role, index) => {
+      const sessionId = `bot-${slug(workspaceName)}-${stamp}-${index}`
+      const status = role === 'Аналитик' ? 'active' : 'idle'
+      members.push({ role, session: sessionId, status })
+      sessions[sessionId] = { name: role, role: role.toLowerCase(), status }
+      threads[sessionId] = []
+    })
+    return { members, sessions, threads }
+  }
+
+  const applyAnalysis = () => {
+    if (!projectAnalysis) return
+    const selected = projectAnalysis.proposals.filter((proposal) => selectedProposals.includes(proposal.id))
+    if (selected.length === 0) return
+    const additions = selected.map((proposal) => ({ proposal, team: buildTeam(proposal.name, proposal.team) }))
+    setProjects((previous) => previous.map((item) => item.name === projectAnalysis.project
+      ? { ...item, workspaces: [...new Set([...item.workspaces, ...selected.map((proposal) => proposal.name)])] }
+      : item))
+    setTeamsByWorkspace((previous) => ({
+      ...previous,
+      ...Object.fromEntries(additions.map(({ proposal, team }) => [proposal.name, team.members])),
+    }))
+    setExtraSessions((previous) => ({
+      ...previous,
+      ...Object.fromEntries(additions.flatMap(({ team }) => Object.entries(team.sessions))),
+    }))
+    setThreads((previous) => ({
+      ...previous,
+      ...Object.fromEntries(additions.flatMap(({ team }) => Object.entries(team.threads))),
+    }))
+    setWorkspaceFolders((previous) => ({
+      ...previous,
+      ...Object.fromEntries(selected.map((proposal) => [proposal.name, proposal.folder])),
+    }))
+    setProjectAnalysis(null)
+    setSelectedProposals([])
+    setModal(null)
+    openScreen('team')
   }
 
   const switchWorkspace = (next: string) => {
@@ -821,16 +946,58 @@ export default function NewStudioPage() {
   const submitForm = () => {
     const title = form.title.trim()
     if (modal === 'project' && title) {
-      const workspaces = form.content.split('\n').map((item) => item.trim()).filter(Boolean)
-      const next: ProjectEntry = { name: title, workspaces: workspaces.length > 0 ? workspaces : ['Main'] }
+      const root = rootWorkspaceName(title)
+      const directory = form.folder.trim() || `~/projects/${slug(title)}`
+      const idea = form.idea.trim()
+      const analystSessionId = `analyst-${slug(title)}-${Date.now()}`
+      const proposals = idea ? analyzeIdea(idea, title, directory) : []
+      const analystText = proposals.length > 0
+        ? `Проект «${title}» создан. Я изучил идею: «${idea}».\n\nПредлагаю разбить проект на воркспейсы:\n${proposals.map((proposal) => `- ${proposal.name} — ${proposal.description}; команда: ${proposal.team.join(', ')}`).join('\n')}\n\nПапки и команды можно принять в предложении.`
+        : `Проект «${title}» создан. Идея не задана — начну с уточнения требований и границ проекта.`
+      const next: ProjectEntry = { name: title, workspaces: [root], description: form.description.trim(), idea, directory }
       setProjects((previous) => [...previous, next])
-      setProject(next.name)
-      switchWorkspace(next.workspaces[0])
-      closeModal()
+      setTeamsByWorkspace((previous) => ({
+        ...previous,
+        [root]: [{ role: 'Аналитик', session: analystSessionId, status: 'active' }],
+      }))
+      setExtraSessions((previous) => ({ ...previous, [analystSessionId]: { name: 'Аналитик', role: 'analyst', status: 'active' } }))
+      setThreads((previous) => ({
+        ...previous,
+        [analystSessionId]: [{
+          id: `analyst-message-${Date.now()}`,
+          role: 'assistant',
+          author: 'Аналитик',
+          time: timeNow(),
+          blocks: [{ kind: 'text', text: analystText }],
+        }],
+      }))
+      setWorkspaceFolders((previous) => ({ ...previous, [root]: directory }))
+      setProject(title)
+      setWorkspace(root)
+      setSelectedFile('')
+      setRightTab('team')
+      setTabs([{ id: 'focus', kind: 'focus', title: 'Фокус' }])
+      setActiveTabId('focus')
+      setActiveNav('focus')
+      setActiveSessionId(analystSessionId)
+      if (proposals.length > 0) {
+        setProjectAnalysis({ project: title, idea, proposals })
+        setSelectedProposals(proposals.map((proposal) => proposal.id))
+        setModal('analysis')
+      } else {
+        closeModal()
+      }
     } else if (modal === 'workspace' && title) {
       const name = title.split('/').map((part) => part.trim()).filter(Boolean).join(' / ') || title
+      const folder = form.folder.trim() || `${projects.find((item) => item.name === project)?.directory ?? '~/projects'}/${slug(name)}`
+      const team = buildTeam(name, form.team)
       setProjects((previous) => previous.map((item) => item.name === project && !item.workspaces.includes(name) ? { ...item, workspaces: [...item.workspaces, name] } : item))
+      setWorkspaceFolders((previous) => ({ ...previous, [name]: folder }))
+      setTeamsByWorkspace((previous) => ({ ...previous, [name]: team.members }))
+      setExtraSessions((previous) => ({ ...previous, ...team.sessions }))
+      setThreads((previous) => ({ ...previous, ...team.threads }))
       switchWorkspace(name)
+      setActiveSessionId(team.members[0]?.session ?? '')
       closeModal()
     } else if (modal === 'bot' && title) {
       const role = form.role || 'Исполнитель'
@@ -1536,6 +1703,7 @@ export default function NewStudioPage() {
               className="v3-select v3-select-workspace"
               aria-label="Воркспейс"
               value={workspace}
+              title={workspaceFolders[workspace] ? `Папка: ${workspaceFolders[workspace]}` : undefined}
               onChange={(event) => switchWorkspace(event.target.value)}
             >
               {workspaceOptions.map((option) => <option key={option}>{option}</option>)}
@@ -1925,7 +2093,48 @@ export default function NewStudioPage() {
             aria-modal="true"
             onClick={(event) => event.stopPropagation()}
           >
-            {modal === 'palette' ? (
+            {modal === 'analysis' && projectAnalysis ? (
+              <>
+                <div className="v3-modal-head">
+                  <div>
+                    <div className="v3-kicker">Аналитик</div>
+                    <div className="v3-modal-title">Разбить проект на воркспейсы?</div>
+                  </div>
+                  <button type="button" className="v3-modal-close" onClick={closeModal} aria-label="Закрыть">×</button>
+                </div>
+                <div className="v3-modal-body">
+                  <div className="v3-analysis-quote">Идея: «{projectAnalysis.idea}»</div>
+                  <div className="v3-analysis-copy">
+                    Рутовый воркспейс и аналитик уже созданы. Аналитик изучил идею и предлагает разбить её на отдельные воркспейсы с командами. Можно снять лишние.
+                  </div>
+                  <div className="v3-analysis-list">
+                    {projectAnalysis.proposals.map((proposal) => {
+                      const checked = selectedProposals.includes(proposal.id)
+                      return (
+                        <label className={`v3-analysis-card ${checked ? 'checked' : ''}`} key={proposal.id}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => setSelectedProposals((previous) => checked ? previous.filter((id) => id !== proposal.id) : [...previous, proposal.id])}
+                          />
+                          <span className="v3-analysis-card-body">
+                            <span className="v3-analysis-card-head"><strong>{proposal.name}</strong><code>{proposal.folder}</code></span>
+                            <span className="v3-analysis-desc">{proposal.description}</span>
+                            <span className="v3-analysis-team">Команда: {proposal.team.join(', ')}</span>
+                          </span>
+                        </label>
+                      )
+                    })}
+                  </div>
+                </div>
+                <div className="v3-modal-actions">
+                  <button type="button" className="v3-btn" onClick={closeModal}>Позже</button>
+                  <button type="button" className="v3-btn v3-btn-primary" disabled={selectedProposals.length === 0} onClick={applyAnalysis}>
+                    Добавить выбранные
+                  </button>
+                </div>
+              </>
+            ) : modal === 'palette' ? (
               <>
                 <div className="v3-modal-head">
                   <div>
@@ -2032,16 +2241,71 @@ export default function NewStudioPage() {
                       </label>
                     </>
                   ) : modal === 'project' ? (
-                    <label className="v3-field">
-                      Воркспейсы (по одному на строку)
-                      <textarea
-                        rows={6}
-                        value={form.content}
-                        onChange={(event) => setForm((previous) => ({ ...previous, content: event.target.value }))}
-                        placeholder={'Backend / API\nFrontend / Web\nDevops'}
-                      />
-                    </label>
-                  ) : modal === 'workspace' ? null : modal === 'bot' ? (
+                    <>
+                      <label className="v3-field">
+                        Описание
+                        <input
+                          value={form.description}
+                          onChange={(event) => setForm((previous) => ({ ...previous, description: event.target.value }))}
+                          placeholder="Коротко о проекте"
+                        />
+                      </label>
+                      <label className="v3-field">
+                        Идея
+                        <textarea
+                          rows={4}
+                          value={form.idea}
+                          onChange={(event) => setForm((previous) => ({ ...previous, idea: event.target.value }))}
+                          placeholder="Например: маркетплейс с заказами, оплатой и доставкой"
+                        />
+                      </label>
+                      <label className="v3-field">
+                        Каталог на диске
+                        <span className="v3-folder-row">
+                          <input
+                            value={form.folder}
+                            onChange={(event) => setForm((previous) => ({ ...previous, folder: event.target.value }))}
+                            placeholder={`~/projects/${slug(form.title || 'project')}`}
+                          />
+                          <button type="button" className="v3-btn" onClick={() => folderInputRef.current?.click()}>Выбрать папку</button>
+                        </span>
+                      </label>
+                      <div className="v3-form-hint">Создастся рутовый воркспейс Root / {form.title || 'Проект'} с одним аналитиком. Если идея заполнена, он сразу предложит разбиение на воркспейсы с командами.</div>
+                    </>
+                  ) : modal === 'workspace' ? (
+                    <>
+                      <label className="v3-field">
+                        Папка на диске
+                        <span className="v3-folder-row">
+                          <input
+                            value={form.folder}
+                            onChange={(event) => setForm((previous) => ({ ...previous, folder: event.target.value }))}
+                            placeholder="~/projects/…"
+                          />
+                          <button type="button" className="v3-btn" onClick={() => folderInputRef.current?.click()}>Выбрать папку</button>
+                        </span>
+                      </label>
+                      <label className="v3-field">
+                        Команда
+                        <span className="v3-team-picker">
+                          {TEAM_ROLES.map((role) => {
+                            const checked = form.team.includes(role)
+                            return (
+                              <label className={`v3-team-option ${checked ? 'checked' : ''}`} key={role}>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => setForm((previous) => ({ ...previous, team: checked ? previous.team.filter((item) => item !== role) : [...previous.team, role] }))}
+                                />
+                                {role}
+                              </label>
+                            )
+                          })}
+                        </span>
+                      </label>
+                      <div className="v3-form-hint">Каждая выбранная роль станет отдельным ботом в команде нового воркспейса.</div>
+                    </>
+                  ) : modal === 'bot' ? (
                     <label className="v3-field">
                       Роль
                       <select value={form.role} onChange={(event) => setForm((previous) => ({ ...previous, role: event.target.value }))}>
@@ -2084,6 +2348,27 @@ export default function NewStudioPage() {
                   </button>
                 </div>
               </>
+            )}
+            {modal !== 'palette' && modal !== 'analysis' && (
+              <input
+                ref={(node) => {
+                  folderInputRef.current = node
+                  if (node) {
+                    node.setAttribute('webkitdirectory', '')
+                    node.setAttribute('directory', '')
+                  }
+                }}
+                type="file"
+                multiple
+                hidden
+                onChange={(event) => {
+                  const file = event.target.files?.[0]
+                  if (file?.webkitRelativePath) {
+                    setForm((previous) => ({ ...previous, folder: file.webkitRelativePath.split('/')[0] }))
+                  }
+                  event.target.value = ''
+                }}
+              />
             )}
           </div>
         </div>

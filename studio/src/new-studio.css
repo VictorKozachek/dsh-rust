@@ -657,3 +657,25 @@ button.v3-side-row { cursor: pointer; }
 .v3-tree-head .v3-section-label { margin: 0; }
 .v3-tree-toggle { border: 1px solid rgba(255, 255, 255, 0.16); background: rgba(255, 255, 255, 0.06); color: var(--v3-dim); border-radius: 6px; padding: 4px 7px; font: inherit; font-size: 9px; font-weight: 650; cursor: pointer; white-space: nowrap; }
 .v3-tree-toggle:hover { color: var(--v3-text); background: rgba(255, 255, 255, 0.12); }
+
+/* project/workspace creation forms and analyst proposal */
+.v3-folder-row { display: flex; gap: 6px; align-items: center; }
+.v3-folder-row input { flex: 1; min-width: 0; }
+.v3-folder-row .v3-btn { padding: 7px 9px; font-size: 10px; white-space: nowrap; }
+.v3-form-hint { color: var(--v3-dim); font-size: 10px; line-height: 1.45; padding: 2px 0 4px; }
+.v3-team-picker { display: flex; flex-wrap: wrap; gap: 6px; }
+.v3-team-option { display: inline-flex; align-items: center; gap: 5px; padding: 5px 8px; border: 1px solid var(--v3-line); border-radius: 7px; color: var(--v3-dim); font-size: 10px; cursor: pointer; }
+.v3-team-option.checked { color: var(--v3-text); border-color: rgba(78, 125, 243, 0.65); background: rgba(78, 125, 243, 0.12); }
+.v3-team-option input { accent-color: var(--v3-blue); }
+.v3-analysis-quote { padding: 9px 10px; border-left: 2px solid var(--v3-blue); background: rgba(78, 125, 243, 0.08); border-radius: 0 8px 8px 0; color: var(--v3-text); font-size: 11px; line-height: 1.45; }
+.v3-analysis-copy { color: var(--v3-dim); font-size: 11px; line-height: 1.5; }
+.v3-analysis-list { display: flex; flex-direction: column; gap: 7px; }
+.v3-analysis-card { display: flex; align-items: flex-start; gap: 9px; padding: 9px 10px; border: 1px solid var(--v3-line); border-radius: 9px; background: rgba(255, 255, 255, 0.025); cursor: pointer; }
+.v3-analysis-card.checked { border-color: rgba(78, 125, 243, 0.55); background: rgba(78, 125, 243, 0.07); }
+.v3-analysis-card input { margin-top: 3px; accent-color: var(--v3-blue); }
+.v3-analysis-card-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.v3-analysis-card-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.v3-analysis-card-head strong { color: var(--v3-text); font-size: 11px; }
+.v3-analysis-card-head code { color: var(--v3-dim); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 9px; }
+.v3-analysis-desc { color: var(--v3-dim); font-size: 10px; line-height: 1.4; }
+.v3-analysis-team { color: var(--v3-blue-2); font-size: 9px; }
