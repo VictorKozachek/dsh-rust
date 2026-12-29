@@ -888,3 +888,9 @@ button.v3-side-row { cursor: pointer; }
 .v3-inline-select:hover { border-color: var(--v3-blue-2); }
 
 .v3-palette-foot { padding: 10px 18px; border-top: 1px solid var(--v3-line); color: var(--v3-dim); font-size: 9.5px; }
+
+.v3-palette-hints { display: flex; flex-wrap: wrap; gap: 5px; padding: 9px 12px 3px; }
+.v3-palette-hints button { border: 1px solid var(--v3-line); background: rgba(255, 255, 255, 0.03); color: var(--v3-dim); border-radius: 6px; padding: 3px 7px; font: inherit; font-size: 9px; cursor: pointer; }
+.v3-palette-hints button:hover { color: var(--v3-text); background: rgba(255, 255, 255, 0.07); }
+.v3-palette-empty { padding: 18px 12px; color: var(--v3-dim); font-size: 11px; }
+.v3-page[data-theme='light'] .v3-palette-hints button { background: rgba(28, 26, 49, 0.03); }
