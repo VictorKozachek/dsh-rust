@@ -1,7 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import './new-studio.css'
-import { FILES, SESSIONS, TEAM } from './data/mock'
-import type { ChatMessage, FileInfo, SessionsMap } from './types'
+import {
+  DB_CONNECTIONS,
+  FILES,
+  GIT_STATUS,
+  GOALS,
+  KANBAN_COLUMNS,
+  PLUGINS,
+  SERVICES,
+  SESSIONS,
+  TEAM,
+  TEST_TREE,
+  TRACKER_ISSUES,
+} from './data/mock'
+import type { ChatMessage, FileInfo, Goal, KanbanColumn, Service, SessionsMap } from './types'
 
 type IconName =
   | 'project'
@@ -15,7 +27,13 @@ type IconName =
   | 'file'
   | 'kanban'
   | 'session'
+  | 'focus'
+  | 'tools'
 type Approval = 'pending' | 'approved' | 'rejected'
+type ScreenKind = 'focus' | 'editor' | 'chat' | 'kanban' | 'team' | 'rules' | 'design' | 'tools' | 'activity' | 'settings'
+type AppTab = { id: string; kind: ScreenKind; title: string; file?: string; sessionId?: string }
+type ModalKind = 'rule' | 'skill' | 'goal' | 'task' | 'palette'
+type KnowledgeItem = { id: string; name: string; description: string; content: string; path?: string }
 
 const ICONS: Record<IconName, React.ReactNode> = {
   project: (
@@ -78,6 +96,14 @@ const ICONS: Record<IconName, React.ReactNode> = {
     </>
   ),
   session: <circle cx="12" cy="12" r="6" />,
+  focus: (
+    <>
+      <circle cx="12" cy="12" r="7" />
+      <circle cx="12" cy="12" r="1.8" />
+      <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+    </>
+  ),
+  tools: <path d="M14 6a4 4 0 0 0-5 5L4 16v4h4l5-5a4 4 0 0 0 5-5l-2 2-2-2 2-2Z" />,
 }
 
 function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
@@ -98,14 +124,29 @@ function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
   )
 }
 
-const NAV: { id: string; label: string; icon: IconName }[] = [
-  { id: 'project', label: 'Проект', icon: 'project' },
-  { id: 'tasks', label: 'Задачи', icon: 'tasks' },
+const NAV: { id: ScreenKind; label: string; icon: IconName }[] = [
+  { id: 'focus', label: 'Фокус', icon: 'focus' },
+  { id: 'kanban', label: 'Задачи', icon: 'tasks' },
   { id: 'team', label: 'Команда', icon: 'team' },
+  { id: 'rules', label: 'Правила', icon: 'file' },
   { id: 'design', label: 'Дизайн', icon: 'design' },
+  { id: 'tools', label: 'Инструменты', icon: 'tools' },
   { id: 'activity', label: 'Лента', icon: 'activity' },
   { id: 'settings', label: 'Настройки', icon: 'settings' },
 ]
+
+const SCREEN_TITLES: Record<ScreenKind, string> = {
+  focus: 'Фокус',
+  editor: 'Файл',
+  chat: 'Чат',
+  kanban: 'Задачи',
+  team: 'Команда и цели',
+  rules: 'Правила и скиллы',
+  design: 'Дизайн',
+  tools: 'Инструменты',
+  activity: 'Лента',
+  settings: 'Настройки',
+}
 
 const PROJECT_OPTIONS = ['ОЗОН']
 const WORKSPACE_OPTIONS = ['Backend / Service1', 'Backend / Service2', 'Frontend', 'Devops']
@@ -184,6 +225,17 @@ const PROJECT_TREE: TreeNode = {
                 projectSession('team-tester', 'tester'),
               ],
             },
+            {
+              id: 'knowledge',
+              label: 'Правила и скиллы',
+              kind: 'folder',
+              children: [
+                projectFile('rule-code-style', 'code-style.md', 'backend/service1/team/rules/code-style.md'),
+                projectFile('rule-review', 'review-checklist.md', 'backend/service1/team/rules/review-checklist.md'),
+                projectFile('skill-test-gen', 'test-generation.md', 'backend/service1/team/skills/test-generation.md'),
+                projectFile('skill-scaffold', 'endpoint-scaffold.md', 'backend/service1/team/skills/endpoint-scaffold.md'),
+              ],
+            },
           ],
         },
         { id: 'service2', label: 'Service2', kind: 'folder' },
@@ -201,6 +253,42 @@ const STATUS_LABEL: Record<string, string> = {
   idle: 'свободен',
   stopped: 'остановлен',
 }
+
+const SESSION_ORDER: string[] = ['analyst', 'orchestrator', 'executor', 'reviewer', 'tester']
+
+const RULE_PATHS = [
+  'backend/service1/team/rules/code-style.md',
+  'backend/service1/team/rules/review-checklist.md',
+]
+const SKILL_PATHS = [
+  'backend/service1/team/skills/test-generation.md',
+  'backend/service1/team/skills/endpoint-scaffold.md',
+]
+
+const knowledgeFromPaths = (paths: string[]): KnowledgeItem[] => {
+  const items: KnowledgeItem[] = []
+  for (const path of paths) {
+    const file = FILES_DATA[path]
+    if (!file) continue
+    items.push({
+      id: path,
+      name: file.name,
+      description: file.content.split('\n').find((line) => line.trim())?.replace(/^#\s*/, '') ?? '',
+      content: file.content,
+      path,
+    })
+  }
+  return items
+}
+
+const GOALS_DATA = GOALS as unknown as Goal[]
+const COLUMNS_DATA = KANBAN_COLUMNS as unknown as KanbanColumn[]
+const SERVICES_DATA = SERVICES as unknown as Service[]
+const GIT_DATA = GIT_STATUS as unknown as { branch: string; ahead: number; behind: number; files: { status: string; path: string }[] }
+const ISSUES_DATA = TRACKER_ISSUES as unknown as { key: string; title: string; status: string; assignee: string; priority: string }[]
+const DB_DATA = DB_CONNECTIONS as unknown as { name: string; access: string; status: string }[]
+const PLUGIN_DATA = PLUGINS as unknown as { name: string; status: string }[]
+const TEST_DATA = TEST_TREE as unknown as { name: string; status: string; children?: { name: string; status: string; children?: unknown[] }[] }[]
 
 const CHECKLIST = [
   { text: 'POST /orders принимает UserID и Items', done: true },
@@ -259,6 +347,7 @@ function TreeRow({
   onToggle,
   onSelectSession,
   onOpenFile,
+  onOpenScreen,
 }: {
   node: TreeNode
   depth: number
@@ -269,6 +358,7 @@ function TreeRow({
   onToggle: (id: string) => void
   onSelectSession: (id: string) => void
   onOpenFile: (path: string) => void
+  onOpenScreen: (kind: ScreenKind) => void
 }) {
   const hasChildren = Boolean(node.children?.length)
   const isOpen = openNodes.has(node.id)
@@ -282,6 +372,7 @@ function TreeRow({
   const handleClick = () => {
     if (node.kind === 'file' && node.path) onOpenFile(node.path)
     else if (node.kind === 'session' && node.sessionId) onSelectSession(node.sessionId)
+    else if (node.kind === 'kanban') onOpenScreen('kanban')
     else if (hasChildren) onToggle(node.id)
   }
 
@@ -328,6 +419,7 @@ function TreeRow({
           onToggle={onToggle}
           onSelectSession={onSelectSession}
           onOpenFile={onOpenFile}
+          onOpenScreen={onOpenScreen}
         />
       ))}
     </>
@@ -335,7 +427,7 @@ function TreeRow({
 }
 
 export default function NewStudioPage() {
-  const [activeNav, setActiveNav] = useState('project')
+  const [activeNav, setActiveNav] = useState<ScreenKind>('focus')
   const [project, setProject] = useState('ОЗОН')
   const [workspace, setWorkspace] = useState('Backend / Service1')
   const [activeSessionId, setActiveSessionId] = useState('executor')
@@ -347,19 +439,36 @@ export default function NewStudioPage() {
   const [text, setText] = useState('')
   const [approval, setApproval] = useState<Approval>('pending')
   const [openNodes, setOpenNodes] = useState<Set<string>>(
-    () => new Set(['project', 'backend', 'service1', 'src', 'team']),
+    () => new Set(['project', 'backend', 'service1', 'src', 'team', 'knowledge']),
   )
   const [selectedFile, setSelectedFile] = useState('backend/service1/src/handler.go')
   const [previewFile, setPreviewFile] = useState<string | null>(null)
+  const [fileContents, setFileContents] = useState<Record<string, string>>(() =>
+    Object.fromEntries(Object.entries(FILES_DATA).map(([path, file]) => [path, file.content])),
+  )
+  const [dirtyFiles, setDirtyFiles] = useState<Record<string, boolean>>({})
+  const [tabs, setTabs] = useState<AppTab[]>([{ id: 'focus', kind: 'focus', title: 'Фокус' }])
+  const [activeTabId, setActiveTabId] = useState('focus')
+  const [goals, setGoals] = useState<Goal[]>(() => [...GOALS_DATA])
+  const [rules, setRules] = useState<KnowledgeItem[]>(() => knowledgeFromPaths(RULE_PATHS))
+  const [skills, setSkills] = useState<KnowledgeItem[]>(() => knowledgeFromPaths(SKILL_PATHS))
+  const [kanban, setKanban] = useState<KanbanColumn[]>(() => COLUMNS_DATA.map((column) => ({ ...column, cards: [...column.cards] })))
+  const [services, setServices] = useState<Service[]>(() => SERVICES_DATA.map((service) => ({ ...service })))
+  const [modal, setModal] = useState<ModalKind | null>(null)
+  const [form, setForm] = useState({ title: '', description: '', content: '', column: 'backlog' })
+  const [knowledgeTab, setKnowledgeTab] = useState<'rules' | 'skills'>('rules')
+  const [toolTab, setToolTab] = useState<'git' | 'tracker' | 'db' | 'plugins' | 'services' | 'tests'>('git')
   const messagesRef = useRef<HTMLDivElement>(null)
   const activeSession = SESSIONS_DATA[activeSessionId]
   const activeWorkspaceId = WORKSPACE_NODE_IDS[workspace] ?? 'service1'
   const messages = messagesBySession[activeSessionId] ?? []
+  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0]
+  const activeKind = activeTab?.kind ?? 'focus'
 
   useEffect(() => {
     const element = messagesRef.current
     if (element) element.scrollTop = element.scrollHeight
-  }, [activeSessionId, messages.length])
+  }, [activeSessionId, messages.length, activeTabId])
 
   const toggleNode = (nodeId: string) => {
     setOpenNodes((previous) => {
@@ -370,9 +479,125 @@ export default function NewStudioPage() {
     })
   }
 
+  const openTab = (tab: AppTab) => {
+    setTabs((previous) => (previous.some((item) => item.id === tab.id) ? previous : [...previous, tab]))
+    setActiveTabId(tab.id)
+    if (tab.file) setSelectedFile(tab.file)
+    if (tab.sessionId) setActiveSessionId(tab.sessionId)
+  }
+
   const openFile = (path: string) => {
-    setSelectedFile(path)
-    setPreviewFile(path)
+    openTab({
+      id: `file:${path}`,
+      kind: 'editor',
+      title: FILES_DATA[path]?.name ?? path.split('/').pop() ?? path,
+      file: path,
+    })
+  }
+
+  const openChat = (sessionId: string) => {
+    openTab({
+      id: `chat:${sessionId}`,
+      kind: 'chat',
+      title: `@${SESSIONS_DATA[sessionId]?.name ?? sessionId}`,
+      sessionId,
+    })
+  }
+
+  const openScreen = (kind: ScreenKind) => {
+    if (kind === 'editor' || kind === 'chat') return
+    if (kind === 'focus') setActiveSessionId('executor')
+    openTab({
+      id: kind === 'focus' ? 'focus' : `screen:${kind}`,
+      kind,
+      title: SCREEN_TITLES[kind],
+    })
+    setActiveNav(kind)
+  }
+
+  const selectTab = (tabId: string) => {
+    const tab = tabs.find((item) => item.id === tabId)
+    setActiveTabId(tabId)
+    if (tab?.file) setSelectedFile(tab.file)
+    if (tab?.sessionId) setActiveSessionId(tab.sessionId)
+    if (tab?.kind === 'focus') setActiveSessionId('executor')
+    if (tab && tab.kind !== 'editor' && tab.kind !== 'chat') setActiveNav(tab.kind)
+  }
+
+  const closeTab = (tabId: string) => {
+    const remaining = tabs.filter((tab) => tab.id !== tabId)
+    if (remaining.length === 0) {
+      setTabs([{ id: 'focus', kind: 'focus', title: 'Фокус' }])
+      setActiveTabId('focus')
+      setActiveNav('focus')
+      return
+    }
+    setTabs(remaining)
+    if (activeTabId === tabId) {
+      const next = remaining[remaining.length - 1]
+      setActiveTabId(next.id)
+      if (next.file) setSelectedFile(next.file)
+      if (next.sessionId) setActiveSessionId(next.sessionId)
+      if (next.kind !== 'editor' && next.kind !== 'chat') setActiveNav(next.kind)
+    }
+  }
+
+  const openCreate = (kind: ModalKind) => {
+    setForm({ title: '', description: '', content: '', column: 'backlog' })
+    setModal(kind)
+  }
+
+  const closeModal = () => {
+    setModal(null)
+    setForm({ title: '', description: '', content: '', column: 'backlog' })
+  }
+
+  const saveFile = (path: string) => {
+    setDirtyFiles((previous) => ({ ...previous, [path]: false }))
+  }
+
+  const submitForm = () => {
+    const title = form.title.trim()
+    if (modal === 'rule' && title) {
+      setRules((previous) => [
+        ...previous,
+        { id: `rule-${Date.now()}`, name: title, description: form.description, content: form.content || `# ${title}` },
+      ])
+      closeModal()
+    } else if (modal === 'skill' && title) {
+      setSkills((previous) => [
+        ...previous,
+        { id: `skill-${Date.now()}`, name: title, description: form.description, content: form.content || `# ${title}` },
+      ])
+      closeModal()
+    } else if (modal === 'goal' && title) {
+      setGoals((previous) => [
+        ...previous,
+        {
+          id: `G-${String(previous.length + 1).padStart(3, '0')}`,
+          name: title,
+          progress: 0,
+          status: 'active',
+          meta: form.description || 'новая цель',
+        },
+      ])
+      closeModal()
+    } else if (modal === 'task' && title) {
+      setKanban((previous) =>
+        previous.map((column) =>
+          column.key === form.column
+            ? {
+                ...column,
+                cards: [
+                  ...column.cards,
+                  { id: `#K-${String(Date.now()).slice(-3)}`, title, lead: null, action: null },
+                ],
+              }
+            : column,
+        ),
+      )
+      closeModal()
+    }
   }
 
   const send = () => {
@@ -406,6 +631,419 @@ export default function NewStudioPage() {
 
   const done = CHECKLIST.filter((item) => item.done).length
 
+  const tabIcons: Record<ScreenKind, IconName> = {
+    focus: 'focus',
+    editor: 'file',
+    chat: 'session',
+    kanban: 'kanban',
+    team: 'team',
+    rules: 'file',
+    design: 'design',
+    tools: 'tools',
+    activity: 'activity',
+    settings: 'settings',
+  }
+
+  const renderTabs = () => (
+    <div className="v3-tabbar" role="tablist" aria-label="Открытые экраны">
+      {tabs.map((tab) => (
+        <div
+          key={tab.id}
+          role="tab"
+          aria-selected={tab.id === activeTabId}
+          className={`v3-tab ${tab.id === activeTabId ? 'active' : ''}`}
+          onClick={() => selectTab(tab.id)}
+        >
+          <Icon name={tabIcons[tab.kind]} size={13} />
+          <span>{tab.title}</span>
+          <button
+            type="button"
+            className="v3-tab-close"
+            aria-label={`Закрыть ${tab.title}`}
+            onClick={(event) => {
+              event.stopPropagation()
+              closeTab(tab.id)
+            }}
+          >
+            ×
+          </button>
+        </div>
+      ))}
+      <button type="button" className="v3-tab-add" title="Открыть экран" onClick={() => openCreate('palette')}>
+        ＋
+      </button>
+    </div>
+  )
+
+  const renderEditor = () => {
+    const path = activeTab?.file ?? selectedFile
+    const file = FILES_DATA[path]
+    const content = fileContents[path] ?? file?.content ?? ''
+    const lines = content.split('\n')
+    return (
+      <>
+        <div className="v3-main-head">
+          <div>
+            <div className="v3-kicker">Редактор файла</div>
+            <h1 className="v3-title">{file?.name ?? path.split('/').pop() ?? 'Файл'}</h1>
+            <div className="v3-subtitle">{path} · {dirtyFiles[path] ? 'есть несохранённые изменения' : 'сохранено'}</div>
+          </div>
+          <div className="v3-head-meta">
+            <button type="button" className="v3-btn" onClick={() => setPreviewFile(path)}>Просмотр</button>
+            <button type="button" className="v3-btn v3-btn-primary" onClick={() => saveFile(path)}>Сохранить</button>
+          </div>
+        </div>
+        <section className="v3-card v3-editor-card">
+          <div className="v3-card-head">
+            <span>Редактор</span>
+            <span className="v3-card-meta">{file?.language ?? 'text'} · {lines.length} строк</span>
+          </div>
+          <div className="v3-editor">
+            <div className="v3-line-numbers" aria-hidden="true">
+              {lines.map((_, index) => <span key={index}>{index + 1}</span>)}
+            </div>
+            <textarea
+              className="v3-code"
+              value={content}
+              spellCheck={false}
+              onChange={(event) => {
+                const next = event.target.value
+                setFileContents((previous) => ({ ...previous, [path]: next }))
+                setDirtyFiles((previous) => ({ ...previous, [path]: true }))
+              }}
+            />
+          </div>
+        </section>
+      </>
+    )
+  }
+
+  const renderChat = () => (
+    <>
+      <div className="v3-main-head">
+        <div>
+          <div className="v3-kicker">Сессия</div>
+          <h1 className="v3-title">{activeSession?.name ?? 'Чат'}</h1>
+          <div className="v3-subtitle">@{activeSessionId} · {activeSession?.role ?? 'агент'}</div>
+        </div>
+        <div className="v3-head-meta">
+          <button type="button" className="v3-btn" onClick={() => openScreen('focus')}>К фокусу задачи</button>
+        </div>
+      </div>
+      <section className="v3-card v3-chat-card">
+        <div className="v3-card-head">
+          <span>Диалог</span>
+          <span className="v3-card-meta">@{activeSession?.name ?? 'Агент'}</span>
+        </div>
+        <div className="v3-messages" ref={messagesRef}>
+          {messages.map((message, index) => (
+            <div key={index} className={`v3-message ${message.type}`}>
+              <div className="v3-message-author">{message.author}<span>{message.time}</span></div>
+              <div className="v3-message-text">{message.text}</div>
+            </div>
+          ))}
+        </div>
+        <div className="v3-composer">
+          <input
+            value={text}
+            onChange={(event) => setText(event.target.value)}
+            onKeyDown={(event) => { if (event.key === 'Enter') send() }}
+            placeholder="Написать агенту..."
+            aria-label="Сообщение агенту"
+          />
+          <button type="button" onClick={send}>Отправить</button>
+        </div>
+      </section>
+    </>
+  )
+
+  const renderKanban = () => (
+    <>
+      <div className="v3-main-head">
+        <div>
+          <div className="v3-kicker">Команда</div>
+          <h1 className="v3-title">Задачи</h1>
+          <div className="v3-subtitle">{kanban.reduce((sum, column) => sum + column.cards.length, 0)} карточек на доске</div>
+        </div>
+        <div className="v3-head-meta">
+          <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('task')}>＋ Новая задача</button>
+        </div>
+      </div>
+      <div className="v3-kanban">
+        {kanban.map((column) => (
+          <div className="v3-kanban-col" key={column.key}>
+            <div className="v3-kanban-col-head">
+              <span><i style={{ background: column.dot }} />{column.name}</span>
+              <span>{column.cards.length}</span>
+            </div>
+            {column.cards.map((card) => (
+              <div className="v3-kanban-card" key={card.id}>
+                <div className="v3-kanban-id">{card.id}</div>
+                <div className="v3-kanban-title">{card.title}</div>
+                {card.lead && <div className="v3-kanban-lead">{card.lead}</div>}
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
+    </>
+  )
+
+  const renderTeam = () => (
+    <>
+      <div className="v3-main-head">
+        <div>
+          <div className="v3-kicker">Команда</div>
+          <h1 className="v3-title">Команда и цели</h1>
+          <div className="v3-subtitle">Цели, роли и загрузка агентов</div>
+        </div>
+        <div className="v3-head-meta">
+          <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate('goal')}>＋ Новая цель</button>
+        </div>
+      </div>
+      <div className="v3-two-col">
+        <section className="v3-card v3-list-card">
+          <div className="v3-card-head"><span>Цели</span><span className="v3-card-meta">{goals.length}</span></div>
+          <div className="v3-list-body">
+            {goals.map((goal) => (
+              <div className="v3-goal-row" key={goal.id}>
+                <div className="v3-goal-row-head"><span>{goal.name}</span><span>{goal.progress}%</span></div>
+                <div className="v3-goal-bar"><i style={{ width: `${goal.progress}%` }} /></div>
+                <div className="v3-goal-meta">{goal.id} · {goal.meta}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+        <section className="v3-card v3-list-card">
+          <div className="v3-card-head"><span>Агенты</span><span className="v3-card-meta">онлайн</span></div>
+          <div className="v3-list-body">
+            {TEAM_DATA.map((member) => (
+              <div className="v3-team-row" key={member.role} onClick={() => openChat(member.session)}>
+                <div className={`v3-avatar v3-avatar-${member.session}`}>{member.role.slice(0, 1)}</div>
+                <div className="v3-agent-copy">
+                  <div className="v3-agent-name">{member.role}</div>
+                  <div className="v3-agent-status"><span className={`v3-status-dot ${member.status}`} />{STATUS_LABEL[member.status] ?? member.status}</div>
+                </div>
+                <span className="v3-agent-chevron">›</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+    </>
+  )
+
+  const renderKnowledge = () => {
+    const items = knowledgeTab === 'rules' ? rules : skills
+    return (
+      <>
+        <div className="v3-main-head">
+          <div>
+            <div className="v3-kicker">Знания команды</div>
+            <h1 className="v3-title">Правила и скиллы</h1>
+            <div className="v3-subtitle">Файлы-источники: правила и навыки, которые используют агенты</div>
+          </div>
+          <div className="v3-head-meta">
+            <button type="button" className="v3-btn v3-btn-primary" onClick={() => openCreate(knowledgeTab === 'rules' ? 'rule' : 'skill')}>
+              ＋ {knowledgeTab === 'rules' ? 'Правило' : 'Скилл'}
+            </button>
+          </div>
+        </div>
+        <div className="v3-subtabs">
+          <button type="button" className={knowledgeTab === 'rules' ? 'active' : ''} onClick={() => setKnowledgeTab('rules')}>Правила ({rules.length})</button>
+          <button type="button" className={knowledgeTab === 'skills' ? 'active' : ''} onClick={() => setKnowledgeTab('skills')}>Скиллы ({skills.length})</button>
+        </div>
+        <div className="v3-knowledge-grid">
+          {items.map((item) => (
+            <div className="v3-card v3-knowledge-card" key={item.id}>
+              <div className="v3-card-head">
+                <span>{item.name}</span>
+                {item.path && <button type="button" className="v3-link-btn" onClick={() => openFile(item.path!)}>открыть</button>}
+              </div>
+              <div className="v3-knowledge-body">
+                <p>{item.description || 'Без описания'}</p>
+                <pre>{item.content.slice(0, 280)}</pre>
+              </div>
+            </div>
+          ))}
+        </div>
+      </>
+    )
+  }
+
+  const renderDesign = () => (
+    <>
+      <div className="v3-main-head">
+        <div>
+          <div className="v3-kicker">Дизайн</div>
+          <h1 className="v3-title">Дизайн-концепты</h1>
+          <div className="v3-subtitle">FLUX-направления для DS Studio; текст на странице — кодом</div>
+        </div>
+      </div>
+      <div className="v3-design-grid">
+        <figure className="v3-design-card">
+          <img src="/design/v3-01-focus-dark.png" alt="FLUX v3-01: тёмный фокус" />
+          <figcaption><strong>v3-01</strong> — тёмный центр, кремовые рейлы; взят в основу</figcaption>
+        </figure>
+        <figure className="v3-design-card">
+          <img src="/design/v3-02-focus-light.png" alt="FLUX v3-02: светлый вариант" />
+          <figcaption><strong>v3-02</strong> — светлый вариант на будущее</figcaption>
+        </figure>
+        <figure className="v3-design-card">
+          <img src="/design/concept-04-workbench.png" alt="FLUX workbench" />
+          <figcaption><strong>Workbench</strong> — универсальный воркбенч</figcaption>
+        </figure>
+      </div>
+    </>
+  )
+
+  const renderTools = () => (
+    <>
+      <div className="v3-main-head">
+        <div>
+          <div className="v3-kicker">Рабочие инструменты</div>
+          <h1 className="v3-title">Инструменты</h1>
+          <div className="v3-subtitle">Git, трекер, БД, плагины, сервисы и тесты — демо-данные</div>
+        </div>
+      </div>
+      <div className="v3-subtabs">
+        {(['git', 'tracker', 'db', 'plugins', 'services', 'tests'] as const).map((id) => (
+          <button key={id} type="button" className={toolTab === id ? 'active' : ''} onClick={() => setToolTab(id)}>
+            {id === 'git' ? 'Git' : id === 'tracker' ? 'Трекер' : id === 'db' ? 'БД' : id === 'plugins' ? 'Плагины' : id === 'services' ? 'Сервисы' : 'Тесты'}
+          </button>
+        ))}
+      </div>
+      {toolTab === 'git' && (
+        <section className="v3-card v3-list-card">
+          <div className="v3-card-head"><span>Git · {GIT_DATA.branch}</span><span className="v3-card-meta">↑{GIT_DATA.ahead} ↓{GIT_DATA.behind}</span></div>
+          <div className="v3-list-body">
+            {GIT_DATA.files.map((file) => (
+              <div className="v3-tool-row" key={file.path} onClick={() => openFile(file.path)}><span className={`v3-git-status ${file.status}`}>{file.status}</span><span>{file.path}</span></div>
+            ))}
+            <div className="v3-tool-note">Commit / Push / Merge — только человек; в прототипе это заглушки.</div>
+          </div>
+        </section>
+      )}
+      {toolTab === 'tracker' && (
+        <section className="v3-card v3-list-card">
+          <div className="v3-card-head"><span>Внешний трекер</span><span className="v3-card-meta">Jira / YouTrack</span></div>
+          <div className="v3-list-body">
+            {ISSUES_DATA.map((issue) => (
+              <div className="v3-tool-row v3-tool-row-col" key={issue.key}>
+                <div><strong>{issue.key}</strong> <span className="v3-tool-dim">{issue.status}</span></div>
+                <div>{issue.title}</div>
+                <div className="v3-tool-dim">{issue.assignee} · {issue.priority}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+      {toolTab === 'db' && (
+        <section className="v3-card v3-list-card">
+          <div className="v3-card-head"><span>Подключения к БД</span><span className="v3-card-meta">read/write</span></div>
+          <div className="v3-list-body">
+            {DB_DATA.map((db) => (
+              <div className="v3-tool-row" key={db.name}><span className={`v3-status-dot ${db.status === 'running' ? 'running' : 'idle'}`} /><span>{db.name}</span><span className="v3-tool-dim">{db.access}</span></div>
+            ))}
+          </div>
+        </section>
+      )}
+      {toolTab === 'plugins' && (
+        <section className="v3-card v3-list-card">
+          <div className="v3-card-head"><span>Плагины</span><span className="v3-card-meta">{PLUGIN_DATA.length}</span></div>
+          <div className="v3-list-body">
+            {PLUGIN_DATA.map((plugin) => (
+              <div className="v3-tool-row" key={plugin.name}><span>{plugin.name}</span><span className="v3-tool-dim">{plugin.status}</span></div>
+            ))}
+          </div>
+        </section>
+      )}
+      {toolTab === 'services' && (
+        <section className="v3-card v3-list-card">
+          <div className="v3-card-head"><span>Сервисы</span><span className="v3-card-meta">{services.length}</span></div>
+          <div className="v3-list-body">
+            {services.map((service, index) => (
+              <div className="v3-tool-row" key={service.name}>
+                <span className={`v3-status-dot ${service.status === 'running' ? 'running' : 'idle'}`} />
+                <span>{service.name} :{service.port}</span>
+                <span className="v3-tool-dim">{service.status}</span>
+                <button type="button" className="v3-link-btn" onClick={() => setServices((previous) => previous.map((item, current) => current === index ? { ...item, status: item.status === 'running' ? 'stopped' : 'running' } : item))}>
+                  {service.status === 'running' ? 'стоп' : 'старт'}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+      {toolTab === 'tests' && (
+        <section className="v3-card v3-list-card">
+          <div className="v3-card-head"><span>Тесты</span><span className="v3-card-meta">мок-прогон</span></div>
+          <div className="v3-list-body">
+            {TEST_DATA.map((node) => (
+              <div className="v3-tool-row" key={node.name}>
+                <span className={`v3-status-dot ${node.status === 'passed' ? 'running' : 'idle'}`} />
+                <span>{node.name}</span>
+                <span className="v3-tool-dim">{node.status}{node.children?.length ? ` · ${node.children.length} вложенных` : ''}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+    </>
+  )
+
+  const renderActivity = () => (
+    <>
+      <div className="v3-main-head">
+        <div>
+          <div className="v3-kicker">Лента</div>
+          <h1 className="v3-title">Активность</h1>
+          <div className="v3-subtitle">Что делают агенты и команда</div>
+        </div>
+      </div>
+      <section className="v3-card v3-list-card">
+        <div className="v3-list-body">
+          {[
+            ['10:23', 'Исполнитель', 'Добавил проверку и готов к ревью ORD-123'],
+            ['10:18', 'Ревьювер', 'Оставил комментарий к ORD-124'],
+            ['10:15', 'Оркестратор', 'Передал ORD-124 на ревью'],
+            ['10:06', 'Исполнитель', 'Взял ORD-123 в работу'],
+            ['10:03', 'Аналитик', 'Создал три задачи для команды'],
+          ].map(([time, author, message]) => (
+            <div className="v3-activity-row" key={`${time}-${author}`}>
+              <span className="v3-activity-time">{time}</span>
+              <span className="v3-activity-author">{author}</span>
+              <span>{message}</span>
+            </div>
+          ))}
+        </div>
+      </section>
+    </>
+  )
+
+  const renderSettings = () => (
+    <>
+      <div className="v3-main-head">
+        <div>
+          <div className="v3-kicker">Настройки</div>
+          <h1 className="v3-title">Настройки</h1>
+          <div className="v3-subtitle">Параметры прототипа; изменения не сохраняются на сервер</div>
+        </div>
+      </div>
+      <section className="v3-card v3-list-card">
+        <div className="v3-list-body v3-settings-form">
+          <label>Модель по умолчанию<input defaultValue="local/ollama · qwen2.5-coder" /></label>
+          <label>Лимит WIP<input defaultValue="3" /></label>
+          <label>Бюджет, токенов в сутки<input defaultValue="100000" /></label>
+          <label>Воркспейс по умолчанию<input defaultValue="Backend / Service1" /></label>
+          <div className="v3-setting-toggle"><span>Тёмная тема</span><input type="checkbox" defaultChecked /></div>
+          <div className="v3-setting-toggle"><span>Требовать одобрение на merge</span><input type="checkbox" defaultChecked disabled /></div>
+          <button type="button" className="v3-btn v3-btn-primary" onClick={() => setModal(null)}>Сохранить (демо)</button>
+        </div>
+      </section>
+    </>
+  )
+
   return (
     <div className="v3-page">
       <div className="v3-app">
@@ -438,15 +1076,21 @@ export default function NewStudioPage() {
           </div>
           <label className="v3-search">
             <Icon name="search" size={16} />
-            <input aria-label="Поиск" placeholder="Поиск по проекту, задачам и агентам..." />
+            <input
+              aria-label="Поиск"
+              placeholder="Поиск и команды… (⌘K)"
+              readOnly
+              onFocus={() => openCreate('palette')}
+              onClick={() => openCreate('palette')}
+            />
           </label>
           <div className="v3-top-right">
             <div className="v3-top-goal">
               <span>Цель</span>
               <strong>60%</strong>
             </div>
+            <button type="button" className="v3-top-action" onClick={() => openCreate('task')}>＋ Задача</button>
             <div className="v3-avatar v3-avatar-user">В</div>
-            <a className="v3-legacy-link" href="/?legacy=1">Оболочка</a>
           </div>
         </header>
 
@@ -457,7 +1101,7 @@ export default function NewStudioPage() {
                 key={item.id}
                 type="button"
                 className={`v3-nav-item ${activeNav === item.id ? 'active' : ''}`}
-                onClick={() => setActiveNav(item.id)}
+                onClick={() => openScreen(item.id)}
                 aria-pressed={activeNav === item.id}
               >
                 <span className="v3-nav-icon"><Icon name={item.icon} size={19} /></span>
@@ -481,8 +1125,9 @@ export default function NewStudioPage() {
                 selectedFile={selectedFile}
                 activeWorkspaceId={activeWorkspaceId}
                 onToggle={toggleNode}
-                onSelectSession={setActiveSessionId}
+                onSelectSession={openChat}
                 onOpenFile={openFile}
+                onOpenScreen={openScreen}
               />
             </div>
 
@@ -493,6 +1138,9 @@ export default function NewStudioPage() {
           </aside>
 
           <main className="v3-main">
+            {renderTabs()}
+            {activeKind === 'focus' ? (
+              <>
             <div className="v3-main-head">
               <div>
                 <div className="v3-kicker">Фокус задачи</div>
@@ -560,6 +1208,8 @@ export default function NewStudioPage() {
                 </div>
               ))}
             </div>
+              </>
+            ) : activeKind === 'editor' ? renderEditor() : activeKind === 'chat' ? renderChat() : activeKind === 'kanban' ? renderKanban() : activeKind === 'team' ? renderTeam() : activeKind === 'rules' ? renderKnowledge() : activeKind === 'design' ? renderDesign() : activeKind === 'tools' ? renderTools() : activeKind === 'activity' ? renderActivity() : renderSettings()}
           </main>
 
           <aside className="v3-team">
@@ -575,7 +1225,7 @@ export default function NewStudioPage() {
             <div className="v3-team-label">КОМАНДА</div>
             <div className="v3-agent-list">
               {TEAM_DATA.map((member) => (
-                <div className="v3-agent" key={member.role}>
+                <div className="v3-agent" key={member.role} onClick={() => openChat(member.session)}>
                   <div className={`v3-avatar v3-avatar-${member.session}`}>{member.role.slice(0, 1)}</div>
                   <div className="v3-agent-copy">
                     <div className="v3-agent-name">{member.role}</div>
@@ -618,6 +1268,139 @@ export default function NewStudioPage() {
         </div>
       </div>
 
+
+      {modal && (
+        <div className="v3-modal-backdrop" onClick={closeModal}>
+          <div
+            className={`v3-modal ${modal === 'palette' ? 'v3-palette-modal' : ''}`}
+            role="dialog"
+            aria-modal="true"
+            onClick={(event) => event.stopPropagation()}
+          >
+            {modal === 'palette' ? (
+              <>
+                <div className="v3-modal-head">
+                  <div>
+                    <div className="v3-kicker">Навигация и действия</div>
+                    <div className="v3-modal-title">Команды</div>
+                  </div>
+                  <button type="button" className="v3-modal-close" onClick={closeModal} aria-label="Закрыть">×</button>
+                </div>
+                <div className="v3-palette-search">
+                  <Icon name="search" size={15} />
+                  <input
+                    autoFocus
+                    value={form.title}
+                    onChange={(event) => setForm((previous) => ({ ...previous, title: event.target.value }))}
+                    placeholder="Экран, файл или действие..."
+                  />
+                </div>
+                <div className="v3-palette-list">
+                  {[
+                    { label: 'Фокус задачи', hint: 'экран', run: () => openScreen('focus') },
+                    { label: 'Задачи / канбан', hint: 'экран', run: () => openScreen('kanban') },
+                    { label: 'Команда и цели', hint: 'экран', run: () => openScreen('team') },
+                    { label: 'Правила и скиллы', hint: 'экран', run: () => openScreen('rules') },
+                    { label: 'Дизайн', hint: 'экран', run: () => openScreen('design') },
+                    { label: 'Инструменты', hint: 'экран', run: () => openScreen('tools') },
+                    { label: 'Лента активности', hint: 'экран', run: () => openScreen('activity') },
+                    { label: 'Настройки', hint: 'экран', run: () => openScreen('settings') },
+                    { label: 'Новая задача', hint: 'действие', run: () => openCreate('task') },
+                    { label: 'Новая цель', hint: 'действие', run: () => openCreate('goal') },
+                    { label: 'Новое правило', hint: 'действие', run: () => openCreate('rule') },
+                    { label: 'Новый скилл', hint: 'действие', run: () => openCreate('skill') },
+                    ...Object.keys(FILES_DATA).slice(0, 8).map((path) => ({
+                      label: FILES_DATA[path].name,
+                      hint: 'файл',
+                      run: () => openFile(path),
+                    })),
+                    ...SESSION_ORDER.map((sessionId) => ({
+                      label: SESSIONS_DATA[sessionId]?.name ?? sessionId,
+                      hint: 'чат',
+                      run: () => openChat(sessionId),
+                    })),
+                  ]
+                    .filter((item) => item.label.toLowerCase().includes(form.title.trim().toLowerCase()))
+                    .map((item, index) => (
+                      <button
+                        type="button"
+                        key={`${item.label}-${index}`}
+                        className="v3-palette-row"
+                        onClick={() => {
+                          closeModal()
+                          item.run()
+                        }}
+                      >
+                        <span>{item.label}</span>
+                        <span className="v3-palette-hint">{item.hint}</span>
+                      </button>
+                    ))}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="v3-modal-head">
+                  <div>
+                    <div className="v3-kicker">
+                      {modal === 'rule' ? 'Правило' : modal === 'skill' ? 'Скилл' : modal === 'goal' ? 'Цель' : 'Задача'}
+                    </div>
+                    <div className="v3-modal-title">
+                      {modal === 'rule' ? 'Новое правило' : modal === 'skill' ? 'Новый скилл' : modal === 'goal' ? 'Новая цель' : 'Новая задача'}
+                    </div>
+                  </div>
+                  <button type="button" className="v3-modal-close" onClick={closeModal} aria-label="Закрыть">×</button>
+                </div>
+                <div className="v3-modal-body">
+                  <label className="v3-field">
+                    Название
+                    <input
+                      autoFocus
+                      value={form.title}
+                      onChange={(event) => setForm((previous) => ({ ...previous, title: event.target.value }))}
+                      placeholder={modal === 'goal' ? 'Например, Order API v2' : modal === 'task' ? 'Что нужно сделать' : 'Название'}
+                    />
+                  </label>
+                  {modal === 'task' ? (
+                    <label className="v3-field">
+                      Колонка
+                      <select value={form.column} onChange={(event) => setForm((previous) => ({ ...previous, column: event.target.value }))}>
+                        {kanban.map((column) => <option key={column.key} value={column.key}>{column.name}</option>)}
+                      </select>
+                    </label>
+                  ) : (
+                    <label className="v3-field">
+                      Описание
+                      <input
+                        value={form.description}
+                        onChange={(event) => setForm((previous) => ({ ...previous, description: event.target.value }))}
+                        placeholder="Коротко о сути"
+                      />
+                    </label>
+                  )}
+                  {(modal === 'rule' || modal === 'skill') && (
+                    <label className="v3-field">
+                      Содержимое (Markdown)
+                      <textarea
+                        rows={8}
+                        value={form.content}
+                        onChange={(event) => setForm((previous) => ({ ...previous, content: event.target.value }))}
+                        placeholder="# Название&#10;&#10;Текст правила или скилла"
+                      />
+                    </label>
+                  )}
+                </div>
+                <div className="v3-modal-actions">
+                  <button type="button" className="v3-btn" onClick={closeModal}>Отмена</button>
+                  <button type="button" className="v3-btn v3-btn-primary" disabled={!form.title.trim()} onClick={submitForm}>
+                    Создать
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {previewFile && FILES_DATA[previewFile] && (
         <div className="v3-modal-backdrop" onClick={() => setPreviewFile(null)}>
           <div
@@ -637,7 +1420,7 @@ export default function NewStudioPage() {
               </button>
             </div>
             <div className="v3-modal-path">{previewFile}</div>
-            <pre className="v3-modal-code">{FILES_DATA[previewFile].content}</pre>
+            <pre className="v3-modal-code">{fileContents[previewFile] ?? FILES_DATA[previewFile].content}</pre>
             <div className="v3-modal-hint">Превью файла из мока; редактор — следующий шаг.</div>
           </div>
         </div>
