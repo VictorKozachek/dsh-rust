@@ -336,7 +336,8 @@ const EN: Record<string, string> = {
   'Статистика': 'Statistics', 'Подпроекты': 'Subprojects', 'Средний прогресс целей': 'Average goal progress',
   'Воркспейсов': 'Workspaces', 'Агентов': 'Agents', 'Целей': 'Goals', 'Задач': 'Tasks',
   'Подключённых MCP': 'Connected MCP', 'Исполнитель': 'Assignee', 'Не назначен': 'Unassigned', 'Колонка': 'Column',
-  'Прогресс': 'Progress', 'Нет воркспейсов': 'No workspaces', 'Воркспейс и команда': 'Workspace & team', 'Выбрать проект': 'Choose project',
+  'Прогресс': 'Progress', 'Нет воркспейсов': 'No workspaces',
+  'Задачи по статусам': 'Tasks by status', 'Работники по статусам': 'Workers by status', 'Воркспейс и команда': 'Workspace & team', 'Выбрать проект': 'Choose project',
   'Цель для команды': 'Goal for team', 'Правило для команды': 'Rule for team', 'Скилл для команды': 'Skill for team',
   'Бот для команды': 'Bot for team', 'MCP для воркспейса': 'MCP for workspace', 'Задача для воркспейса': 'Task for workspace',
   'агентов': 'agents', 'не создана': 'not created',
@@ -525,6 +526,7 @@ const STATUS_LABEL: Record<string, string> = {
   idle: 'свободен',
   stopped: 'остановлен',
 }
+const WORKER_STATUS_ORDER = ['running', 'active', 'idle', 'stopped']
 
 const SESSION_ORDER: string[] = ['analyst', 'orchestrator', 'executor', 'reviewer', 'tester']
 
@@ -1834,34 +1836,84 @@ export default function NewStudioPage() {
   )
 
   const renderStats = () => {
+    const taskStatusesFor = (columns: KanbanColumn[]) => columns.map((column) => ({
+      key: column.key,
+      name: column.name,
+      dot: column.dot,
+      count: column.cards.length,
+    }))
+    const workerStatusesFor = (members: TeamMember[]) => WORKER_STATUS_ORDER.map((status) => ({
+      status,
+      label: STATUS_LABEL[status] ?? status,
+      count: members.filter((member) => member.status === status).length,
+    }))
+
     const projectStats = projects.map((item) => {
       const workspaces = item.workspaces.map((name) => {
         const wsGoals = goalsByWorkspace[name] ?? []
-        const wsTasks = (kanbanByWorkspace[name] ?? []).flatMap((column) => column.cards)
+        const wsKanban = kanbanByWorkspace[name] ?? EMPTY_KANBAN
+        const wsTaskStatuses = taskStatusesFor(wsKanban)
+        const wsMembers = teamsByWorkspace[name] ?? []
         const wsProgress = wsGoals.length > 0 ? Math.round(wsGoals.reduce((sum, goal) => sum + goal.progress, 0) / wsGoals.length) : null
         return {
           name,
           folder: workspaceFolders[name] ?? '—',
-          team: teamsByWorkspace[name]?.length ?? 0,
+          team: wsMembers.length,
           goals: wsGoals.length,
-          tasks: wsTasks.length,
+          tasks: wsKanban.reduce((sum, column) => sum + column.cards.length, 0),
           mcp: (mcpByWorkspace[name] ?? []).filter((server) => server.status === 'connected').length,
           progress: wsProgress,
+          taskStatuses: wsTaskStatuses,
+          workerStatuses: workerStatusesFor(wsMembers),
         }
       })
       const allGoals = item.workspaces.flatMap((name) => goalsByWorkspace[name] ?? [])
+      const allMembers = item.workspaces.flatMap((name) => teamsByWorkspace[name] ?? [])
+      const taskStatuses = EMPTY_KANBAN.map((column) => ({
+        key: column.key,
+        name: column.name,
+        dot: column.dot,
+        count: item.workspaces.reduce((sum, name) => {
+          const columns = kanbanByWorkspace[name] ?? EMPTY_KANBAN
+          return sum + (columns.find((itemColumn) => itemColumn.key === column.key)?.cards.length ?? 0)
+        }, 0),
+      }))
       return {
         name: item.name,
         description: item.description,
         workspaces,
-        team: workspaces.reduce((sum, workspace) => sum + workspace.team, 0),
+        team: allMembers.length,
         goals: allGoals.length,
         tasks: workspaces.reduce((sum, workspace) => sum + workspace.tasks, 0),
         mcp: workspaces.reduce((sum, workspace) => sum + workspace.mcp, 0),
         progress: allGoals.length > 0 ? Math.round(allGoals.reduce((sum, goal) => sum + goal.progress, 0) / allGoals.length) : null,
+        taskStatuses,
+        workerStatuses: workerStatusesFor(allMembers),
       }
     })
     const current = projectStats.find((item) => item.name === project) ?? projectStats[0]
+    const renderTaskStatuses = (statuses: { name: string; dot: string; count: number }[]) => (
+      <div className="v3-stat-status-chips">
+        {statuses.map((status) => (
+          <span className="v3-stat-status-chip" key={status.name}>
+            <i style={{ background: status.dot }} />
+            <span>{status.name}</span>
+            <strong>{status.count}</strong>
+          </span>
+        ))}
+      </div>
+    )
+    const renderWorkerStatuses = (statuses: { status: string; label: string; count: number }[]) => (
+      <div className="v3-stat-status-chips">
+        {statuses.map((status) => (
+          <span className="v3-stat-status-chip" key={status.status}>
+            <span className={`v3-status-dot ${status.status}`} />
+            <span>{status.label}</span>
+            <strong>{status.count}</strong>
+          </span>
+        ))}
+      </div>
+    )
     return (
       <>
         <div className="v3-main-head">
@@ -1884,6 +1936,14 @@ export default function NewStudioPage() {
               </div>
               <div className="v3-stat-progress-row"><span>{tr('Средний прогресс целей')}</span><strong>{item.progress === null ? '—' : `${item.progress}%`}</strong></div>
               <div className="v3-stat-bar"><i style={{ width: `${item.progress ?? 0}%` }} /></div>
+              <div className="v3-stat-status-block">
+                <div className="v3-stat-status-label">{tr('Задачи по статусам')}</div>
+                {renderTaskStatuses(item.taskStatuses)}
+              </div>
+              <div className="v3-stat-status-block">
+                <div className="v3-stat-status-label">{tr('Работники по статусам')}</div>
+                {renderWorkerStatuses(item.workerStatuses)}
+              </div>
             </button>
           ))}
         </div>
@@ -1895,14 +1955,26 @@ export default function NewStudioPage() {
             ) : (
               <div className="v3-stat-workspace-list">
                 {current.workspaces.map((workspace) => (
-                  <button type="button" className="v3-stat-workspace" key={workspace.name} onClick={() => { switchWorkspace(workspace.name); openScreen('kanban') }}>
-                    <span className="v3-stat-ws-name"><strong>{workspace.name}</strong><small>{workspace.folder}</small></span>
-                    <span><small>{tr('Агентов')}</small><strong>{workspace.team}</strong></span>
-                    <span><small>{tr('Целей')}</small><strong>{workspace.goals}</strong></span>
-                    <span><small>{tr('Задач')}</small><strong>{workspace.tasks}</strong></span>
-                    <span><small>MCP</small><strong>{workspace.mcp}</strong></span>
-                    <span className="v3-stat-ws-progress"><small>{tr('Прогресс')}</small><strong>{workspace.progress === null ? '—' : `${workspace.progress}%`}</strong></span>
-                  </button>
+                  <div className="v3-stat-workspace-block" key={workspace.name}>
+                    <button type="button" className="v3-stat-workspace" onClick={() => { switchWorkspace(workspace.name); openScreen('kanban') }}>
+                      <span className="v3-stat-ws-name"><strong>{workspace.name}</strong><small>{workspace.folder}</small></span>
+                      <span><small>{tr('Агентов')}</small><strong>{workspace.team}</strong></span>
+                      <span><small>{tr('Целей')}</small><strong>{workspace.goals}</strong></span>
+                      <span><small>{tr('Задач')}</small><strong>{workspace.tasks}</strong></span>
+                      <span><small>MCP</small><strong>{workspace.mcp}</strong></span>
+                      <span className="v3-stat-ws-progress"><small>{tr('Прогресс')}</small><strong>{workspace.progress === null ? '—' : `${workspace.progress}%`}</strong></span>
+                    </button>
+                    <div className="v3-stat-workspace-statuses">
+                      <div className="v3-stat-status-block">
+                        <div className="v3-stat-status-label">{tr('Задачи по статусам')}</div>
+                        {renderTaskStatuses(workspace.taskStatuses)}
+                      </div>
+                      <div className="v3-stat-status-block">
+                        <div className="v3-stat-status-label">{tr('Работники по статусам')}</div>
+                        {renderWorkerStatuses(workspace.workerStatuses)}
+                      </div>
+                    </div>
+                  </div>
                 ))}
               </div>
             )}
