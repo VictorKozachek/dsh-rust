@@ -1,5 +1,8 @@
 # DS Studio — продукт поверх DSH (черновик)
 
+> Полная концепция v2 — [ds-studio-concept.md](ds-studio-concept.md). Это краткий черновик.
+
+
 Статус: черновик, 2026-12-29. Связанные документы: [концепция DSH](concept.md),
 [идеи и заметки](new-features.md), [макет UI](ui-maket.html).
 

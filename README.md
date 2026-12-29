@@ -80,7 +80,8 @@ cargo test --workspace          # 372 теста, включая конформ�
 
 ## Документы
 
-- [**DS Studio**](docs/ds-studio.md) — продукт поверх DSH: IDE для разработчиков и не только (черновик)
+- [**Концепция DS Studio**](docs/ds-studio-concept.md) — продукт и платформа: движок + IDE для разработчиков и не только (на анализ)
+- [Черновик DS Studio](docs/ds-studio.md) — короткий бриф продукта
 - [**Концепция**](docs/concept.md) — что это, все сущности и фичи, процесс работы, клиенты, планы
 - [Макет UI](docs/ui-maket.html) — референс оболочки DS Studio
 - [Архитектура](docs/architecture.md) · [Дорожная карта](docs/roadmap.md) · [Состояние](docs/state.md)
