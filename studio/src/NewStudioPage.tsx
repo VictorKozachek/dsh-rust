@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import './new-studio.css'
+import { RichChat } from './RichChat'
+import { INITIAL_THREADS, type ChatAttachment, type ChatBlock, type RichMessage } from './chat-data'
 import {
   DB_CONNECTIONS,
   FILES,
@@ -436,6 +438,11 @@ export default function NewStudioPage() {
       Object.entries(SESSIONS_DATA).map(([sessionId, session]) => [sessionId, [...session.messages]]),
     ),
   )
+  const [threads, setThreads] = useState<Record<string, RichMessage[]>>(() =>
+    Object.fromEntries(Object.entries(INITIAL_THREADS).map(([sessionId, messages]) => [sessionId, [...messages]])),
+  )
+  const [busySessions, setBusySessions] = useState<Record<string, boolean>>({})
+  const timersRef = useRef<Record<string, number[]>>({})
   const [text, setText] = useState('')
   const [approval, setApproval] = useState<Approval>('pending')
   const [openNodes, setOpenNodes] = useState<Set<string>>(
@@ -629,6 +636,114 @@ export default function NewStudioPage() {
     }, 700)
   }
 
+  const sendRich = (sessionId: string, value: string, attachments: ChatAttachment[]) => {
+    if (busySessions[sessionId]) return
+    const name = SESSIONS_DATA[sessionId]?.name ?? 'Агент'
+    const time = timeNow()
+    const userId = `user-${Date.now()}`
+    const assistantId = `assistant-${Date.now() + 1}`
+    const userMessage: RichMessage = {
+      id: userId,
+      role: 'user',
+      author: 'Вы',
+      time,
+      blocks: [{ kind: 'text', text: value }],
+      attachments,
+    }
+    const assistantMessage: RichMessage = {
+      id: assistantId,
+      role: 'assistant',
+      author: name,
+      time,
+      running: true,
+      blocks: [
+        {
+          kind: 'reasoning',
+          running: true,
+          text: `Разбираю запрос: «${value}». Смотрю контекст проекта, связанные файлы и план действий. Сначала прочитаю нужный код, затем выполню проверки и вернусь с результатом.`,
+        },
+      ],
+    }
+    setThreads((previous) => ({ ...previous, [sessionId]: [...(previous[sessionId] ?? []), userMessage, assistantMessage] }))
+    setBusySessions((previous) => ({ ...previous, [sessionId]: true }))
+    timersRef.current[sessionId] = []
+    const schedule = (delay: number, action: () => void) => {
+      const timer = window.setTimeout(action, delay)
+      timersRef.current[sessionId] = [...(timersRef.current[sessionId] ?? []), timer]
+    }
+    const patch = (updater: (message: RichMessage) => RichMessage) => {
+      setThreads((previous) => ({
+        ...previous,
+        [sessionId]: (previous[sessionId] ?? []).map((message) => message.id === assistantId ? updater(message) : message),
+      }))
+    }
+    const updateBlocks = (updater: (blocks: ChatBlock[]) => ChatBlock[]) => {
+      patch((message) => ({ ...message, blocks: updater(message.blocks) }))
+    }
+    schedule(650, () => {
+      updateBlocks((blocks) => [
+        ...blocks.map((block) => block.kind === 'reasoning' ? { ...block, running: false } : block),
+        {
+          kind: 'command',
+          name: 'read_file',
+          summary: 'handler.go',
+          output: 'package main\n\nfunc (h *OrderHandler) CreateOrder(w http.ResponseWriter, r *http.Request) { ... }',
+          status: 'running',
+        },
+      ])
+    })
+    schedule(1350, () => {
+      updateBlocks((blocks) => [
+        ...blocks.map((block): ChatBlock => block.kind === 'command' && block.status === 'running' ? { ...block, status: 'ok', durationMs: 420 } : block),
+        { kind: 'command', name: 'bash', summary: 'go test ./...', output: 'ok  github.com/ozon/service1/src  0.42s\nPASS', status: 'running' },
+      ])
+    })
+    schedule(2250, () => {
+      patch((message) => ({
+        ...message,
+        running: false,
+        tokens: 1240,
+        ms: 3200,
+        blocks: [
+          ...message.blocks.map((block): ChatBlock => {
+            if (block.kind === 'command' && block.status === 'running') return { ...block, status: 'ok', durationMs: 640 }
+            if (block.kind === 'reasoning') return { ...block, running: false }
+            return block
+          }),
+          {
+            kind: 'text',
+            text: `Готово по запросу: «${value}».\n\n- посмотрел контекст и связанные файлы;\n- выполнил команды и проверил результат;\n- готово к следующему шагу.\n\n${attachments.length > 0 ? `Вложения: ${attachments.map((file) => file.name).join(', ')}.` : ''}`,
+          },
+        ],
+      }))
+      setBusySessions((previous) => ({ ...previous, [sessionId]: false }))
+    })
+  }
+
+  const stopRich = (sessionId: string) => {
+    for (const timer of timersRef.current[sessionId] ?? []) window.clearTimeout(timer)
+    timersRef.current[sessionId] = []
+    setThreads((previous) => ({
+      ...previous,
+      [sessionId]: (previous[sessionId] ?? []).map((message) => {
+        if (!message.running) return message
+        return {
+          ...message,
+          running: false,
+          blocks: [
+            ...message.blocks.map((block): ChatBlock => {
+              if (block.kind === 'reasoning') return { ...block, running: false }
+              if (block.kind === 'command' && block.status === 'running') return { ...block, status: 'error', summary: 'остановлено' }
+              return block
+            }),
+            { kind: 'notice', text: 'Остановлено пользователем.' },
+          ],
+        }
+      }),
+    }))
+    setBusySessions((previous) => ({ ...previous, [sessionId]: false }))
+  }
+
   const done = CHECKLIST.filter((item) => item.done).length
 
   const tabIcons: Record<ScreenKind, IconName> = {
@@ -730,30 +845,14 @@ export default function NewStudioPage() {
           <button type="button" className="v3-btn" onClick={() => openScreen('focus')}>К фокусу задачи</button>
         </div>
       </div>
-      <section className="v3-card v3-chat-card">
-        <div className="v3-card-head">
-          <span>Диалог</span>
-          <span className="v3-card-meta">@{activeSession?.name ?? 'Агент'}</span>
-        </div>
-        <div className="v3-messages" ref={messagesRef}>
-          {messages.map((message, index) => (
-            <div key={index} className={`v3-message ${message.type}`}>
-              <div className="v3-message-author">{message.author}<span>{message.time}</span></div>
-              <div className="v3-message-text">{message.text}</div>
-            </div>
-          ))}
-        </div>
-        <div className="v3-composer">
-          <input
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            onKeyDown={(event) => { if (event.key === 'Enter') send() }}
-            placeholder="Написать агенту..."
-            aria-label="Сообщение агенту"
-          />
-          <button type="button" onClick={send}>Отправить</button>
-        </div>
-      </section>
+      <RichChat
+        sessionName={activeSession?.name ?? 'Агент'}
+        sessionRole={activeSession?.role ?? 'agent'}
+        messages={threads[activeSessionId] ?? []}
+        busy={Boolean(busySessions[activeSessionId])}
+        onSend={(value, attachments) => sendRich(activeSessionId, value, attachments)}
+        onStop={() => stopRich(activeSessionId)}
+      />
     </>
   )
 
@@ -1155,35 +1254,15 @@ export default function NewStudioPage() {
               </div>
             </div>
 
-            <section className="v3-card v3-chat-card">
-              <div className="v3-card-head">
-                <span>Диалог с агентом</span>
-                <span className="v3-card-meta">@{activeSession?.name ?? 'Агент'}</span>
-              </div>
-              <div className="v3-messages" ref={messagesRef}>
-                {messages.map((message, index) => (
-                  <div key={index} className={`v3-message ${message.type}`}>
-                    <div className="v3-message-author">
-                      {message.author}
-                      <span>{message.time}</span>
-                    </div>
-                    <div className="v3-message-text">{message.text}</div>
-                  </div>
-                ))}
-              </div>
-              <div className="v3-composer">
-                <input
-                  value={text}
-                  onChange={(event) => setText(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') send()
-                  }}
-                  placeholder="Написать агенту..."
-                  aria-label="Сообщение агенту"
-                />
-                <button type="button" onClick={send}>Отправить</button>
-              </div>
-            </section>
+            <RichChat
+              sessionName={activeSession?.name ?? 'Агент'}
+              sessionRole={activeSession?.role ?? 'agent'}
+              messages={threads[activeSessionId] ?? []}
+              busy={Boolean(busySessions[activeSessionId])}
+              compact
+              onSend={(value, attachments) => sendRich(activeSessionId, value, attachments)}
+              onStop={() => stopRich(activeSessionId)}
+            />
 
             <section className="v3-card v3-diff-card">
               <div className="v3-card-head">
