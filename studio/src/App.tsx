@@ -42,7 +42,7 @@ function nowTime(): string {
 
 export default function App() {
   const [mode, setMode] = useState<ModeId>(DEFAULT_MODE_ID)
-  const [view, setView] = useState<StudioView>('shell')
+  const [view, setView] = useState<StudioView>('focus')
   const [activeActivity, setActiveActivity] = useState<Activity>('tree')
   const [tabs, setTabs] = useState<Tab[]>([INITIAL_TAB])
   const [activeTab, setActiveTab] = useState<string | null>(INITIAL_TAB.id)
@@ -50,7 +50,7 @@ export default function App() {
   const [services, setServices] = useState<Service[]>(SERVICES_DATA)
   const [activeBottom, setActiveBottom] = useState<BottomTab>('terminal')
   const [bottomCollapsed, setBottomCollapsed] = useState(false)
-  const [activeRight, setActiveRight] = useState<RightTab>('git')
+  const [activeRight, setActiveRight] = useState<RightTab>('team')
   const modeConfig = findMode(mode)
 
   const openFile = (path: string) => {
