@@ -1,0 +1,195 @@
+import { useState } from 'react'
+import { ActivityBar } from './components/ActivityBar'
+import { BottomPanel } from './components/BottomPanel'
+import { Center } from './components/Center'
+import { RightPanel } from './components/RightPanel'
+import { Sidebar } from './components/Sidebar'
+import { StatusBar } from './components/StatusBar'
+import { Tabs } from './components/Tabs'
+import { Topbar } from './components/Topbar'
+import { FILES, SERVICES, SESSIONS } from './data/mock'
+import type {
+  Activity,
+  BottomTab,
+  FileInfo,
+  RightTab,
+  Service,
+  SessionsMap,
+  Tab,
+} from './types'
+
+const SESSIONS_DATA = SESSIONS as unknown as SessionsMap
+const SERVICES_DATA = SERVICES as unknown as Service[]
+const FILES_DATA = FILES as unknown as Record<string, FileInfo>
+
+const INITIAL_FILE = 'backend/service1/src/handler.go'
+const INITIAL_TAB: Tab = {
+  id: `editor:${INITIAL_FILE}`,
+  type: 'editor',
+  title: 'handler.go',
+  icon: '📄',
+  file: INITIAL_FILE,
+  modified: true,
+}
+
+function nowTime(): string {
+  const now = new Date()
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+}
+
+export default function App() {
+  const [activeActivity, setActiveActivity] = useState<Activity>('tree')
+  const [tabs, setTabs] = useState<Tab[]>([INITIAL_TAB])
+  const [activeTab, setActiveTab] = useState<string | null>(INITIAL_TAB.id)
+  const [sessions, setSessions] = useState<SessionsMap>(SESSIONS_DATA)
+  const [services, setServices] = useState<Service[]>(SERVICES_DATA)
+  const [activeBottom, setActiveBottom] = useState<BottomTab>('terminal')
+  const [bottomCollapsed, setBottomCollapsed] = useState(false)
+  const [activeRight, setActiveRight] = useState<RightTab>('git')
+
+  const openFile = (path: string) => {
+    const file = FILES_DATA[path]
+    if (!file) return
+    const id = `editor:${path}`
+    setTabs((previous) =>
+      previous.some((tab) => tab.id === id)
+        ? previous
+        : [
+            ...previous,
+            {
+              id,
+              type: 'editor' as const,
+              title: file.name,
+              icon: '📄',
+              file: path,
+              modified: file.git === 'modified',
+            },
+          ],
+    )
+    setActiveTab(id)
+  }
+
+  const openChat = (sessionId: string) => {
+    const session = sessions[sessionId]
+    if (!session) return
+    const id = `chat:${sessionId}`
+    setTabs((previous) =>
+      previous.some((tab) => tab.id === id)
+        ? previous
+        : [
+            ...previous,
+            {
+              id,
+              type: 'chat' as const,
+              title: `Чат @${session.name}`,
+              icon: '💬',
+              session: sessionId,
+            },
+          ],
+    )
+    setActiveTab(id)
+  }
+
+  const openKanban = () => {
+    const id = 'kanban:main'
+    setTabs((previous) =>
+      previous.some((tab) => tab.id === id)
+        ? previous
+        : [...previous, { id, type: 'kanban' as const, title: 'Kanban', icon: '📋' }],
+    )
+    setActiveTab(id)
+  }
+
+  const closeTab = (tabId: string) => {
+    const next = tabs.filter((tab) => tab.id !== tabId)
+    setTabs(next)
+    if (activeTab === tabId) {
+      setActiveTab(next.length ? next[next.length - 1].id : null)
+    }
+  }
+
+  const sendMessage = (sessionId: string, text: string) => {
+    const time = nowTime()
+    setSessions((previous) => {
+      const session = previous[sessionId]
+      if (!session) return previous
+      return {
+        ...previous,
+        [sessionId]: {
+          ...session,
+          messages: [...session.messages, { author: 'Вы', text, time, type: 'user' }],
+        },
+      }
+    })
+
+    window.setTimeout(() => {
+      setSessions((previous) => {
+        const session = previous[sessionId]
+        if (!session) return previous
+        return {
+          ...previous,
+          [sessionId]: {
+            ...session,
+            messages: [
+              ...session.messages,
+              {
+                author: session.name,
+                text: `Принял: "${text}". Работаю над этим.`,
+                time: nowTime(),
+                type: 'agent',
+              },
+            ],
+          },
+        }
+      })
+    }, 800)
+  }
+
+  const toggleService = (index: number) => {
+    setServices((previous) =>
+      previous.map((service, current) =>
+        current === index
+          ? { ...service, status: service.status === 'running' ? 'stopped' : 'running' }
+          : service,
+      ),
+    )
+  }
+
+  const active = tabs.find((tab) => tab.id === activeTab)
+
+  return (
+    <>
+      <Topbar />
+      <div className="app-body">
+        <ActivityBar active={activeActivity} onChange={setActiveActivity} />
+        <Sidebar
+          activeActivity={activeActivity}
+          sessions={sessions}
+          services={services}
+          onOpenFile={openFile}
+          onOpenChat={openChat}
+          onOpenKanban={openKanban}
+          onToggleService={toggleService}
+        />
+        <main className="center-area">
+          <Tabs
+            tabs={tabs}
+            activeTab={activeTab}
+            onSelect={setActiveTab}
+            onClose={closeTab}
+            onAdd={openKanban}
+          />
+          <Center activeTab={active} sessions={sessions} onSend={sendMessage} />
+          <BottomPanel
+            activeBottom={activeBottom}
+            collapsed={bottomCollapsed}
+            onSelect={setActiveBottom}
+            onToggleCollapse={() => setBottomCollapsed((value) => !value)}
+          />
+        </main>
+        <RightPanel activeRight={activeRight} onSelect={setActiveRight} onOpenFile={openFile} />
+      </div>
+      <StatusBar />
+    </>
+  )
+}
