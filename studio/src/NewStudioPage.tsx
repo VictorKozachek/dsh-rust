@@ -226,14 +226,14 @@ const projectSession = (id: string, sessionId: string): TreeNode => ({
   sessionId,
 })
 
-const ADD_ACTIONS: { action: TreeAction; label: string; icon: IconName }[] = [
-  { action: 'goal', label: 'Цель команде', icon: 'focus' },
-  { action: 'rule', label: 'Правило команде', icon: 'file' },
-  { action: 'skill', label: 'Скилл команде', icon: 'file' },
-  { action: 'bot', label: 'Донайм бота', icon: 'team' },
-  { action: 'mcp', label: 'MCP-сервер', icon: 'mcp' },
-  { action: 'workspace', label: 'Воркспейс', icon: 'folder' },
-  { action: 'project', label: 'Проект', icon: 'project' },
+const ADD_ACTIONS: { action: TreeAction; label: string; icon: IconName; scope: 'workspace' | 'project' }[] = [
+  { action: 'goal', label: 'Цель команде', icon: 'focus', scope: 'workspace' },
+  { action: 'rule', label: 'Правило команде', icon: 'file', scope: 'workspace' },
+  { action: 'skill', label: 'Скилл команде', icon: 'file', scope: 'workspace' },
+  { action: 'bot', label: 'Донайм бота', icon: 'team', scope: 'workspace' },
+  { action: 'mcp', label: 'MCP-сервер', icon: 'mcp', scope: 'workspace' },
+  { action: 'workspace', label: 'Воркспейс', icon: 'folder', scope: 'project' },
+  { action: 'project', label: 'Проект', icon: 'project', scope: 'project' },
 ]
 
 const EN: Record<string, string> = {
@@ -276,6 +276,7 @@ const EN: Record<string, string> = {
   'Подключить MCP': 'Connect MCP', 'Название': 'Name', 'Описание': 'Description', 'Идея': 'Idea',
   'Каталог на диске': 'Catalog on disk', 'Папка на диске': 'Folder on disk', 'Транспорт': 'Transport',
   'Команда или URL': 'Command or URL',
+  'В воркспейс': 'Into workspace', 'В проект': 'Into project',
 }
 
 const PROJECT_TREE: TreeNode = {
@@ -1844,7 +1845,15 @@ export default function NewStudioPage() {
                 <div className="v3-add-backdrop" onClick={() => setAddMenuOpen(false)} />
                 <div className="v3-add-menu" role="menu" style={{ top: addMenuPos.top, left: addMenuPos.left }}>
                   <div className="v3-add-menu-title">{tr('Добавить')}</div>
-                  {ADD_ACTIONS.map((item) => (
+                  <div className="v3-add-group-label">{tr('В воркспейс')}: <strong>{workspace}</strong></div>
+                  {ADD_ACTIONS.filter((item) => item.scope === 'workspace').map((item) => (
+                    <button type="button" key={item.action} role="menuitem" className="v3-add-item" onClick={() => runAddAction(item.action)}>
+                      <span className="v3-add-item-icon"><Icon name={item.icon} size={14} /></span>
+                      <span>{tr(item.label)}</span>
+                    </button>
+                  ))}
+                  <div className="v3-add-group-label">{tr('В проект')}: <strong>{project}</strong></div>
+                  {ADD_ACTIONS.filter((item) => item.scope === 'project').map((item) => (
                     <button type="button" key={item.action} role="menuitem" className="v3-add-item" onClick={() => runAddAction(item.action)}>
                       <span className="v3-add-item-icon"><Icon name={item.icon} size={14} /></span>
                       <span>{tr(item.label)}</span>
@@ -2321,6 +2330,9 @@ export default function NewStudioPage() {
                   <button type="button" className="v3-modal-close" onClick={closeModal} aria-label="Закрыть">×</button>
                 </div>
                 <div className="v3-modal-body">
+                  {(modal === 'goal' || modal === 'rule' || modal === 'skill' || modal === 'bot' || modal === 'mcp') && (
+                    <div className="v3-modal-context">{tr('Воркспейс')}: <strong>{workspace}</strong></div>
+                  )}
                   <label className="v3-field">
                     {tr('Название')}
                     <input

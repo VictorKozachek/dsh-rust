@@ -812,3 +812,10 @@ button.v3-side-row { cursor: pointer; }
 .v3-page[data-theme='light'] .v3-goal-card { box-shadow: 0 14px 30px rgba(60, 48, 28, 0.1); }
 .v3-page[data-theme='light'] .v3-agent { box-shadow: 0 8px 22px rgba(60, 48, 28, 0.08); }
 .v3-page[data-theme='light'] .v3-approval-card { box-shadow: 0 16px 36px rgba(60, 48, 28, 0.12); }
+
+.v3-add-menu { width: 252px; }
+.v3-add-group-label { padding: 8px 9px 4px; color: var(--v3-dim); font-size: 9px; line-height: 1.35; border-top: 1px solid var(--v3-line); margin-top: 4px; }
+.v3-add-group-label:first-of-type { border-top: none; margin-top: 0; }
+.v3-add-group-label strong { color: var(--v3-text); font-weight: 650; }
+.v3-modal-context { padding: 8px 10px; border-radius: 8px; background: rgba(78, 125, 243, 0.09); color: var(--v3-dim); font-size: 10px; line-height: 1.4; }
+.v3-modal-context strong { color: var(--v3-text); }
