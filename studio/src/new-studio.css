@@ -899,3 +899,16 @@ button.v3-side-row { cursor: pointer; }
 .v3-kanban-col-actions button { width: 20px; height: 20px; display: grid; place-items: center; border: 1px solid var(--v3-line); border-radius: 6px; background: rgba(255, 255, 255, 0.04); color: var(--v3-dim); font-size: 12px; line-height: 1; cursor: pointer; }
 .v3-kanban-col-actions button:hover { color: var(--v3-text); background: rgba(255, 255, 255, 0.1); }
 .v3-page[data-theme='light'] .v3-kanban-col-actions button { background: rgba(28, 26, 49, 0.03); }
+
+/* full tree screen */
+.v3-tree-screen-card { overflow: hidden; }
+.v3-tree-screen-body { padding: 14px 16px 8px; }
+.v3-tree-screen-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px; margin-bottom: 12px; }
+.v3-tree-screen-toolbar .v3-project-select { width: 240px; margin-top: 0; }
+.v3-tree-screen-toolbar .v3-workspace-picker { margin-top: 0; min-width: 220px; }
+.v3-tree-screen-toolbar .v3-project-actions { margin-top: 0; flex: 1; min-width: 180px; }
+.v3-tree-screen-toolbar .v3-project-actions button { max-width: 160px; }
+.v3-tree-screen-toolbar .v3-project-actions button:first-child { flex: 0 0 160px; }
+.v3-team-approval { margin-top: 18px; max-width: 440px; }
+.v3-team-approval .v3-approval-card { margin-top: 0; }
+.v3-page[data-theme='light'] .v3-tree-screen-card { background: #fffdf8; }
