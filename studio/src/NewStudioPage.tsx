@@ -740,6 +740,7 @@ function TreeRow({
 export default function NewStudioPage() {
   const [activeNav, setActiveNav] = useState<ScreenKind>('tree')
   const [treeOpen, setTreeOpen] = useState(true)
+  const [sidebarOpen, setSidebarOpen] = useState(true)
   const tr = (text: string) => language === 'en' ? (EN[text] ?? text) : text
   const [projects, setProjects] = useState<ProjectEntry[]>([{
     name: 'ОЗОН',
@@ -949,7 +950,12 @@ export default function NewStudioPage() {
   const openScreen = (kind: ScreenKind) => {
     if (kind === 'chat') return
     if (kind === 'tree') {
-      setActiveNav('tree')
+      if (activeNav === 'tree') {
+        setSidebarOpen((value) => !value)
+      } else {
+        setActiveNav('tree')
+        setSidebarOpen(true)
+      }
       return
     }
     if (kind === 'editor') {
@@ -2132,7 +2138,7 @@ export default function NewStudioPage() {
             )}
           </nav>
 
-          {activeNav === 'tree' && (
+          {activeNav === 'tree' && sidebarOpen && (
             <aside className="v3-projects">
               <div className="v3-kicker">{tr('Проект')}</div>
               <select
