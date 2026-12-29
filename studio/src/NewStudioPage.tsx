@@ -559,6 +559,7 @@ function TreeRow({
 
 export default function NewStudioPage() {
   const [activeNav, setActiveNav] = useState<ScreenKind>('editor')
+  const [treeOpen, setTreeOpen] = useState(true)
   const [projects, setProjects] = useState<ProjectEntry[]>([{ name: 'ОЗОН', workspaces: [...WORKSPACE_OPTIONS] }])
   const [project, setProject] = useState('ОЗОН')
   const [workspace, setWorkspace] = useState('Backend / Service1')
@@ -1586,22 +1587,34 @@ export default function NewStudioPage() {
               <button type="button" onClick={() => openCreate('project')}>＋ Проект</button>
             </div>
 
-            <div className="v3-section-label">ДЕРЕВО ПРОЕКТА</div>
-            <div className="v3-tree" role="tree" aria-label="Дерево проекта ОЗОН">
-              <TreeRow
-                node={projectTree}
-                depth={0}
-                openNodes={openNodes}
-                activeSessionId={activeSessionId}
-                selectedFile={selectedFile}
-                activeWorkspaceId={activeWorkspaceId}
-                onToggle={toggleNode}
-                onSelectSession={openChat}
-                onOpenFile={openFile}
-                onOpenScreen={openScreen}
-                onAction={handleTreeAction}
-              />
+            <div className="v3-tree-head">
+              <div className="v3-section-label">ДЕРЕВО ПРОЕКТА</div>
+              <button
+                type="button"
+                className="v3-tree-toggle"
+                title={treeOpen ? 'Спрятать дерево' : 'Показать дерево'}
+                onClick={() => setTreeOpen((value) => !value)}
+              >
+                {treeOpen ? 'Спрятать' : 'Показать'}
+              </button>
             </div>
+            {treeOpen && (
+              <div className="v3-tree" role="tree" aria-label={`Дерево проекта ${project}`}>
+                <TreeRow
+                  node={projectTree}
+                  depth={0}
+                  openNodes={openNodes}
+                  activeSessionId={activeSessionId}
+                  selectedFile={selectedFile}
+                  activeWorkspaceId={activeWorkspaceId}
+                  onToggle={toggleNode}
+                  onSelectSession={openChat}
+                  onOpenFile={openFile}
+                  onOpenScreen={openScreen}
+                  onAction={handleTreeAction}
+                />
+              </div>
+            )}
 
             <div className="v3-project-foot">
               <div className="v3-foot-label">Правила и скиллы</div>
