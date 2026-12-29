@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import './new-studio.css'
 import { RichChat } from './RichChat'
+import { CodeEditor } from './CodeEditor'
 import { TestTreeView, countTestResults } from './TestTreeView'
 import type { TestNode } from './components/TestTree'
 import { INITIAL_THREADS, type ChatAttachment, type ChatBlock, type RichMessage } from './chat-data'
@@ -1008,21 +1009,15 @@ export default function NewStudioPage() {
             <span>Редактор</span>
             <span className="v3-card-meta">{file?.language ?? 'text'} · {lines.length} строк</span>
           </div>
-          <div className="v3-editor">
-            <div className="v3-line-numbers" aria-hidden="true">
-              {lines.map((_, index) => <span key={index}>{index + 1}</span>)}
-            </div>
-            <textarea
-              className="v3-code"
-              value={content}
-              spellCheck={false}
-              onChange={(event) => {
-                const next = event.target.value
-                setFileContents((previous) => ({ ...previous, [path]: next }))
-                setDirtyFiles((previous) => ({ ...previous, [path]: true }))
-              }}
-            />
-          </div>
+          <CodeEditor
+            value={content}
+            language={file?.language ?? 'text'}
+            ariaLabel={`Редактор ${file?.name ?? path}`}
+            onChange={(next) => {
+              setFileContents((previous) => ({ ...previous, [path]: next }))
+              setDirtyFiles((previous) => ({ ...previous, [path]: true }))
+            }}
+          />
         </section>
       </>
     )

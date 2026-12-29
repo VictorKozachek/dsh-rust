@@ -606,3 +606,33 @@ button.v3-side-row { cursor: pointer; }
 
 .v3-workspace-add { width: 24px; height: 24px; flex-shrink: 0; display: grid; place-items: center; border-radius: 7px; border: 1px solid rgba(255,255,255,.3); background: rgba(255,255,255,.14); color: var(--v3-text); font: inherit; font-size: 14px; line-height: 1; cursor: pointer; }
 .v3-workspace-add:hover { background: rgba(255,255,255,.24); }
+
+/* syntax-highlighted editor */
+.v3-editor { position: relative; }
+.v3-line-numbers { height: 100%; overflow: hidden; }
+.v3-code-pane { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.v3-code-highlight, .v3-code-input {
+  position: absolute; inset: 0; margin: 0; padding: 14px 14px 14px 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.55;
+  tab-size: 4; white-space: pre; overflow: auto; border: none; outline: none;
+}
+.v3-code-highlight { pointer-events: none; background: transparent; color: rgba(240, 237, 248, 0.82); }
+.v3-code-highlight code { font: inherit; color: inherit; }
+.v3-code-highlight::-webkit-scrollbar { display: none; }
+.v3-code-highlight { scrollbar-width: none; }
+.v3-code-input { z-index: 1; background: transparent; color: transparent; caret-color: var(--v3-text); resize: none; }
+.v3-code-input::selection { background: rgba(78, 125, 243, 0.35); color: transparent; }
+.v3-code-highlight .token.comment { color: #7f8bb5; font-style: italic; }
+.v3-code-highlight .token.keyword { color: #c792ea; }
+.v3-code-highlight .token.string, .v3-code-highlight .token.char { color: #a5e6b8; }
+.v3-code-highlight .token.number, .v3-code-highlight .token.boolean { color: #f6c177; }
+.v3-code-highlight .token.function { color: #82aaff; }
+.v3-code-highlight .token.type, .v3-code-highlight .token.class-name, .v3-code-highlight .token.builtin { color: #ffcb6b; }
+.v3-code-highlight .token.property, .v3-code-highlight .token.constant, .v3-code-highlight .token.symbol { color: #89ddff; }
+.v3-code-highlight .token.operator, .v3-code-highlight .token.punctuation { color: #a9b4d0; }
+.v3-code-highlight .token.tag, .v3-code-highlight .token.attr-name { color: #f78c6c; }
+.v3-code-highlight .token.attr-value { color: #a5e6b8; }
+.v3-code-highlight .token.url, .v3-code-highlight .token.link { color: #89ddff; }
+.v3-code-highlight .token.bold, .v3-code-highlight .token.title { color: #fff; font-weight: 700; }
+.v3-code-highlight .token.italic { font-style: italic; }
+.v3-code-highlight .token.code, .v3-code-highlight .token.code-snippet { color: #a5e6b8; }
