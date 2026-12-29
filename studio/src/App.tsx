@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { ActivityBar } from './components/ActivityBar'
 import { BottomPanel } from './components/BottomPanel'
 import { Center } from './components/Center'
+import { FocusView } from './components/FocusView'
 import { RightPanel } from './components/RightPanel'
 import { Sidebar } from './components/Sidebar'
 import { StatusBar } from './components/StatusBar'
@@ -16,6 +17,7 @@ import type {
   RightTab,
   Service,
   SessionsMap,
+  StudioView,
   Tab,
 } from './types'
 
@@ -40,6 +42,7 @@ function nowTime(): string {
 
 export default function App() {
   const [mode, setMode] = useState<ModeId>(DEFAULT_MODE_ID)
+  const [view, setView] = useState<StudioView>('shell')
   const [activeActivity, setActiveActivity] = useState<Activity>('tree')
   const [tabs, setTabs] = useState<Tab[]>([INITIAL_TAB])
   const [activeTab, setActiveTab] = useState<string | null>(INITIAL_TAB.id)
@@ -51,6 +54,7 @@ export default function App() {
   const modeConfig = findMode(mode)
 
   const openFile = (path: string) => {
+    setView('shell')
     const file = FILES_DATA[path]
     if (!file) return
     const id = `editor:${path}`
@@ -73,6 +77,7 @@ export default function App() {
   }
 
   const openChat = (sessionId: string) => {
+    setView('shell')
     const session = sessions[sessionId]
     if (!session) return
     const id = `chat:${sessionId}`
@@ -94,6 +99,7 @@ export default function App() {
   }
 
   const openKanban = () => {
+    setView('shell')
     const id = 'kanban:main'
     setTabs((previous) =>
       previous.some((tab) => tab.id === id)
@@ -158,8 +164,19 @@ export default function App() {
     )
   }
 
+  const changeView = (nextView: StudioView) => {
+    setView(nextView)
+    if (nextView === 'focus') {
+      setActiveRight('team')
+      setBottomCollapsed(true)
+    } else {
+      setBottomCollapsed(false)
+    }
+  }
+
   const changeMode = (nextMode: ModeId) => {
     const config = findMode(nextMode)
+    setView('shell')
     setMode(nextMode)
     setActiveActivity(config.defaultActivity)
     setActiveRight(config.rightTabs[0] ?? 'plugins')
@@ -170,7 +187,7 @@ export default function App() {
 
   return (
     <>
-      <Topbar mode={mode} modes={MODES} onModeChange={changeMode} />
+      <Topbar mode={mode} modes={MODES} onModeChange={changeMode} view={view} onViewChange={changeView} />
       <div className="app-body">
         <ActivityBar active={activeActivity} activities={modeConfig.activities} onChange={setActiveActivity} />
         <Sidebar
@@ -183,21 +200,30 @@ export default function App() {
           onToggleService={toggleService}
         />
         <main className="center-area">
-          <Tabs
-            tabs={tabs}
-            activeTab={activeTab}
-            onSelect={setActiveTab}
-            onClose={closeTab}
-            onAdd={openKanban}
-          />
-          <Center activeTab={active} sessions={sessions} onSend={sendMessage} />
-          <BottomPanel
-            activeBottom={activeBottom}
-            tabs={modeConfig.bottomTabs}
-            collapsed={bottomCollapsed}
-            onSelect={setActiveBottom}
-            onToggleCollapse={() => setBottomCollapsed((value) => !value)}
-          />
+          {view === 'shell' ? (
+            <>
+              <Tabs
+                tabs={tabs}
+                activeTab={activeTab}
+                onSelect={setActiveTab}
+                onClose={closeTab}
+                onAdd={openKanban}
+              />
+              <Center activeTab={active} sessions={sessions} onSend={sendMessage} />
+              <BottomPanel
+                activeBottom={activeBottom}
+                tabs={modeConfig.bottomTabs}
+                collapsed={bottomCollapsed}
+                onSelect={setActiveBottom}
+                onToggleCollapse={() => setBottomCollapsed((value) => !value)}
+              />
+            </>
+          ) : (
+            <FocusView
+              session={sessions.executor}
+              onSend={(text) => sendMessage('executor', text)}
+            />
+          )}
         </main>
         <RightPanel activeRight={activeRight} tabs={modeConfig.rightTabs} onSelect={setActiveRight} onOpenFile={openFile} />
       </div>

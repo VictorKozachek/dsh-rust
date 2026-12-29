@@ -84,7 +84,7 @@ function Editor({ file, path }: { file: FileInfo; path: string }) {
   )
 }
 
-function Chat({ session, onSend }: { session: Session; onSend: (text: string) => void }) {
+export function Chat({ session, onSend }: { session: Session; onSend: (text: string) => void }) {
   const [text, setText] = useState('')
   const messagesRef = useRef<HTMLDivElement>(null)
 

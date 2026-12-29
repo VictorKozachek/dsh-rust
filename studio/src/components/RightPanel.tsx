@@ -1,4 +1,5 @@
-import { DB_CONNECTIONS, GIT_STATUS, PLUGINS, TRACKER_ISSUES } from '../data/mock'
+import { useState } from 'react'
+import { DB_CONNECTIONS, GIT_STATUS, GOALS, PLUGINS, TEAM, TRACKER_ISSUES } from '../data/mock'
 import type { RightTab } from '../types'
 
 interface Props {
@@ -13,6 +14,7 @@ const TABS: { id: RightTab; label: string }[] = [
   { id: 'tracker', label: 'Трекер' },
   { id: 'db', label: 'БД' },
   { id: 'plugins', label: 'Плагины' },
+  { id: 'team', label: 'Команда' },
 ]
 
 const GIT = GIT_STATUS as unknown as {
@@ -31,8 +33,11 @@ const ISSUES = TRACKER_ISSUES as unknown as {
 }[]
 const DB = DB_CONNECTIONS as unknown as { name: string; access: string; status: string }[]
 const PLUGIN_LIST = PLUGINS as unknown as { name: string; status: string }[]
+const GOALS_DATA = GOALS as unknown as { id: string; name: string; progress: number; status: string; meta: string }[]
+const TEAM_DATA = TEAM as unknown as { role: string; session: string; status: string }[]
 
 export function RightPanel({ activeRight, tabs, onSelect, onOpenFile }: Props) {
+  const [approval, setApproval] = useState<'pending' | 'approved' | 'rejected'>('pending')
   return (
     <aside className="right-panel">
       <div className="right-tabs">
@@ -123,6 +128,51 @@ export function RightPanel({ activeRight, tabs, onSelect, onOpenFile }: Props) {
             <div className="section-title">Управление</div>
             <div className="git-file"><span style={{ color: 'var(--accent)' }}>+</span><span>Установить плагин</span></div>
             <div className="git-file"><span style={{ color: 'var(--text-dim)' }}>⚙</span><span>Настройки плагинов</span></div>
+          </>
+        )}
+
+        {activeRight === 'team' && (
+          <>
+            <div className="section-title">Цель</div>
+            {GOALS_DATA.slice(0, 2).map((goal) => (
+              <div className="goal-item" key={goal.id}>
+                <div className="goal-row">
+                  <span className="goal-id">{goal.id}</span>
+                  <span className="goal-name">{goal.name}</span>
+                  <span className={`goal-status ${goal.status}`}>{goal.status}</span>
+                </div>
+                <div className="goal-progress">
+                  <div className={`fill ${goal.status}`} style={{ width: `${goal.progress}%` }} />
+                </div>
+                <div className="goal-meta">{goal.meta} · {goal.progress}%</div>
+              </div>
+            ))}
+            <div className="section-title">Команда</div>
+            {TEAM_DATA.map((member) => (
+              <div className="team-item" key={member.role}>
+                <span className={`status-dot dot-${member.status}`} />
+                <span className="name">{member.role}</span>
+                <span className="status">@{member.session}</span>
+              </div>
+            ))}
+            <div className="section-title">Одобрение человека</div>
+            <div className="approval-card">
+              <div className="approval-title">Слияние task/ORD-123</div>
+              <div className="approval-text">
+                Агент подготовил изменения. Merge в main выполняет только человек.
+              </div>
+              {approval === 'pending' ? (
+                <div className="approval-actions">
+                  <button className="approve" onClick={() => setApproval('approved')}>Одобрить</button>
+                  <button className="reject" onClick={() => setApproval('rejected')}>Отклонить</button>
+                </div>
+              ) : (
+                <div className={`approval-result ${approval}`}>
+                  {approval === 'approved' ? 'Одобрено (демо)' : 'Отклонено (демо)'}
+                </div>
+              )}
+              <div className="approval-hint">Это прототип: действие не отправляется на сервер.</div>
+            </div>
           </>
         )}
       </div>
